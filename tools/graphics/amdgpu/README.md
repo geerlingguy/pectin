@@ -21,6 +21,7 @@ The binary lands in `build/pectin-amdgpu`. Copy it to the Pi.
 | `sudo pectin-amdgpu modeset` | Sets the preferred EDID mode on the first connector with a monitor and shows a test pattern. |
 | `sudo pectin-amdgpu pattern` | Redraws the test pattern into the scanout buffer. |
 | `sudo pectin-amdgpu play FILE` | Plays raw video frames into the screen `modeset` set up, scaled by a whole number and centred. Only rows that change are rewritten. |
+| `sudo pectin-amdgpu desktop` | Adds a virtual display the size of the current mode, so macOS extends the desktop onto it, and copies what WindowServer draws there into VRAM. Runs until Ctrl-C. |
 | `sudo pectin-amdgpu off` | Blanks the CRTC and turns the transmitter off. |
 
 Options: `--connector N`, `--mode edid|1080p|720p|1024x768`, `--hdmi` (HDMI encoder mode instead of DVI), `-v` (trace every command table).
@@ -34,6 +35,12 @@ ffmpeg -i input.mp4 -vf scale=480:360 -pix_fmt monob -f rawvideo video.raw
 Use `--size WxH`, `--fps N`, and `--gray` (with `-pix_fmt gray`) for other material. `-` reads frames from standard input. There is no audio.
 
 The scanout buffer is linear XRGB8888 at VRAM offset 16 MiB. DisplayPort is not supported yet, because it needs link training.
+
+## Extending the desktop
+
+`desktop` needs no kernel display driver. It creates a virtual display through WindowServer's private `CGVirtualDisplay` interface (the same one Chromium's display tests use), captures that display with ScreenCaptureKit and copies each changed rectangle into the scanout surface. The CPU moves every pixel, so expect a usable desktop rather than smooth video. Run it from Terminal in the Pi's desktop session after `modeset`, and allow Screen & System Audio Recording for Terminal when macOS asks. The display goes away when the tool exits.
+
+This is a stopgap. A native display would be an IOMobileFramebuffer service for the card in the kext, with mode setting in the kernel.
 
 ## Safety
 
