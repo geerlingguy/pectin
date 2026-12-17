@@ -55,7 +55,11 @@
 namespace {
 
 const pectin_desktop::Target *g_target = nullptr;
-uint64_t g_frames = 0, g_pixels = 0, g_idle = 0;
+uint64_t g_frames = 0, g_pixels = 0, g_idle = 0, g_start_ms = 0;
+
+// ARC may release a local after its last use, even before dispatch_main(); a released
+// timer source stops firing. Keep every long-lived object here.
+id g_keep[6];
 
 uint64_t now_ms() {
     timespec ts;
@@ -152,6 +156,7 @@ int run(const Target &target, double fps, bool left) {
           exit(1);
         };
         CGVirtualDisplay *display = [[displayClass alloc] initWithDescriptor:desc];
+        g_keep[0] = display;
         if (!display) {
             fprintf(stderr, "WindowServer refused to create a virtual display\n");
             return 1;
@@ -222,6 +227,8 @@ int run(const Target &target, double fps, bool left) {
         config.showsCursor = YES;
         PectinFrameSink *sink = [[PectinFrameSink alloc] init];
         SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:sink];
+        g_keep[1] = sink;
+        g_keep[2] = stream;
         NSError *error = nil;
         if (![stream addStreamOutput:sink type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:&error]) {
             fprintf(stderr, "addStreamOutput: %s\n", error.localizedDescription.UTF8String);
@@ -245,9 +252,12 @@ int run(const Target &target, double fps, bool left) {
         signal(SIGINT, SIG_IGN);
         dispatch_source_t sigint = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, queue);
         dispatch_source_set_event_handler(sigint, ^{
-          printf("\n%llu frames\n", (unsigned long long)g_frames);
+          const double secs = double(now_ms() - g_start_ms) / 1000.0;
+          printf("\n%llu frames in %.0f s (%.1f fps average; macOS sends frames only when something changes)\n",
+                 (unsigned long long)g_frames, secs, secs > 0 ? double(g_frames) / secs : 0.0);
           exit(0);
         });
+        g_keep[3] = sigint;
         dispatch_resume(sigint);
 
         __block uint64_t lastFrames = 0, lastPixels = 0, lastTime = now_ms();
@@ -256,17 +266,17 @@ int run(const Target &target, double fps, bool left) {
                                   NSEC_PER_SEC / 10);
         dispatch_source_set_event_handler(timer, ^{
           const uint64_t t = now_ms(), dt = t - lastTime ? t - lastTime : 1;
-          printf("\r  %.1f fps, %.1f MB/s to VRAM, %llu idle frames   ", double(g_frames - lastFrames) * 1000.0 / dt,
-                 double(g_pixels - lastPixels) * 4.0 / 1000.0 / dt, (unsigned long long)g_idle);
+          printf("  %.1f fps, %.1f MB/s to VRAM, %llu frames so far\n", double(g_frames - lastFrames) * 1000.0 / dt,
+                 double(g_pixels - lastPixels) * 4.0 / 1000.0 / dt, (unsigned long long)g_frames);
           fflush(stdout);
           lastFrames = g_frames;
           lastPixels = g_pixels;
           lastTime = t;
         });
+        g_keep[4] = timer;
+        g_start_ms = now_ms();
         dispatch_resume(timer);
 
-        (void)stream;
-        (void)display;
         dispatch_main();
     }
 }
