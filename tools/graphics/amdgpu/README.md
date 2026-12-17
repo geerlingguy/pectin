@@ -24,7 +24,7 @@ The binary lands in `build/pectin-amdgpu`. Copy it to the Pi.
 | `sudo pectin-amdgpu desktop` | Adds a virtual display the size of the current mode, so macOS extends the desktop onto it, and copies what WindowServer draws there into VRAM. Runs until Ctrl-C. |
 | `sudo pectin-amdgpu off` | Blanks the CRTC and turns the transmitter off. |
 | `sudo pectin-amdgpu gfx-status` | Prints the memory-controller, command-processor and RLC registers. Changes nothing. |
-| `sudo pectin-amdgpu gfx-test` | Loads the graphics microcode, starts the GFX command ring in VRAM and runs three ring tests. See [Graphics engine](#graphics-engine). |
+| `sudo pectin-amdgpu gfx-test` | Loads the graphics microcode, starts the GFX command ring in VRAM, runs three ring tests and dispatches a compute shader. See [Graphics engine](#graphics-engine). |
 
 Options: `--connector N`, `--mode edid|1080p|720p|1024x768`, `--hdmi` (HDMI encoder mode instead of DVI), `-v` (trace every command table).
 
@@ -46,11 +46,12 @@ This is a stopgap. A native display would be an IOMobileFramebuffer service for 
 
 ## Graphics engine
 
-`gfx-test` is the first step towards acceleration. It loads the RLC, PFP, CE and ME microcode through the command processor's direct upload registers, points VMID 0 at VRAM with no page table, starts the GFX ring and checks three things:
+`gfx-test` is the first step towards acceleration. It loads the RLC, PFP, CE and ME microcode through the command processor's direct upload registers, points VMID 0 at VRAM with no page table, starts the GFX ring and checks four things:
 
 1. A `SET_UCONFIG_REG` packet writes a scratch register (amdgpu's ring test).
 2. A `WRITE_DATA` packet writes a dword to VRAM.
 3. An `EVENT_WRITE_EOP` fence lands in VRAM after a cache flush.
+4. A compute shader runs: 16 workgroups of 64 lanes, dispatched from the GFX ring, each lane storing `0xC0DE0000 | id` into a VRAM buffer that the tool checks. The shader is 60 bytes of hand-assembled GCN 3 code, listed in [gfx8.cpp](gfx8.cpp).
 
 The ring, its write-back slots and the fences sit in the top 1 MiB of the VRAM aperture. The GPU never reaches system memory, so no bus mastering, GART or interrupts are involved, and completion is polled. The display keeps running.
 

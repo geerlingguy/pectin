@@ -25,6 +25,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <string>
 #include <time.h>
 #include <unistd.h>
@@ -85,6 +86,18 @@ enum : uint32_t {
     mmCP_INT_CNTL_RING0 = 0x306a,
     mmCP_MAX_CONTEXT = 0x30ae,
     mmCP_RB0_BASE_HI = 0x30b1,
+    mmSH_MEM_BASES = 0x230a,
+    mmSH_MEM_APE1_BASE = 0x230b,
+    mmSH_MEM_APE1_LIMIT = 0x230c,
+    mmSH_MEM_CONFIG = 0x230d,
+    mmSH_STATIC_MEM_CONFIG = 0x2581,
+    mmGB_ADDR_CONFIG = 0x263e,
+    mmCOMPUTE_START_X = 0x2e04,
+    mmCOMPUTE_PGM_LO = 0x2e0c,
+    mmCOMPUTE_PGM_RSRC1 = 0x2e12,
+    mmCOMPUTE_RESOURCE_LIMITS = 0x2e15,
+    mmCOMPUTE_USER_DATA_0 = 0x2e40,
+    mmSRBM_GFX_CNTL = 0x391,
     mmSCRATCH_REG0 = 0xc040,
     mmRLC_CNTL = 0xec00,
     mmRLC_STAT = 0xec04,
@@ -126,8 +139,17 @@ enum : uint32_t {
     PACKET3_WRITE_DATA = 0x37,
     PACKET3_EVENT_WRITE_EOP = 0x47,
     PACKET3_SET_UCONFIG_REG = 0x79,
+    PACKET3_DISPATCH_DIRECT = 0x15,
+    PACKET3_ACQUIRE_MEM = 0x58,
+    PACKET3_SET_SH_REG = 0x76,
+    PACKET3_SET_SH_REG_START = 0x2c00,
     PACKET3_SET_UCONFIG_REG_START = 0xc000,
 };
+// Compute packets on the GFX ring carry SHADER_TYPE = 1 (vid.h PACKET3_COMPUTE).
+constexpr uint32_t packet3_compute(uint32_t op, uint32_t count) { return packet3(op, count) | 1u << 1; }
+constexpr uint32_t COHER_TCL1_ACTION_ENA = 1u << 22, COHER_TC_ACTION_ENA = 1u << 23, COHER_SH_KCACHE_ACTION_ENA = 1u << 27,
+                   COHER_SH_ICACHE_ACTION_ENA = 1u << 29;
+constexpr uint32_t MTYPE_UC = 3, SH_MEM_ALIGNMENT_MODE_UNALIGNED = 3; // gfx_8_0_enum.h
 constexpr uint32_t WRITE_DATA_DST_SEL_MEMORY = 5u << 8, WR_CONFIRM = 1u << 20; // ENGINE_SEL 0 (ME)
 constexpr uint32_t EOP_TC_WB_ACTION_EN = 1u << 15, EOP_TCL1_ACTION_EN = 1u << 16, EOP_TC_ACTION_EN = 1u << 17;
 constexpr uint32_t CACHE_FLUSH_AND_INV_TS_EVENT = 0x14; // gfx_8_0_enum.h VGT_EVENT_TYPE
@@ -142,6 +164,32 @@ constexpr uint64_t kRingOffset = 0;        // 256-byte aligned (CP_RB0_BASE is a
 constexpr uint64_t kWritebackOffset = 64u << 10;
 constexpr uint64_t kRptrSlot = 0, kWptrPollSlot = 8, kWriteDataSlot = 64, kFenceSlot = 128; // bytes into writeback
 constexpr uint64_t kScratchPageOffset = 128u << 10; // MC_VM_SYSTEM_APERTURE_DEFAULT_ADDR target
+constexpr uint64_t kShaderOffset = 256u << 10;      // 256-byte aligned (COMPUTE_PGM_LO is addr >> 8)
+constexpr uint64_t kOutputOffset = 512u << 10;
+constexpr uint32_t kGroups = 16, kGroupSize = 64;
+
+// Test 4's compute shader, GCN 3 (gfx803). Each lane stores 0xC0DE0000 | its
+// global id into the buffer whose address arrives in user SGPRs s[0:1]; s2 is
+// the workgroup id, v0 the lane's id within the group. Assembled with
+// `llvm-mc -arch=amdgcn -mcpu=gfx803 -show-encoding`:
+//   s_mov_b32 s4, s0                         ; buffer resource s[4:7]: base
+//   s_and_b32 s5, s1, 0xffff                 ;   base high bits, stride 0
+//   s_mov_b32 s6, -1                         ;   num_records
+//   s_mov_b32 s7, 0x27fac                    ;   dst_sel xyzw, FLOAT/32 format
+//   s_lshl_b32 s8, s2, 6                     ; group * 64
+//   v_add_u32 v3, vcc, s8, v0                ; global id
+//   v_lshlrev_b32 v1, 2, v3                  ; byte offset
+//   v_or_b32 v2, 0xc0de0000, v3
+//   buffer_store_dword v2, v1, s[4:7], 0 offen
+//   s_waitcnt vmcnt(0)
+//   s_endpgm
+constexpr uint8_t kStoreIdShader[] = {
+    0x00, 0x00, 0x84, 0xbe, 0x01, 0xff, 0x05, 0x86, 0xff, 0xff, 0x00, 0x00, 0xc1, 0x00, 0x86, 0xbe,
+    0xff, 0x00, 0x87, 0xbe, 0xac, 0x7f, 0x02, 0x00, 0x02, 0x86, 0x08, 0x8e, 0x08, 0x00, 0x06, 0x32,
+    0x82, 0x06, 0x02, 0x24, 0xff, 0x06, 0x04, 0x28, 0x00, 0x00, 0xde, 0xc0, 0x00, 0x10, 0x70, 0xe0,
+    0x01, 0x02, 0x01, 0x80, 0x70, 0x0f, 0x8c, 0xbf, 0x00, 0x00, 0x81, 0xbf,
+};
+static_assert(sizeof kStoreIdShader % 4 == 0);
 
 struct Gpu {
     const Bus &bus;
@@ -342,6 +390,33 @@ void cp_gfx_resume(const Gpu &g, Ring &ring) {
     ring.commit();
 }
 
+// gfx_v8_0_gpu_init's shader memory setup for VMID 0: uncached, unaligned
+// access allowed, no flat apertures in use.
+void init_shader_memory(const Gpu &g) {
+    g.wr(mmSH_STATIC_MEM_CONFIG, 1u << 0 | 1u << 1 | 3u << 3); // SWIZZLE_ENABLE, ELEMENT_SIZE 1, INDEX_STRIDE 3
+    g.wr(mmSRBM_GFX_CNTL, 0);                                  // select ME 0, pipe 0, queue 0, VMID 0
+    g.wr(mmSH_MEM_CONFIG, MTYPE_UC << 5 | MTYPE_UC << 8 | SH_MEM_ALIGNMENT_MODE_UNALIGNED << 3);
+    g.wr(mmSH_MEM_BASES, 0);
+    g.wr(mmSH_MEM_APE1_BASE, 1);
+    g.wr(mmSH_MEM_APE1_LIMIT, 0);
+}
+
+void set_sh_regs(Ring &ring, uint32_t reg, std::initializer_list<uint32_t> values) {
+    ring.emit(packet3_compute(PACKET3_SET_SH_REG, uint32_t(values.size())));
+    ring.emit(reg - PACKET3_SET_SH_REG_START);
+    for (uint32_t v : values) ring.emit(v);
+}
+
+void emit_fence(Ring &ring, uint64_t addr, uint32_t seq) { // gfx_v8_0_ring_emit_fence_gfx
+    ring.emit(packet3(PACKET3_EVENT_WRITE_EOP, 4));
+    ring.emit(EOP_TCL1_ACTION_EN | EOP_TC_ACTION_EN | EOP_TC_WB_ACTION_EN | CACHE_FLUSH_AND_INV_TS_EVENT |
+              event_index(5));
+    ring.emit(uint32_t(addr) & 0xfffffffc);
+    ring.emit((uint32_t(addr >> 32) & 0xffff) | data_sel(1));
+    ring.emit(seq);
+    ring.emit(0);
+}
+
 // ---------------------------------------------------------------------------
 // Diagnostics
 // ---------------------------------------------------------------------------
@@ -484,16 +559,10 @@ int gfx_ring_test(const Bus &bus, const char *fwDir, const char *chip) {
     printf("Test 2, WRITE_DATA to VRAM: %s (0x%08x)\n", ok ? "PASS" : "FAIL", got);
     failures += !ok;
 
-    // 4. End-of-pipe fence with cache flush (gfx_v8_0_ring_emit_fence_gfx).
+    // 4. End-of-pipe fence with cache flush.
     const uint64_t fence = g.mc(kWritebackOffset + kFenceSlot);
-    const uint32_t seq = 0x5EC00001;
-    ring.emit(packet3(PACKET3_EVENT_WRITE_EOP, 4));
-    ring.emit(EOP_TCL1_ACTION_EN | EOP_TC_ACTION_EN | EOP_TC_WB_ACTION_EN | CACHE_FLUSH_AND_INV_TS_EVENT |
-              event_index(5));
-    ring.emit(uint32_t(fence) & 0xfffffffc);
-    ring.emit((uint32_t(fence >> 32) & 0xffff) | data_sel(1));
-    ring.emit(seq);
-    ring.emit(0);
+    uint32_t seq = 0x5EC00001;
+    emit_fence(ring, fence, seq);
     ring.commit();
     ok = poll(
         [&] {
@@ -503,6 +572,60 @@ int gfx_ring_test(const Bus &bus, const char *fwDir, const char *chip) {
         seq, got);
     printf("Test 3, end-of-pipe fence: %s (0x%08x)\n", ok ? "PASS" : "FAIL", got);
     failures += !ok;
+
+    // 5. A compute shader: DISPATCH_DIRECT on the GFX ring, as radeonsi does
+    // on GFX8 (si_emit_dispatch_packets), with registers from si_compute.c.
+    if (!failures) {
+        init_shader_memory(g);
+        for (size_t i = 0; i < sizeof kStoreIdShader; i += 4) *g.cpu(kShaderOffset + i) = le32(kStoreIdShader + i);
+        for (uint32_t i = 0; i < kGroups * kGroupSize; ++i) *g.cpu(kOutputOffset + 4u * i) = 0;
+        g.publish();
+        const uint64_t pgm = g.mc(kShaderOffset), out = g.mc(kOutputOffset);
+        printf("Dispatching %u workgroups of %u lanes (shader at MC 0x%llx, GB_ADDR_CONFIG 0x%08x)\n", kGroups,
+               kGroupSize, (unsigned long long)pgm, g.rd(mmGB_ADDR_CONFIG));
+        ring.emit(packet3(PACKET3_ACQUIRE_MEM, 5)); // fresh instruction and constant caches
+        ring.emit(COHER_SH_ICACHE_ACTION_ENA | COHER_SH_KCACHE_ACTION_ENA | COHER_TC_ACTION_ENA | COHER_TCL1_ACTION_ENA);
+        ring.emit(0xffffffff); // CP_COHER_SIZE
+        ring.emit(0xff);       // CP_COHER_SIZE_HI
+        ring.emit(0);          // CP_COHER_BASE
+        ring.emit(0);          // CP_COHER_BASE_HI
+        ring.emit(0x0a);       // poll interval
+        set_sh_regs(ring, mmCOMPUTE_START_X, {0, 0, 0, kGroupSize, 1, 1}); // START_XYZ, NUM_THREAD_XYZ
+        set_sh_regs(ring, mmCOMPUTE_PGM_LO, {uint32_t(pgm >> 8), uint32_t(pgm >> 40) & 0xff});
+        set_sh_regs(ring, mmCOMPUTE_PGM_RSRC1,
+                    {1u << 6,                  // RSRC1: VGPRS 0 (4 VGPRs), SGPRS 1 (16 SGPRs)
+                     2u << 1 | 1u << 7});      // RSRC2: USER_SGPR 2, TGID_X_EN
+        set_sh_regs(ring, mmCOMPUTE_RESOURCE_LIMITS,
+                    {0, 0xffffffff, 0xffffffff, 0, 0xffffffff, 0xffffffff}); // limits, CU masks SE0/1, TMPRING, SE2/3
+        set_sh_regs(ring, mmCOMPUTE_USER_DATA_0, {uint32_t(out), uint32_t(out >> 32)});
+        ring.emit(packet3_compute(PACKET3_DISPATCH_DIRECT, 3));
+        ring.emit(kGroups);
+        ring.emit(1);
+        ring.emit(1);
+        ring.emit(1u << 0 | 1u << 2); // COMPUTE_SHADER_EN, FORCE_START_AT_000
+        emit_fence(ring, fence, ++seq);
+        ring.commit();
+        ok = poll(
+            [&] {
+                g.invalidate();
+                return *g.cpu(kWritebackOffset + kFenceSlot);
+            },
+            seq, got, 1000000);
+        uint32_t wrong = 0, firstBad = 0, firstVal = 0;
+        g.invalidate();
+        for (uint32_t i = 0; i < kGroups * kGroupSize; ++i) {
+            const uint32_t v = *g.cpu(kOutputOffset + 4u * i);
+            if (v != (0xC0DE0000u | i) && !wrong++) {
+                firstBad = i;
+                firstVal = v;
+            }
+        }
+        printf("Test 4, compute shader: %s (fence %s, %u of %u values wrong", ok && !wrong ? "PASS" : "FAIL",
+               ok ? "signalled" : "timed out", wrong, kGroups * kGroupSize);
+        if (wrong) printf("; first at %u = 0x%08x", firstBad, firstVal);
+        printf(")\n");
+        failures += !(ok && !wrong);
+    }
 
     g.invalidate();
     printf("Read pointer write-back in VRAM: 0x%x (register 0x%x)\n", *g.cpu(kWritebackOffset + kRptrSlot),
@@ -514,7 +637,7 @@ int gfx_ring_test(const Bus &bus, const char *fwDir, const char *chip) {
     const uint32_t grbm = g.rd(mmGRBM_STATUS);
     printf("GRBM_STATUS 0x%08x (%s)\n", grbm,
            grbm & (GRBM_STATUS__GUI_ACTIVE | GRBM_STATUS__CP_BUSY) ? "still busy" : "idle");
-    printf(failures ? "%d of 3 ring tests failed\n" : "All ring tests passed: the command processor is running.\n",
+    printf(failures ? "%d test(s) failed\n" : "All tests passed: the command processor runs packets and shaders.\n",
            failures);
     return failures ? 1 : 0;
 }
