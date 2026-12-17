@@ -1,0 +1,957 @@
+/*
+ * pectin-amdgpu: bring up a display on an AMD Polaris (DCE 11.2) GPU on the
+ * Pi 5's external PCIe port, from user space.
+ *
+ * The kext posts the card at boot (drivers/pci/pcie1_devices.cpp) and lets
+ * an administrator map its BARs through PectinPCIe1UserClient. This tool maps
+ * the register and VRAM BARs, runs the VBIOS display command tables through
+ * the same AtomBIOS interpreter (drivers/pci/atom_bios.cpp), programs the
+ * graphics surface and draws a test pattern.
+ *
+ * The mode-set sequence and the command table arguments follow Linux amdgpu's
+ * non-DC display path at v6.12/v6.18: dce_v11_0.c, atombios_crtc.c,
+ * atombios_encoders.c, atombios_i2c.c and amdgpu_atombios.c (MIT, Copyright
+ * Advanced Micro Devices, Inc.). Register offsets and fields come from
+ * dce_11_2_d.h and dce_11_2_sh_mask.h; table layouts from atombios.h. Only
+ * single-link TMDS (DVI, or HDMI without audio) on one CRTC is handled.
+ *
+ * Usage: sudo pectin-amdgpu info | modeset [options] | pattern | off
+ *        pectin-amdgpu info --rom FILE    (no hardware: parse a VBIOS dump)
+ */
+
+#include "atom_bios.hpp"
+
+#include <cerrno>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <unistd.h>
+#include <string>
+#include <vector>
+
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#include <mach/mach.h>
+#endif
+
+bool g_atom_trace = false;
+
+namespace {
+
+namespace atom = pectin::pci::atom;
+
+// ---------------------------------------------------------------------------
+// AtomBIOS master table indices and constants (atombios.h, ObjectID.h)
+// ---------------------------------------------------------------------------
+enum Command : int {
+    kDIGxEncoderControl = 4,
+    kSetPixelClock = 12,
+    kEnableDispPowerGating = 13,
+    kEnableScaler = 33,
+    kBlankCRTC = 34,
+    kEnableCRTC = 35,
+    kSetCRTC_OverScan = 40,
+    kSelectCRTC_Source = 42,
+    kUpdateCRTC_DoubleBufferRegisters = 44,
+    kSetDCEClock = 46,
+    kSetCRTC_UsingDTDTiming = 49,
+    kProcessI2cChannelTransaction = 54,
+    kDIG1TransmitterControl = 76,
+};
+enum Data : int { kFirmwareInfo = 4, kGPIO_Pin_LUT = 12, kObject_Header = 22 };
+
+constexpr uint8_t ATOM_DISABLE = 0, ATOM_ENABLE = 1, ATOM_INIT = 7;
+[[maybe_unused]] constexpr uint8_t ATOM_ENCODER_MODE_DP = 0;
+constexpr uint8_t ATOM_ENCODER_MODE_DVI = 2, ATOM_ENCODER_MODE_HDMI = 3;
+constexpr uint8_t ATOM_ENCODER_CMD_SETUP = 0x0f, ATOM_ENCODER_CMD_SETUP_PANEL_MODE = 0x10;
+constexpr uint8_t ATOM_TRANSMITTER_ACTION_DISABLE = 0, ATOM_TRANSMITTER_ACTION_ENABLE = 1,
+                  ATOM_TRANSMITTER_ACTION_INIT = 7;
+constexpr uint8_t PANEL_8BIT_PER_COLOR = 2;
+constexpr uint8_t DCE_CLOCK_TYPE_DISPCLK = 0, DCE_CLOCK_TYPE_DPREFCLK = 1, ATOM_GCK_DFS = 8;
+constexpr uint8_t ATOM_COMBOPHY_PLL0 = 20;
+constexpr uint16_t ATOM_HSYNC_POLARITY = 2, ATOM_VSYNC_POLARITY = 4;
+constexpr uint8_t HW_I2C_WRITE = 1, HW_I2C_READ = 0, HW_ASSISTED_I2C_STATUS_SUCCESS = 1;
+constexpr uint8_t kAsicIntDig[7] = {0x03, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e}; // ASIC_INT_DIGn_ENCODER_ID
+
+constexpr uint8_t ENCODER_OBJECT_ID_INTERNAL_UNIPHY = 0x1E, ENCODER_OBJECT_ID_INTERNAL_UNIPHY1 = 0x20,
+                  ENCODER_OBJECT_ID_INTERNAL_UNIPHY2 = 0x21, ENCODER_OBJECT_ID_INTERNAL_UNIPHY3 = 0x25;
+constexpr uint8_t GRAPH_OBJECT_TYPE_ENCODER = 2;
+constexpr uint8_t ATOM_I2C_RECORD_TYPE = 1, ATOM_HPD_INT_RECORD_TYPE = 2, ATOM_MAX_OBJECT_RECORD_NUMBER = 22;
+constexpr uint16_t ATOM_DEVICE_TV_CV_SUPPORT = 0x0004 | 0x0100; // TV1 | CV
+
+const char *connector_name(uint8_t id) {
+    switch (id) {
+    case 0x01: return "DVI-I (single link)";
+    case 0x02: return "DVI-I (dual link)";
+    case 0x03: return "DVI-D (single link)";
+    case 0x04: return "DVI-D (dual link)";
+    case 0x05: return "VGA";
+    case 0x0C: return "HDMI type A";
+    case 0x0D: return "HDMI type B";
+    case 0x13: return "DisplayPort";
+    case 0x14: return "eDP";
+    default: return "other";
+    }
+}
+bool is_dp(uint8_t connector_id) { return connector_id == 0x13 || connector_id == 0x14; }
+bool is_hdmi(uint8_t connector_id) { return connector_id == 0x0C || connector_id == 0x0D; }
+
+// ---------------------------------------------------------------------------
+// DCE 11.2 registers (dword offsets, dce_11_2_d.h) for CRTC 0. Add
+// kCrtcOffset[n] for other CRTCs (vid.h CRTCn_REGISTER_OFFSET).
+// ---------------------------------------------------------------------------
+constexpr uint32_t kCrtcOffset[6] = {0x0, 0x200, 0x400, 0x2600, 0x2800, 0x2a00};
+constexpr uint32_t kHpdOffset[6] = {0x0, 0x8, 0x10, 0x18, 0x20, 0x28};
+enum : uint32_t {
+    mmVGA_RENDER_CONTROL = 0xc0,
+    mmVGA_HDP_CONTROL = 0xca,
+    mmD1VGA_CONTROL = 0xcc,
+    mmPIPE0_DMIF_BUFFER_CONTROL = 0x321,
+    mmMC_VM_FB_LOCATION = 0x809,
+    mmCONFIG_MEMSIZE = 0x150a,
+    mmHDP_MEM_COHERENCY_FLUSH_CNTL = 0x1520,
+    mmDC_HPD_INT_STATUS = 0x1898,
+    mmDC_HPD_CONTROL = 0x189a,
+    mmGRPH_ENABLE = 0x1a00,
+    mmGRPH_CONTROL = 0x1a01,
+    mmGRPH_LUT_10BIT_BYPASS = 0x1a02,
+    mmGRPH_SWAP_CNTL = 0x1a03,
+    mmGRPH_PRIMARY_SURFACE_ADDRESS = 0x1a04,
+    mmGRPH_SECONDARY_SURFACE_ADDRESS = 0x1a05,
+    mmGRPH_PITCH = 0x1a06,
+    mmGRPH_PRIMARY_SURFACE_ADDRESS_HIGH = 0x1a07,
+    mmGRPH_SECONDARY_SURFACE_ADDRESS_HIGH = 0x1a08,
+    mmGRPH_SURFACE_OFFSET_X = 0x1a09,
+    mmGRPH_SURFACE_OFFSET_Y = 0x1a0a,
+    mmGRPH_X_START = 0x1a0b,
+    mmGRPH_Y_START = 0x1a0c,
+    mmGRPH_X_END = 0x1a0d,
+    mmGRPH_Y_END = 0x1a0e,
+    mmINPUT_GAMMA_CONTROL = 0x1a10,
+    mmGRPH_UPDATE = 0x1a11,
+    mmGRPH_FLIP_CONTROL = 0x1a12,
+    mmPRESCALE_GRPH_CONTROL = 0x1a2d,
+    mmINPUT_CSC_CONTROL = 0x1a35,
+    mmOUTPUT_CSC_CONTROL = 0x1a3c,
+    mmDENORM_CONTROL = 0x1a50,
+    mmDEGAMMA_CONTROL = 0x1a58,
+    mmGAMUT_REMAP_CONTROL = 0x1a59,
+    mmCUR_CONTROL = 0x1a66,
+    mmDC_LUT_RW_MODE = 0x1a78,
+    mmDC_LUT_RW_INDEX = 0x1a79,
+    mmDC_LUT_30_COLOR = 0x1a7c,
+    mmDC_LUT_WRITE_EN_MASK = 0x1a7e,
+    mmDC_LUT_CONTROL = 0x1a80,
+    mmDC_LUT_BLACK_OFFSET_BLUE = 0x1a81,
+    mmDC_LUT_BLACK_OFFSET_GREEN = 0x1a82,
+    mmDC_LUT_BLACK_OFFSET_RED = 0x1a83,
+    mmDC_LUT_WHITE_OFFSET_BLUE = 0x1a84,
+    mmDC_LUT_WHITE_OFFSET_GREEN = 0x1a85,
+    mmDC_LUT_WHITE_OFFSET_RED = 0x1a86,
+    mmREGAMMA_CONTROL = 0x1aa0,
+    mmALPHA_CONTROL = 0x1abc,
+    mmLB_DATA_FORMAT = 0x1ac0,
+    mmLB_MEMORY_CTRL = 0x1ac1,
+    mmLB_DESKTOP_HEIGHT = 0x1ac3,
+    mmVIEWPORT_START = 0x1b5c,
+    mmVIEWPORT_SIZE = 0x1b5d,
+    mmCRTC_H_TOTAL = 0x1b80,
+    mmCRTC_V_TOTAL = 0x1b87,
+    mmCRTC_CONTROL = 0x1b9c,
+    mmCRTC_BLANK_CONTROL = 0x1b9d,
+    mmCRTC_STATUS = 0x1ba3,
+    mmCRTC_STATUS_POSITION = 0x1ba4,
+    mmCRTC_STATUS_FRAME_COUNT = 0x1ba6,
+    mmCRTC_MASTER_UPDATE_MODE = 0x1bbe,
+    mmDC_GPIO_HPD_A = 0x488d,
+};
+
+// ---------------------------------------------------------------------------
+// Device access
+// ---------------------------------------------------------------------------
+struct Device {
+    volatile uint32_t *regs = nullptr;
+    uint64_t regsSize = 0;
+    volatile uint8_t *vram = nullptr;
+    uint64_t vramSize = 0;
+    std::vector<uint8_t> rom;
+    bool offline = false; // --rom: no hardware, registers read as zero
+
+    uint32_t rd(uint32_t reg) const {
+        if (offline) return 0;
+        const uint64_t off = uint64_t(reg) * 4;
+        if (off + 4 <= regsSize) return regs[reg];
+        regs[0] = uint32_t(off); // mmMM_INDEX
+        return regs[1];          // mmMM_DATA
+    }
+    void wr(uint32_t reg, uint32_t value) const {
+        if (offline) return;
+        const uint64_t off = uint64_t(reg) * 4;
+        if (off + 4 <= regsSize) {
+            regs[reg] = value;
+            return;
+        }
+        regs[0] = uint32_t(off);
+        regs[1] = value;
+    }
+    void mask(uint32_t reg, uint32_t clear, uint32_t set) const { wr(reg, (rd(reg) & ~clear) | set); }
+};
+
+uint32_t card_rd(void *cookie, uint32_t reg) { return static_cast<Device *>(cookie)->rd(reg); }
+void card_wr(void *cookie, uint32_t reg, uint32_t value) { static_cast<Device *>(cookie)->wr(reg, value); }
+
+[[noreturn]] void die(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+    exit(1);
+}
+
+#ifdef __APPLE__
+uint64_t cf_number(CFDictionaryRef dict, const char *key) {
+    CFStringRef k = CFStringCreateWithCString(nullptr, key, kCFStringEncodingUTF8);
+    auto n = static_cast<CFNumberRef>(CFDictionaryGetValue(dict, k));
+    CFRelease(k);
+    uint64_t v = 0;
+    if (n) CFNumberGetValue(n, kCFNumberSInt64Type, &v);
+    return v;
+}
+
+void open_hardware(Device &dev) {
+    io_iterator_t it = 0;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("PectinPCIe1Device"), &it) !=
+        KERN_SUCCESS)
+        die("no PectinPCIe1Device services (is the GPU attached and the kernel current?)");
+    io_service_t gpu = 0;
+    while (io_service_t s = IOIteratorNext(it)) {
+        CFTypeRef rom = IORegistryEntryCreateCFProperty(s, CFSTR("PectinVBIOS"), kCFAllocatorDefault, 0);
+        if (rom && CFGetTypeID(rom) == CFDataGetTypeID()) {
+            const auto *bytes = CFDataGetBytePtr(static_cast<CFDataRef>(rom));
+            dev.rom.assign(bytes, bytes + CFDataGetLength(static_cast<CFDataRef>(rom)));
+            gpu = s;
+        } else {
+            IOObjectRelease(s);
+        }
+        if (rom) CFRelease(rom);
+        if (gpu) break;
+    }
+    IOObjectRelease(it);
+    if (!gpu) die("no PCIe1 display controller with a PectinVBIOS property");
+
+    int regsBar = -1, vramBar = -1;
+    uint64_t vramSize = 0;
+    CFTypeRef bars = IORegistryEntryCreateCFProperty(gpu, CFSTR("PectinBARs"), kCFAllocatorDefault, 0);
+    if (bars && CFGetTypeID(bars) == CFArrayGetTypeID()) {
+        for (CFIndex i = 0; i < CFArrayGetCount(static_cast<CFArrayRef>(bars)); ++i) {
+            auto d = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(static_cast<CFArrayRef>(bars), i));
+            const uint64_t index = cf_number(d, "index"), size = cf_number(d, "size"), flags = cf_number(d, "flags");
+            if (!(flags & 2) && size >= (256u << 10)) regsBar = int(index);
+            if ((flags & 2) && size > vramSize) {
+                vramBar = int(index);
+                vramSize = size;
+            }
+        }
+    }
+    if (bars) CFRelease(bars);
+    if (regsBar < 0 || vramBar < 0) die("could not identify the register and VRAM BARs");
+
+    io_connect_t conn = 0;
+    const kern_return_t kr = IOServiceOpen(gpu, mach_task_self(), 0, &conn);
+    IOObjectRelease(gpu);
+    if (kr != KERN_SUCCESS) die("IOServiceOpen failed (0x%x); run with sudo and a kernel with PectinPCIe1UserClient", kr);
+    mach_vm_address_t addr = 0;
+    mach_vm_size_t size = 0;
+    if (IOConnectMapMemory64(conn, uint32_t(regsBar), mach_task_self(), &addr, &size, kIOMapAnywhere) != KERN_SUCCESS)
+        die("could not map register BAR%d", regsBar);
+    dev.regs = reinterpret_cast<volatile uint32_t *>(addr);
+    dev.regsSize = size;
+    addr = 0;
+    size = 0;
+    if (IOConnectMapMemory64(conn, uint32_t(vramBar), mach_task_self(), &addr, &size, kIOMapAnywhere) != KERN_SUCCESS)
+        die("could not map VRAM BAR%d", vramBar);
+    dev.vram = reinterpret_cast<volatile uint8_t *>(addr);
+    dev.vramSize = size;
+    printf("Mapped BAR%d registers (%llu KiB) and BAR%d VRAM aperture (%llu MiB)\n", regsBar,
+           (unsigned long long)dev.regsSize >> 10, vramBar, (unsigned long long)dev.vramSize >> 20);
+}
+#else
+void open_hardware(Device &) { die("hardware access needs macOS; use --rom FILE"); }
+#endif
+
+void load_rom(Device &dev, const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) die("cannot open %s: %s", path, strerror(errno));
+    uint8_t buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) dev.rom.insert(dev.rom.end(), buf, buf + n);
+    fclose(f);
+    dev.offline = true;
+}
+
+// ---------------------------------------------------------------------------
+// ROM helpers
+// ---------------------------------------------------------------------------
+struct Rom {
+    const std::vector<uint8_t> &b;
+    uint8_t u8(uint32_t at) const { return at < b.size() ? b[at] : 0; }
+    uint16_t u16(uint32_t at) const { return uint16_t(u8(at) | u8(at + 1) << 8); }
+    uint32_t u32(uint32_t at) const { return u16(at) | uint32_t(u16(at + 2)) << 16; }
+};
+
+struct Connector {
+    uint16_t objectId = 0;    // full connector object id (type | enum | id)
+    uint16_t deviceTag = 0;   // ATOM_DEVICE_*_SUPPORT
+    uint16_t encoderEnum = 0; // full encoder object id
+    uint8_t i2cLine = 0;      // ATOM_I2C_ID_CONFIG_ACCESS byte, 0 = none
+    bool hasI2c = false;
+    int hpd = -1;             // AMDGPU_HPD_1..6 as 0..5, -1 = none
+    uint8_t id() const { return objectId & 0xff; }
+    uint8_t encoderId() const { return encoderEnum & 0xff; }
+    bool linkb() const { return ((encoderEnum >> 8) & 0xf) == 2; }
+};
+
+int hpd_from_gpio(const Device &dev, atom::Context *ctx, uint8_t gpioId) {
+    Rom rom{dev.rom};
+    uint16_t at = 0, size = 0;
+    if (!atom::data_table(ctx, kGPIO_Pin_LUT, &at, &size, nullptr, nullptr)) return -1;
+    for (uint32_t p = at + 4u; p + 4 <= uint32_t(at) + size; p += 4) {
+        if (rom.u8(p + 3) != gpioId) continue;
+        if (rom.u16(p) != mmDC_GPIO_HPD_A) return -1;
+        switch (rom.u8(p + 2)) { // ucGpioPinBitShift
+        case 0: return 0;
+        case 8: return 1;
+        case 16: return 2;
+        case 24: return 3;
+        case 26: return 4;
+        case 28: return 5;
+        default: return -1;
+        }
+    }
+    return -1;
+}
+
+// amdgpu_atombios_get_connector_info_from_object_table(), without routers.
+std::vector<Connector> connectors(const Device &dev, atom::Context *ctx) {
+    std::vector<Connector> out;
+    Rom rom{dev.rom};
+    uint16_t base = 0;
+    uint8_t frev = 0, crev = 0;
+    if (!atom::data_table(ctx, kObject_Header, &base, nullptr, &frev, &crev) || crev < 2) return out;
+    const uint16_t deviceSupport = rom.u16(base + 4);
+    const uint32_t conTable = base + rom.u16(base + 6);
+    const uint32_t encTable = base + rom.u16(base + 10);
+    const uint32_t pathTable = base + rom.u16(base + 14);
+    const uint8_t paths = rom.u8(pathTable);
+    uint32_t path = pathTable + 4;
+    for (unsigned i = 0; i < paths; ++i) {
+        const uint16_t tag = rom.u16(path), size = rom.u16(path + 2), conObj = rom.u16(path + 4);
+        const uint32_t here = path;
+        path += size;
+        if (!(deviceSupport & tag) || (tag & ATOM_DEVICE_TV_CV_SUPPORT) || size < 8) continue;
+        Connector c;
+        c.objectId = conObj;
+        c.deviceTag = tag;
+        for (unsigned j = 0; j < (size - 8u) / 2u; ++j) {
+            const uint16_t obj = rom.u16(here + 8 + 2 * j);
+            if (((obj >> 12) & 0xf) != GRAPH_OBJECT_TYPE_ENCODER) continue;
+            for (unsigned k = 0; k < rom.u8(encTable); ++k)
+                if (rom.u16(encTable + 4 + 8 * k) == obj) c.encoderEnum = obj;
+        }
+        for (unsigned j = 0; j < rom.u8(conTable); ++j) {
+            const uint32_t object = conTable + 4 + 8 * j;
+            if (rom.u16(object) != conObj) continue;
+            uint32_t rec = base + rom.u16(object + 4);
+            for (unsigned guard = 0; guard < 64; ++guard) {
+                const uint8_t type = rom.u8(rec), len = rom.u8(rec + 1);
+                if (!len || !type || type > ATOM_MAX_OBJECT_RECORD_NUMBER) break;
+                if (type == ATOM_I2C_RECORD_TYPE) {
+                    c.i2cLine = rom.u8(rec + 2);
+                    c.hasI2c = true;
+                } else if (type == ATOM_HPD_INT_RECORD_TYPE) {
+                    c.hpd = hpd_from_gpio(dev, ctx, rom.u8(rec + 2));
+                }
+                rec += len;
+            }
+            break;
+        }
+        out.push_back(c);
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Command table helpers
+// ---------------------------------------------------------------------------
+struct Args {
+    uint32_t ps[16] = {};
+    uint8_t *bytes() { return reinterpret_cast<uint8_t *>(ps); }
+    void u8(unsigned at, uint8_t v) { bytes()[at] = v; }
+    void u16(unsigned at, uint16_t v) { memcpy(bytes() + at, &v, 2); }
+    void u32(unsigned at, uint32_t v) { memcpy(bytes() + at, &v, 4); }
+    uint8_t get8(unsigned at) { return bytes()[at]; }
+    uint32_t get32(unsigned at) {
+        uint32_t v;
+        memcpy(&v, bytes() + at, 4);
+        return v;
+    }
+};
+
+const char *command_name(int index) {
+    switch (index) {
+    case kDIGxEncoderControl: return "DIGxEncoderControl";
+    case kSetPixelClock: return "SetPixelClock";
+    case kEnableDispPowerGating: return "EnableDispPowerGating";
+    case kEnableScaler: return "EnableScaler";
+    case kBlankCRTC: return "BlankCRTC";
+    case kEnableCRTC: return "EnableCRTC";
+    case kSetCRTC_OverScan: return "SetCRTC_OverScan";
+    case kSelectCRTC_Source: return "SelectCRTC_Source";
+    case kUpdateCRTC_DoubleBufferRegisters: return "UpdateCRTC_DoubleBufferRegisters";
+    case kSetDCEClock: return "SetDCEClock";
+    case kSetCRTC_UsingDTDTiming: return "SetCRTC_UsingDTDTiming";
+    case kProcessI2cChannelTransaction: return "ProcessI2cChannelTransaction";
+    case kDIG1TransmitterControl: return "UNIPHYTransmitterControl";
+    default: return "?";
+    }
+}
+
+bool verbose = false;
+
+int run(atom::Context *ctx, int index, Args &a) {
+    uint8_t frev = 0, crev = 0;
+    if (!atom::command_revision(ctx, index, &frev, &crev)) {
+        printf("  %s: not in this VBIOS, skipped\n", command_name(index));
+        return -1;
+    }
+    const int r = atom::execute_table(ctx, index, a.ps, 16);
+    if (verbose || r || atom::errors(ctx))
+        printf("  %s v%u.%u -> %s (%u tables, %u problems)\n", command_name(index), frev, crev, r ? "FAILED" : "ok",
+               atom::tables_run(ctx), atom::errors(ctx));
+    return r;
+}
+
+uint8_t command_crev(atom::Context *ctx, int index) {
+    uint8_t frev = 0, crev = 0;
+    return atom::command_revision(ctx, index, &frev, &crev) ? crev : 0;
+}
+
+// ---------------------------------------------------------------------------
+// EDID over the VBIOS's hardware-assisted I2C (amdgpu_atombios_i2c_xfer)
+// ---------------------------------------------------------------------------
+bool i2c(atom::Context *ctx, uint8_t line, uint8_t flags, uint8_t reg, uint8_t count) {
+    Args a;
+    a.u8(0, 50);           // ucI2CSpeed, kHz
+    a.u8(1, reg);          // ucRegIndex
+    a.u16(2, 0);           // lpI2CDataOut
+    a.u8(4, flags);        // ucFlag
+    a.u8(5, count);        // ucTransBytes
+    a.u8(6, 0x50 << 1);    // ucSlaveAddr
+    a.u8(7, line);         // ucLineNumber
+    atom::execute_table(ctx, kProcessI2cChannelTransaction, a.ps, 16);
+    return a.get8(1) == HW_ASSISTED_I2C_STATUS_SUCCESS; // ucStatus shares the byte with ucRegIndex
+}
+
+bool read_edid(atom::Context *ctx, const Connector &c, uint8_t edid[128]) {
+    if (!c.hasI2c || !command_crev(ctx, kProcessI2cChannelTransaction)) return false;
+    if (!i2c(ctx, c.i2cLine, HW_I2C_WRITE, 0, 0)) return false;
+    if (!i2c(ctx, c.i2cLine, HW_I2C_READ, 0, 128)) return false;
+    uint32_t bytes = 0;
+    const uint8_t *scratch = atom::scratch(ctx, &bytes);
+    if (bytes < 128) return false;
+    memcpy(edid, scratch, 128);
+    static const uint8_t header[8] = {0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0};
+    uint8_t sum = 0;
+    for (int i = 0; i < 128; ++i) sum = uint8_t(sum + edid[i]);
+    return !memcmp(edid, header, 8) && sum == 0;
+}
+
+// ---------------------------------------------------------------------------
+// Modes
+// ---------------------------------------------------------------------------
+struct Mode {
+    uint32_t clock; // kHz
+    uint16_t hdisplay, hsync_start, hsync_end, htotal;
+    uint16_t vdisplay, vsync_start, vsync_end, vtotal;
+    bool nhsync, nvsync;
+};
+constexpr Mode k1080p = {148500, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, false, false};
+constexpr Mode k720p = {74250, 1280, 1390, 1430, 1650, 720, 725, 730, 750, false, false};
+constexpr Mode k1024x768 = {65000, 1024, 1048, 1184, 1344, 768, 771, 777, 806, true, true};
+
+bool edid_preferred(const uint8_t *e, Mode &m) {
+    const uint8_t *d = e + 54;
+    const uint32_t clock = (d[0] | d[1] << 8) * 10u;
+    if (!clock) return false;
+    const uint16_t hact = uint16_t(d[2] | (d[4] & 0xf0) << 4), hbl = uint16_t(d[3] | (d[4] & 0x0f) << 8);
+    const uint16_t vact = uint16_t(d[5] | (d[7] & 0xf0) << 4), vbl = uint16_t(d[6] | (d[7] & 0x0f) << 8);
+    const uint16_t hso = uint16_t(d[8] | (d[11] & 0xc0) << 2), hsw = uint16_t(d[9] | (d[11] & 0x30) << 4);
+    const uint16_t vso = uint16_t((d[10] >> 4) | (d[11] & 0x0c) << 2), vsw = uint16_t((d[10] & 0x0f) | (d[11] & 0x03) << 4);
+    if (d[17] & 0x80) return false; // interlaced
+    m = {clock,
+         hact, uint16_t(hact + hso), uint16_t(hact + hso + hsw), uint16_t(hact + hbl),
+         vact, uint16_t(vact + vso), uint16_t(vact + vso + vsw), uint16_t(vact + vbl),
+         !(d[17] & 0x02), !(d[17] & 0x04)};
+    return true;
+}
+
+void print_mode(const char *label, const Mode &m) {
+    printf("%s %ux%u, %.2f MHz, %.2f Hz, %chsync %cvsync\n", label, m.hdisplay, m.vdisplay, m.clock / 1000.0,
+           m.clock * 1000.0 / (double(m.htotal) * m.vtotal), m.nhsync ? '-' : '+', m.nvsync ? '-' : '+');
+}
+
+void print_edid(const uint8_t *e) {
+    const char vendor[4] = {char('@' + ((e[8] >> 2) & 0x1f)), char('@' + (((e[8] & 3) << 3) | (e[9] >> 5))),
+                            char('@' + (e[9] & 0x1f)), 0};
+    char name[14] = {};
+    for (int b = 54; b <= 108; b += 18)
+        if (!e[b] && !e[b + 1] && e[b + 3] == 0xfc)
+            for (int i = 0; i < 13 && e[b + 5 + i] != '\n'; ++i) name[i] = char(e[b + 5 + i]);
+    printf("    EDID %u.%u, %s %s, product 0x%04x\n", e[18], e[19], vendor, name, e[10] | e[11] << 8);
+    Mode m;
+    if (edid_preferred(e, m)) print_mode("    preferred:", m);
+}
+
+// ---------------------------------------------------------------------------
+// Mode set (dce_v11_0.c legacy path, CRTC 0)
+// ---------------------------------------------------------------------------
+struct Plan {
+    Connector con;
+    Mode mode;
+    uint8_t crtc = 0;
+    uint8_t encoderMode = ATOM_ENCODER_MODE_DVI;
+    int dig = 0;
+    uint8_t pll = 0;
+    uint64_t fbOffset = 16u << 20; // VRAM offset of the scanout surface
+};
+
+int pick_dig(const Connector &c) { // dce_v11_0_pick_dig_encoder
+    switch (c.encoderId()) {
+    case ENCODER_OBJECT_ID_INTERNAL_UNIPHY: return c.linkb() ? 1 : 0;
+    case ENCODER_OBJECT_ID_INTERNAL_UNIPHY1: return c.linkb() ? 3 : 2;
+    case ENCODER_OBJECT_ID_INTERNAL_UNIPHY2: return c.linkb() ? 5 : 4;
+    case ENCODER_OBJECT_ID_INTERNAL_UNIPHY3: return 6;
+    default: return -1;
+    }
+}
+uint8_t pick_pll(const Connector &c) { // dce_v11_0_pick_pll, Polaris branch
+    switch (c.encoderId()) {
+    case ENCODER_OBJECT_ID_INTERNAL_UNIPHY: return ATOM_COMBOPHY_PLL0 + (c.linkb() ? 1 : 0);
+    case ENCODER_OBJECT_ID_INTERNAL_UNIPHY1: return ATOM_COMBOPHY_PLL0 + (c.linkb() ? 3 : 2);
+    case ENCODER_OBJECT_ID_INTERNAL_UNIPHY2: return ATOM_COMBOPHY_PLL0 + (c.linkb() ? 5 : 4);
+    default: return 0xff;
+    }
+}
+uint8_t phy_id(const Connector &c) { // ATOM_PHY_ID_UNIPHYA..G
+    switch (c.encoderId()) {
+    case ENCODER_OBJECT_ID_INTERNAL_UNIPHY: return c.linkb() ? 1 : 0;
+    case ENCODER_OBJECT_ID_INTERNAL_UNIPHY1: return c.linkb() ? 3 : 2;
+    case ENCODER_OBJECT_ID_INTERNAL_UNIPHY2: return c.linkb() ? 5 : 4;
+    case ENCODER_OBJECT_ID_INTERNAL_UNIPHY3: return 6;
+    default: return 0;
+    }
+}
+
+int transmitter(atom::Context *ctx, const Plan &p, uint8_t action) { // DIG_TRANSMITTER_CONTROL_PARAMETERS_V1_6
+    if (command_crev(ctx, kDIG1TransmitterControl) != 6) {
+        printf("  UNIPHYTransmitterControl revision %u is not supported (need 1.6)\n",
+               command_crev(ctx, kDIG1TransmitterControl));
+        return -1;
+    }
+    Args a;
+    a.u8(0, phy_id(p.con));
+    a.u8(1, action);
+    a.u8(2, p.encoderMode);                                         // ucDigMode
+    a.u8(3, 4);                                                     // ucLaneNum: single link
+    a.u32(4, p.mode.clock / 10);                                    // ulSymClock, 10 kHz
+    a.u8(8, p.con.hpd >= 0 ? uint8_t(p.con.hpd + 1) : 0);           // ucHPDSel
+    a.u8(9, uint8_t(1u << (action == ATOM_TRANSMITTER_ACTION_INIT ? 0 : p.dig))); // ucDigEncoderSel
+    a.u8(10, p.con.id());                                           // ucConnObjId
+    return run(ctx, kDIG1TransmitterControl, a);
+}
+
+int dig_encoder(atom::Context *ctx, const Plan &p, uint8_t action) { // DIG_ENCODER_CONTROL_PARAMETERS_V5
+    if (command_crev(ctx, kDIGxEncoderControl) != 5) {
+        printf("  DIGxEncoderControl revision %u is not supported (need 1.5)\n", command_crev(ctx, kDIGxEncoderControl));
+        return -1;
+    }
+    Args a;
+    a.u8(0, uint8_t(p.dig));
+    a.u8(1, action);
+    if (action == ATOM_ENCODER_CMD_SETUP) { // ENCODER_STREAM_SETUP_PARAMETERS_V5
+        a.u8(2, p.encoderMode);
+        a.u8(3, 4);
+        a.u32(4, p.mode.clock / 10);
+        a.u8(8, PANEL_8BIT_PER_COLOR);
+        a.u8(9, 0);
+    } else if (action == ATOM_ENCODER_CMD_SETUP_PANEL_MODE) {
+        a.u8(2, 0); // DP_PANEL_MODE_EXTERNAL_DP_MODE
+    }
+    return run(ctx, kDIGxEncoderControl, a);
+}
+
+int crtc_cmd(atom::Context *ctx, int index, uint8_t crtc, uint8_t value) {
+    Args a;
+    a.u8(0, crtc);
+    a.u8(1, value);
+    return run(ctx, index, a);
+}
+
+int set_dce_clock(atom::Context *ctx, uint32_t freq10k, uint8_t type, uint8_t src, uint32_t *actual) {
+    Args a;
+    a.u32(0, freq10k);
+    a.u8(4, type);
+    a.u8(5, src);
+    const int r = run(ctx, kSetDCEClock, a);
+    if (actual) *actual = a.get32(0);
+    return r;
+}
+
+void load_lut(const Device &d, uint32_t o) { // dce_v11_0_crtc_load_lut with an identity ramp
+    d.mask(mmINPUT_CSC_CONTROL + o, 0x3, 0);
+    d.mask(mmPRESCALE_GRPH_CONTROL + o, 0, 0x10);
+    d.mask(mmINPUT_GAMMA_CONTROL + o, 0x1, 0);
+    d.wr(mmDC_LUT_CONTROL + o, 0);
+    d.wr(mmDC_LUT_BLACK_OFFSET_BLUE + o, 0);
+    d.wr(mmDC_LUT_BLACK_OFFSET_GREEN + o, 0);
+    d.wr(mmDC_LUT_BLACK_OFFSET_RED + o, 0);
+    d.wr(mmDC_LUT_WHITE_OFFSET_BLUE + o, 0xffff);
+    d.wr(mmDC_LUT_WHITE_OFFSET_GREEN + o, 0xffff);
+    d.wr(mmDC_LUT_WHITE_OFFSET_RED + o, 0xffff);
+    d.wr(mmDC_LUT_RW_MODE + o, 0);
+    d.wr(mmDC_LUT_WRITE_EN_MASK + o, 0x7);
+    d.wr(mmDC_LUT_RW_INDEX + o, 0);
+    for (uint32_t i = 0; i < 256; ++i) {
+        const uint32_t v = (i << 8 | i) & 0xffc0; // 16-bit gamma entry, as drm's linear table
+        d.wr(mmDC_LUT_30_COLOR + o, (v << 14) | (v << 4) | (v >> 6));
+    }
+    d.mask(mmDEGAMMA_CONTROL + o, 0x3 | 0x300 | 0x3000, 0);
+    d.mask(mmGAMUT_REMAP_CONTROL + o, 0x3, 0);
+    d.mask(mmREGAMMA_CONTROL + o, 0x7, 0);
+    d.mask(mmOUTPUT_CSC_CONTROL + o, 0x7, 0);
+    d.wr(mmDENORM_CONTROL + o, 0);
+    d.mask(mmALPHA_CONTROL + o, 0, 0x2);
+}
+
+void vga_enable(const Device &d, uint8_t crtc, bool on) {
+    const uint32_t reg = mmD1VGA_CONTROL + 2u * crtc;
+    d.wr(reg, (d.rd(reg) & ~1u) | (on ? 1u : 0u));
+}
+
+uint64_t fb_base(const Device &d) { return uint64_t(d.rd(mmMC_VM_FB_LOCATION) & 0xffff) << 24; }
+
+void set_base(const Device &d, const Plan &p) { // dce_v11_0_crtc_do_set_base, linear XRGB8888
+    const uint32_t o = kCrtcOffset[p.crtc];
+    const uint64_t surface = fb_base(d) + p.fbOffset;
+    const uint32_t format = (2u << 0) | (0u << 8); // GRPH_DEPTH 32 bpp, GRPH_FORMAT ARGB8888, linear
+    vga_enable(d, p.crtc, false);
+    d.mask(mmGRPH_FLIP_CONTROL + o, 0x1, 0);
+    d.wr(mmGRPH_PRIMARY_SURFACE_ADDRESS_HIGH + o, uint32_t(surface >> 32));
+    d.wr(mmGRPH_SECONDARY_SURFACE_ADDRESS_HIGH + o, uint32_t(surface >> 32));
+    d.wr(mmGRPH_PRIMARY_SURFACE_ADDRESS + o, uint32_t(surface) & 0xffffff00u);
+    d.wr(mmGRPH_SECONDARY_SURFACE_ADDRESS + o, uint32_t(surface) & 0xffffff00u);
+    d.wr(mmGRPH_CONTROL + o, format);
+    d.wr(mmGRPH_SWAP_CNTL + o, 0);
+    d.mask(mmGRPH_LUT_10BIT_BYPASS + o, 0x100, 0);
+    d.wr(mmGRPH_SURFACE_OFFSET_X + o, 0);
+    d.wr(mmGRPH_SURFACE_OFFSET_Y + o, 0);
+    d.wr(mmGRPH_X_START + o, 0);
+    d.wr(mmGRPH_Y_START + o, 0);
+    d.wr(mmGRPH_X_END + o, p.mode.hdisplay);
+    d.wr(mmGRPH_Y_END + o, p.mode.vdisplay);
+    d.wr(mmGRPH_PITCH + o, p.mode.hdisplay);
+    d.wr(mmGRPH_ENABLE + o, 1);
+    d.wr(mmLB_DESKTOP_HEIGHT + o, p.mode.vdisplay);
+    d.wr(mmVIEWPORT_START + o, 0);
+    d.wr(mmVIEWPORT_SIZE + o, uint32_t(p.mode.hdisplay) << 16 | ((p.mode.vdisplay + 1u) & ~1u));
+    d.wr(mmCRTC_MASTER_UPDATE_MODE + o, 0);
+    printf("  surface at MC 0x%llx (VRAM +%llu MiB), pitch %u px\n", (unsigned long long)surface,
+           (unsigned long long)(p.fbOffset >> 20), p.mode.hdisplay);
+}
+
+void line_buffer(const Device &d, const Plan &p) { // dce_v11_0_line_buffer_adjust
+    const uint32_t o = kCrtcOffset[p.crtc];
+    const uint32_t memCfg = p.mode.hdisplay < 1920 ? 1 : p.mode.hdisplay < 2560 ? 2 : 0;
+    const uint32_t alloc = p.mode.hdisplay < 2560 ? 2 : 4;
+    d.mask(mmLB_MEMORY_CTRL + o, 0x300000, memCfg << 20);
+    d.mask(mmPIPE0_DMIF_BUFFER_CONTROL + p.crtc, 0x7, alloc);
+    for (int i = 0; i < 100000; ++i)
+        if (d.rd(mmPIPE0_DMIF_BUFFER_CONTROL + p.crtc) & 0x10) return;
+    printf("  warning: DMIF buffer allocation did not complete\n");
+}
+
+void flush_hdp(const Device &d) {
+    d.wr(mmHDP_MEM_COHERENCY_FLUSH_CNTL, 1);
+    (void)d.rd(mmHDP_MEM_COHERENCY_FLUSH_CNTL);
+}
+
+void draw_pattern(const Device &d, const Plan &p) {
+    const uint32_t w = p.mode.hdisplay, h = p.mode.vdisplay;
+    if (p.fbOffset + uint64_t(w) * h * 4 > d.vramSize) die("framebuffer does not fit in the VRAM aperture");
+    auto *fb = reinterpret_cast<volatile uint32_t *>(d.vram + p.fbOffset);
+    static const uint32_t bars[8] = {0xffffff, 0xffff00, 0x00ffff, 0x00ff00, 0xff00ff, 0xff0000, 0x0000ff, 0x000000};
+    std::vector<uint32_t> row(w);
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            uint32_t c;
+            if (x < 4 || y < 4 || x >= w - 4 || y >= h - 4) c = 0xffffff;              // border
+            else if (y < h * 2 / 3) c = bars[x * 8 / w];                              // colour bars
+            else if (y < h * 5 / 6) { const uint32_t v = x * 255 / (w - 1); c = v << 16 | v << 8 | v; } // ramp
+            else c = ((x / 32 + y / 32) & 1) ? 0xffffff : 0x000000;                  // checkerboard
+            row[x] = 0xff000000u | c;
+        }
+        for (uint32_t x = 0; x < w; ++x) fb[uint64_t(y) * w + x] = row[x];
+    }
+    flush_hdp(d);
+    printf("  drew a %ux%u test pattern\n", w, h);
+}
+
+void report_crtc(const Device &d, uint8_t crtc) {
+    const uint32_t o = kCrtcOffset[crtc];
+    const uint32_t f0 = d.rd(mmCRTC_STATUS_FRAME_COUNT + o);
+    usleep(100000);
+    const uint32_t f1 = d.rd(mmCRTC_STATUS_FRAME_COUNT + o);
+    printf("  CRTC%u: CONTROL=0x%08x BLANK=0x%08x H_TOTAL=%u V_TOTAL=%u GRPH_ENABLE=%u frames +%u in 100 ms\n", crtc,
+           d.rd(mmCRTC_CONTROL + o), d.rd(mmCRTC_BLANK_CONTROL + o), d.rd(mmCRTC_H_TOTAL + o) + 1,
+           d.rd(mmCRTC_V_TOTAL + o) + 1, d.rd(mmGRPH_ENABLE + o) & 1, f1 - f0);
+}
+
+int modeset(const Device &d, atom::Context *ctx, Plan &p) {
+    const uint8_t pixCrev = command_crev(ctx, kSetPixelClock);
+    if (pixCrev != 7) {
+        printf("SetPixelClock revision 1.%u is not supported yet (this path needs 1.7)\n", pixCrev);
+        return 1;
+    }
+    p.dig = pick_dig(p.con);
+    p.pll = pick_pll(p.con);
+    if (p.dig < 0 || p.pll == 0xff) {
+        printf("connector's encoder 0x%02x is not a UNIPHY\n", p.con.encoderId());
+        return 1;
+    }
+    const uint32_t o = kCrtcOffset[p.crtc];
+    printf("Mode set on CRTC%u: DIG%d, PHY %u, PLL %u, %s\n", p.crtc, p.dig, phy_id(p.con), p.pll,
+           p.encoderMode == ATOM_ENCODER_MODE_HDMI ? "HDMI" : "DVI (TMDS)");
+    print_mode("  mode", p.mode);
+
+    // hw_init: disable VGA rendering, init the PHYs, set the display engine clocks.
+    d.mask(mmVGA_HDP_CONTROL, 0, 0x10);
+    d.mask(mmVGA_RENDER_CONTROL, 0x30000, 0);
+    Args a;
+    a.u8(1, ATOM_INIT);
+    run(ctx, kEnableDispPowerGating, a);
+    transmitter(ctx, p, ATOM_TRANSMITTER_ACTION_INIT);
+    Rom rom{d.rom};
+    uint16_t fwi = 0;
+    uint32_t dispclk = 0;
+    if (atom::data_table(ctx, kFirmwareInfo, &fwi, nullptr, nullptr, nullptr)) dispclk = rom.u32(fwi + 40u);
+    if (!dispclk) dispclk = 60000;
+    uint32_t actual = 0;
+    set_dce_clock(ctx, dispclk, DCE_CLOCK_TYPE_DISPCLK, ATOM_GCK_DFS, &actual);
+    printf("  DISPCLK %u MHz requested, %u MHz set\n", dispclk / 100, actual / 100);
+    set_dce_clock(ctx, 0, DCE_CLOCK_TYPE_DPREFCLK, ATOM_GCK_DFS, nullptr);
+    if (p.con.hpd >= 0) d.mask(mmDC_HPD_CONTROL + kHpdOffset[p.con.hpd], 0, 0x10000000);
+
+    // encoder prepare: route the DIG to the CRTC.
+    Args src;
+    src.u8(0, p.crtc);
+    src.u8(1, kAsicIntDig[p.dig]);
+    src.u8(2, p.encoderMode);
+    src.u8(3, PANEL_8BIT_PER_COLOR); // v1.3 ucDstBpc; ignored by v1.2
+    run(ctx, kSelectCRTC_Source, src);
+
+    // crtc prepare: ungate, lock double-buffered registers, CRTC off.
+    crtc_cmd(ctx, kEnableDispPowerGating, p.crtc, ATOM_DISABLE);
+    crtc_cmd(ctx, kUpdateCRTC_DoubleBufferRegisters, p.crtc, ATOM_ENABLE);
+    crtc_cmd(ctx, kEnableCRTC, p.crtc, ATOM_DISABLE);
+
+    // crtc mode_set: pixel clock, timing, surface, no overscan or scaling.
+    Args pix; // PIXEL_CLOCK_PARAMETERS_V7
+    pix.u32(0, p.mode.clock * 10);
+    pix.u8(4, p.pll);
+    pix.u8(5, p.con.encoderId());
+    pix.u8(6, p.encoderMode);
+    pix.u8(7, 0);
+    pix.u8(8, p.crtc);
+    pix.u8(9, 0);
+    run(ctx, kSetPixelClock, pix);
+    Args t; // SET_CRTC_USING_DTD_TIMING_PARAMETERS
+    t.u16(0, p.mode.hdisplay);
+    t.u16(2, uint16_t(p.mode.htotal - p.mode.hdisplay));
+    t.u16(4, p.mode.vdisplay);
+    t.u16(6, uint16_t(p.mode.vtotal - p.mode.vdisplay));
+    t.u16(8, uint16_t(p.mode.hsync_start - p.mode.hdisplay));
+    t.u16(10, uint16_t(p.mode.hsync_end - p.mode.hsync_start));
+    t.u16(12, uint16_t(p.mode.vsync_start - p.mode.vdisplay));
+    t.u16(14, uint16_t(p.mode.vsync_end - p.mode.vsync_start));
+    t.u16(16, uint16_t((p.mode.nvsync ? ATOM_VSYNC_POLARITY : 0) | (p.mode.nhsync ? ATOM_HSYNC_POLARITY : 0)));
+    t.u8(20, p.crtc);
+    run(ctx, kSetCRTC_UsingDTDTiming, t);
+    set_base(d, p);
+    line_buffer(d, p);
+    Args os; // SET_CRTC_OVERSCAN_PARAMETERS: all borders zero
+    os.u8(8, p.crtc);
+    run(ctx, kSetCRTC_OverScan, os);
+    crtc_cmd(ctx, kEnableScaler, p.crtc, 0); // ATOM_SCALER_DISABLE
+    d.mask(mmCUR_CONTROL + o, 0x1, 0);        // hide the cursor
+
+    // encoder mode_set: transmitter off, progressive line buffer.
+    transmitter(ctx, p, ATOM_TRANSMITTER_ACTION_DISABLE);
+    d.mask(mmLB_DATA_FORMAT + o, 0x8, 0);
+
+    draw_pattern(d, p);
+
+    // crtc commit: CRTC on, unblank, LUT, unlock.
+    crtc_cmd(ctx, kEnableCRTC, p.crtc, ATOM_ENABLE);
+    vga_enable(d, p.crtc, true);
+    crtc_cmd(ctx, kBlankCRTC, p.crtc, ATOM_DISABLE);
+    vga_enable(d, p.crtc, false);
+    load_lut(d, o);
+    crtc_cmd(ctx, kUpdateCRTC_DoubleBufferRegisters, p.crtc, ATOM_DISABLE);
+
+    // encoder commit: DIG stream setup, panel mode, transmitter on.
+    dig_encoder(ctx, p, ATOM_ENCODER_CMD_SETUP);
+    dig_encoder(ctx, p, ATOM_ENCODER_CMD_SETUP_PANEL_MODE);
+    transmitter(ctx, p, ATOM_TRANSMITTER_ACTION_ENABLE);
+
+    report_crtc(d, p.crtc);
+    return 0;
+}
+
+int disable(const Device &d, atom::Context *ctx, Plan &p) {
+    p.dig = pick_dig(p.con);
+    transmitter(ctx, p, ATOM_TRANSMITTER_ACTION_DISABLE);
+    vga_enable(d, p.crtc, true);
+    crtc_cmd(ctx, kBlankCRTC, p.crtc, ATOM_ENABLE);
+    vga_enable(d, p.crtc, false);
+    crtc_cmd(ctx, kEnableCRTC, p.crtc, ATOM_DISABLE);
+    d.wr(mmGRPH_ENABLE + kCrtcOffset[p.crtc], 0);
+    report_crtc(d, p.crtc);
+    return 0;
+}
+
+void usage() {
+    fprintf(stderr,
+            "usage: sudo pectin-amdgpu [options] info|modeset|pattern|off\n"
+            "       pectin-amdgpu --rom FILE info\n"
+            "options:\n"
+            "  --connector N   connector index from 'info' (default: first with a monitor, else 0)\n"
+            "  --mode M        edid (default), 1080p, 720p or 1024x768\n"
+            "  --hdmi          HDMI encoder mode instead of DVI (no audio either way)\n"
+            "  --rom FILE      parse a VBIOS dump instead of the attached card (info only)\n"
+            "  -v              trace every AtomBIOS command table\n");
+    exit(2);
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    const char *romPath = nullptr, *modeName = "edid", *command = nullptr;
+    int connectorIndex = -1;
+    bool hdmi = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--rom" && i + 1 < argc) romPath = argv[++i];
+        else if (a == "--connector" && i + 1 < argc) connectorIndex = atoi(argv[++i]);
+        else if (a == "--mode" && i + 1 < argc) modeName = argv[++i];
+        else if (a == "--hdmi") hdmi = true;
+        else if (a == "-v") verbose = g_atom_trace = true;
+        else if (a[0] != '-' && !command) command = argv[i];
+        else usage();
+    }
+    if (!command) usage();
+    const std::string cmd = command;
+    if (cmd != "info" && cmd != "modeset" && cmd != "pattern" && cmd != "off") usage();
+
+    Device dev;
+    if (romPath) {
+        if (cmd != "info") die("--rom only supports 'info'");
+        load_rom(dev, romPath);
+    } else {
+        open_hardware(dev);
+    }
+    atom::Card card{&dev, card_rd, card_wr};
+    atom::Context *ctx = atom::parse(card, dev.rom.data(), uint32_t(dev.rom.size()));
+    if (!ctx) die("the VBIOS is not a usable AtomBIOS image");
+
+    if (!dev.offline) {
+        const uint32_t memsize = dev.rd(mmCONFIG_MEMSIZE);
+        printf("CONFIG_MEMSIZE %u MiB, FB at MC 0x%llx\n", memsize, (unsigned long long)fb_base(dev));
+        if (!memsize || memsize == 0xffffffffu) die("the GPU is not posted; boot a kernel with AtomBIOS post support");
+    }
+
+    const auto cons = connectors(dev, ctx);
+    std::vector<bool> monitor(cons.size());
+    std::vector<Mode> preferred(cons.size());
+    std::vector<bool> hasPreferred(cons.size());
+
+    if (cmd == "info") {
+        static const int tables[] = {kSetPixelClock, kSetDCEClock, kDIGxEncoderControl, kDIG1TransmitterControl,
+                                     kSelectCRTC_Source, kSetCRTC_UsingDTDTiming, kEnableCRTC, kBlankCRTC,
+                                     kEnableDispPowerGating, kUpdateCRTC_DoubleBufferRegisters,
+                                     kProcessI2cChannelTransaction};
+        printf("Command tables:");
+        for (int t : tables) {
+            uint8_t f = 0, c = 0;
+            if (atom::command_revision(ctx, t, &f, &c)) printf(" %s %u.%u,", command_name(t), f, c);
+            else printf(" %s absent,", command_name(t));
+        }
+        printf("\n");
+    }
+    for (size_t i = 0; i < cons.size(); ++i) {
+        const auto &c = cons[i];
+        uint8_t edid[128];
+        if (!dev.offline && read_edid(ctx, c, edid)) {
+            monitor[i] = true;
+            hasPreferred[i] = edid_preferred(edid, preferred[i]);
+        }
+        if (cmd == "info") {
+            printf("Connector %zu: %s (object 0x%04x), encoder 0x%02x link %c, DDC line 0x%02x, HPD %d%s\n", i,
+                   connector_name(c.id()), c.objectId, c.encoderId(), c.linkb() ? 'B' : 'A', c.i2cLine, c.hpd + 1,
+                   dev.offline ? "" : monitor[i] ? ", monitor present" : ", no monitor answered on DDC");
+            if (monitor[i]) print_edid(edid);
+        }
+    }
+    if (cmd == "info") {
+        if (!dev.offline)
+            for (uint8_t crtc = 0; crtc < 6; ++crtc) report_crtc(dev, crtc);
+        atom::destroy(ctx);
+        return 0;
+    }
+
+    if (cons.empty()) die("no connectors found in the VBIOS object table");
+    if (connectorIndex < 0) {
+        connectorIndex = 0;
+        for (size_t i = 0; i < cons.size(); ++i)
+            if (monitor[i] && !is_dp(cons[i].id())) {
+                connectorIndex = int(i);
+                break;
+            }
+    }
+    if (connectorIndex >= int(cons.size())) die("no connector %d", connectorIndex);
+    Plan p;
+    p.con = cons[size_t(connectorIndex)];
+    if (is_dp(p.con.id())) die("connector %d is DisplayPort; this tool only drives TMDS (DVI/HDMI) so far", connectorIndex);
+    p.encoderMode = hdmi && is_hdmi(p.con.id()) ? ATOM_ENCODER_MODE_HDMI : ATOM_ENCODER_MODE_DVI;
+    const std::string m = modeName;
+    if (m == "1080p") p.mode = k1080p;
+    else if (m == "720p") p.mode = k720p;
+    else if (m == "1024x768") p.mode = k1024x768;
+    else if (m == "edid") {
+        p.mode = k1080p;
+        if (hasPreferred[size_t(connectorIndex)] && preferred[size_t(connectorIndex)].clock <= 165000)
+            p.mode = preferred[size_t(connectorIndex)];
+        else if (hasPreferred[size_t(connectorIndex)])
+            printf("EDID prefers a mode above 165 MHz; using 1080p60 instead\n");
+    } else usage();
+
+    int r = 0;
+    if (cmd == "modeset") r = modeset(dev, ctx, p);
+    else if (cmd == "pattern") draw_pattern(dev, p);
+    else if (cmd == "off") r = disable(dev, ctx, p);
+    atom::destroy(ctx);
+    return r;
+}
