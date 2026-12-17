@@ -6,6 +6,7 @@
 #include "cooling.hpp"
 #include "header_config.hpp"
 #include "console.hpp"
+#include "pcie.hpp"
 namespace pectin::hevc { uint32_t identity_valid=0u; }
 
 #include "vma2_kpi.hpp"
@@ -73,6 +74,7 @@ struct State {
     bool have_eth_mac;
     uint8_t eth_mac[6];
     uint32_t record_hits;   /* disks published pre-root because they hold the partition */
+    uint32_t pcie1_speed;   /* max-link-speed on pcie@1000110000, 0 until the FDT is read */
 };
 State g{};
 
@@ -395,6 +397,8 @@ const char *read_firmware_fdt() noexcept {
     if (!why) {
         const firmware::Tree tree{copy, static_cast<uint32_t>(size)};
         g.fan_config=fan::discover(tree);
+        const auto speed = tree.get("/axi/pcie@1000110000", "max-link-speed");
+        g.pcie1_speed = platform::pcie::link_speed_limit(speed.bytes, speed.size);
         g.ports=header::discover(tree,console::select(tree)==console::Route::header,targets);
     }
     if (!g.ports.valid) while (targets) {
@@ -472,6 +476,10 @@ const char *hdmi_audio_route(uint32_t port, uint32_t &dma_request) noexcept {
 }
 
 const header::Config &ports() noexcept { return g.ports; }
+
+uint32_t pcie1_link_speed() noexcept {
+    return g.pcie1_speed ? g.pcie1_speed : platform::pcie::default_link_speed;
+}
 
 const fan::Config &cooling() noexcept { return g.fan_config; }
 

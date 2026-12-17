@@ -46,6 +46,10 @@ const char *hdmi_audio_route(uint32_t port, uint32_t &dma_request) noexcept;
 /* Read the factory Ethernet MAC patched by Pi 5 / CM5 EEPROM into firmware FDT ethernet@100000. */
 bool ethernet_mac(uint8_t out_mac[6]) noexcept;
 
+/* PCIe1 link speed limit (1..3) from max-link-speed on /axi/pcie@1000110000 in the firmware FDT,
+ * which config.txt sets with dtparam=pciex1_gen. Gen 2 when the tree does not say. */
+uint32_t pcie1_link_speed() noexcept;
+
 /* True if cmdline.txt on the boot partition named the startup partition (root=PARTUUID=...). */
 bool has_recorded_root() noexcept;
 bool booted_from_sd() noexcept;

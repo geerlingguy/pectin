@@ -51,6 +51,8 @@ For an existing installation, copy its `BOOT/cmdline.txt` to the input path abov
 
 The CM5 profile enables PCIe and requires an NVMe controller that accepts 4 KiB memory pages.
 
+The external PCIe link runs at up to Gen 2 by default, as on Raspberry Pi OS. Add `dtparam=pciex1_gen=3` to `config.txt` to allow Gen 3. Raspberry Pi does not certify Gen 3, and some adapters and cables fail to train at that speed. When pectin brings up the link itself, it uses the `max-link-speed` that this setting writes into the firmware device tree. When the firmware leaves the link up at startup, pectin keeps the speed the firmware trained.
+
 All boards use `PectinMetal.bundle`. Build one board at a time because the builds share compiler intermediates.
 
 ## Build and verify

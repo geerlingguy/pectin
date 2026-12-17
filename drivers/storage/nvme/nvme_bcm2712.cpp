@@ -9,6 +9,7 @@
 #include "nvme_bcm2712.hpp"
 #include "controller.hpp"
 #include "host_memory.hpp"
+#include "boot_device.hpp"
 #include "smart.hpp"
 #include "platform.hpp"
 #include "nvstore_ean.hpp"
@@ -810,12 +811,15 @@ bool pcie1_bringup_link(MmioRegion &rc) noexcept {
         return false;
     }
 
-    /* 5. Advertise L0s/L1, limit max link speed to Gen2 (DT max-link-speed = 2), RC bridge class. */
+    /* 5. Advertise L0s/L1, limit the link speed to DT max-link-speed (config.txt
+     *    dtparam=pciex1_gen, Gen 2 by default) as Linux brcm_pcie_set_gen() does, RC bridge class. */
+    const uint32_t speed = bootdev::pcie1_link_speed();
+    klog("[pectin:nvme] PCIe1 link speed limit Gen%u\n", speed);
     uint32_t lcap = rc.rd32(kPciePriv1LinkCap);
-    lcap = (lcap & ~(0xC00u | 0xFu)) | (0x3u << 10) | 2u;
+    lcap = (lcap & ~(0xC00u | 0xFu)) | (0x3u << 10) | speed;
     rc.wr32(kPciePriv1LinkCap, lcap);
     uint32_t lctl2 = rc.rd32(kPcieCapLnkCtl2Off);
-    rc.wr32(kPcieCapLnkCtl2Off, (lctl2 & ~0xFu) | 2u);
+    rc.wr32(kPcieCapLnkCtl2Off, (lctl2 & ~0xFu) | speed);
     rc.wr32(kPciePriv1IdVal3, (rc.rd32(kPciePriv1IdVal3) & ~0xFFFFFFu) | 0x060400u);
 
     /* 6. Outbound memory windows matching bcm2712 DTB ranges. */
