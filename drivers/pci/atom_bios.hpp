@@ -35,6 +35,14 @@ int asic_init(Context *ctx) noexcept;
 // Default engine and memory clocks from FirmwareInfo, in 10 kHz units.
 void default_clocks(const Context *ctx, uint32_t *sclk, uint32_t *mclk) noexcept;
 
+// Master table lookups, as amdgpu_atom_parse_cmd_header/parse_data_header.
+bool command_revision(const Context *ctx, int index, uint8_t *frev, uint8_t *crev) noexcept;
+bool data_table(const Context *ctx, int index, uint16_t *offset, uint16_t *size, uint8_t *frev,
+                uint8_t *crev) noexcept;
+
+// The FB scratch area that ATOM_ARG_FB operands and I2C transactions use.
+const uint8_t *scratch(const Context *ctx, uint32_t *bytes) noexcept;
+
 // Number of command tables run and problems seen during the last call.
 unsigned tables_run(const Context *ctx) noexcept;
 unsigned errors(const Context *ctx) noexcept;

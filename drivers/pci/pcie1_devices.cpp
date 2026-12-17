@@ -23,6 +23,9 @@ struct Function {
 struct State {
     CustomMetaClass pci;
     uint64_t *methods;
+    CustomMetaClass client;
+    uint64_t *clientMethods;
+    void (*clientBaseDtor)(void *);
     unsigned count;
     Function functions[kMaxFunctions];
     platform::pcie::Bar bars[kMaxBars];
@@ -87,6 +90,70 @@ void pci_name(char *out, uint32_t id) {
     out[n] = 0;
 }
 
+// PectinPCIe1UserClient: lets an administrator map a function's memory BARs
+// (clientMemoryForType(type = BAR index)) for user-space bring-up tools.
+constexpr unsigned kClientBytes = 0x200;
+constexpr unsigned kClientFunction = 0x1f8; // function number, after the IOUserClient fields
+
+uint8_t &client_function(void *self) { return static_cast<uint8_t *>(self)[kClientFunction]; }
+const OSMetaClass *client_meta(const void *self) { return owner(self)->client.as_meta(); }
+void client_dtor_d1(void *self) {
+    if (auto *base = owner(self)->clientBaseDtor) base(self);
+}
+void client_dtor_d0(void *self) {
+    client_dtor_d1(self);
+    kpi_IOFreeData(self, kClientBytes);
+}
+IOReturn client_close(void *self) {
+    kpi_IOService_terminate(static_cast<IOService *>(self), 0);
+    return kIOReturnSuccess;
+}
+IOReturn client_memory(void *self, uint32_t type, IOOptionBits *options, IOMemoryDescriptor **memory) {
+    if (!memory) return kIOReturnBadArgument;
+    State *state = owner(self);
+    for (unsigned i = 0; i < state->barCount; ++i) {
+        const auto &bar = state->bars[i];
+        if (bar.function != client_function(self) || bar.index != type || !bar.address) continue;
+        auto *md = kpi_IOMemoryDescriptor_withPhysicalAddress(kWinCpu + (bar.address - kWinPci), bar.size,
+                                                              kIODirectionInOut);
+        if (!md) return kIOReturnNoMemory;
+        *memory = md;
+        // kIOMapWriteCombineCache for prefetchable BARs (VRAM), else kIOMapInhibitCache.
+        if (options) *options = bar.prefetch ? 0x400u : 0x100u;
+        return kIOReturnSuccess;
+    }
+    return kIOReturnNotFound;
+}
+
+IOReturn new_client5(void *self, task_t task, void *security, uint32_t type, OSDictionary *props,
+                     IOUserClient **handler) {
+    State *state = owner(self);
+    if (!handler || !state->clientMethods) return kIOReturnBadArgument;
+    if (kpi_IOUserClient_clientHasPrivilege(security, "root") != kIOReturnSuccess) return kIOReturnNotPrivileged;
+    const Function *f = nullptr;
+    for (unsigned i = 0; i < state->count; ++i)
+        if (state->functions[i].service == self) f = &state->functions[i];
+    if (!f) return kIOReturnNotFound;
+    auto *client = static_cast<IOService *>(kpi_IOMallocData(kClientBytes));
+    if (!client) return kIOReturnNoMemory;
+    mem_zero(client, kClientBytes);
+    kpi_IOUserClient_ctor(client, state->client.as_meta());
+    install_vptr(client, state->clientMethods);
+    kpi_OSMetaClass_instanceConstructed(state->client.as_meta());
+    client_function(client) = f->fn;
+    if (kpi_IOUserClient_initWithTask4(client, task, security, type, props) &&
+        kpi_IOService_attach(client, static_cast<IOService *>(self)) &&
+        kpi_IOService_start(client, static_cast<IOService *>(self))) {
+        *handler = reinterpret_cast<IOUserClient *>(client);
+        return kIOReturnSuccess;
+    }
+    kpi_OSObject_release(reinterpret_cast<const OSObject *>(client));
+    return kIOReturnError;
+}
+IOReturn new_client4(void *self, task_t task, void *security, uint32_t type, IOUserClient **handler) {
+    return new_client5(self, task, security, type, nullptr, handler);
+}
+
 bool prepare_class(State *state) {
     if (state->methods) return true;
     if (kpi_OSKextLoadKextWithIdentifier("com.apple.iokit.IOPCIFamily") ||
@@ -95,7 +162,21 @@ bool prepare_class(State *state) {
     auto *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
     if (!mod) return false;
     const bool ready = state->pci.init("PectinPCIe1Device", &kpi_gMetaClass_IOPCIDevice, bytes, noFactory);
+    const bool clients =
+        ready && state->client.init("PectinPCIe1UserClient", &kpi_gMetaClass_IOUserClient, kClientBytes, noFactory);
     if (kpi_OSMetaClass_postModLoad(mod) || !ready) return false;
+    if (clients) {
+        if (auto *uc = clone_vtable(kpi_vtable_IOUserClient, kpi::kVtableSlotsIOUserClient)) {
+            state->clientBaseDtor = reinterpret_cast<void (*)(void *)>(uc[kpi::kSlotDtorD1]);
+            set_vslot(uc, kpi::kSlotDtorD1, client_dtor_d1);
+            set_vslot(uc, kpi::kSlotDtorD0, client_dtor_d0);
+            set_vslot(uc, kpi::kSlotGetMetaClass, client_meta);
+            set_vslot(uc, kpi::kSlotUCClientClose, client_close);
+            set_vslot(uc, kpi::kSlotUCClientMemoryForType, client_memory);
+            uc[-1] = reinterpret_cast<uintptr_t>(state);
+            state->clientMethods = uc;
+        }
+    }
     auto *methods = clone_vtable(kpi_vtable_IOService, kpi::kVtableSlotsIOService);
     if (!methods) return false;
     set_vslot(methods, kpi::kSlotDtorD1, permanent);
@@ -103,6 +184,8 @@ bool prepare_class(State *state) {
     set_vslot(methods, kpi::kSlotGetMetaClass, meta);
     set_vslot(methods, kpi::kSlotMatchPropertyTableScore, scored);
     set_vslot(methods, kpi::kSlotMatchPropertyTable, matches);
+    set_vslot(methods, kpi::kSlotNewUserClient5, new_client5);
+    set_vslot(methods, kpi::kSlotNewUserClient4, new_client4);
     methods[-1] = reinterpret_cast<uintptr_t>(state);
     state->methods = methods;
     return true;
@@ -148,6 +231,7 @@ IOService *publish(State *state, const Function &f, uint8_t gen, uint8_t width) 
     pci_name(name, f.id);
     kpi_IORegistryEntry_setName(dev, name, nullptr);
     kpi_IORegistryEntry_setPropStr(dev, "IOClass", "PectinPCIe1Device");
+    kpi_IORegistryEntry_setPropStr(dev, "IOUserClientClass", "PectinPCIe1UserClient");
     kpi_IORegistryEntry_setPropStr(dev, "name", name);
     const uint32_t code = f.classRevision >> 8;
     data(dev, "class-code", &code, sizeof code);
