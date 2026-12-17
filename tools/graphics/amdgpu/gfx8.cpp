@@ -52,6 +52,8 @@ enum : uint32_t {
     mmMC_VM_FB_OFFSET = 0x81a,
     // OSS / BIF / HDP
     mmSRBM_STATUS = 0x394,
+    mmSRBM_SOFT_RESET = 0x398,
+    mmGMCON_DEBUG = 0xd5f,
     mmHDP_NONSURFACE_BASE = 0xb01,
     mmHDP_DEBUG0 = 0xbcc,
     mmHDP_MEM_COHERENCY_FLUSH_CNTL = 0x1520,
@@ -98,6 +100,7 @@ enum : uint32_t {
     mmCOMPUTE_RESOURCE_LIMITS = 0x2e15,
     mmCOMPUTE_USER_DATA_0 = 0x2e40,
     mmSRBM_GFX_CNTL = 0x391,
+    mmPA_SC_RASTER_CONFIG = 0xa0d4,
     mmSCRATCH_REG0 = 0xc040,
     mmRLC_CNTL = 0xec00,
     mmRLC_STAT = 0xec04,
@@ -108,7 +111,7 @@ enum : uint32_t {
     mmRLC_CGCG_CGLS_CTRL_3D = 0xec9d,
     mmCP_PFP_UCODE_ADDR = 0xf814,
     mmCP_PFP_UCODE_DATA = 0xf815,
-    mmCP_ME_RAM_WADDR = 0xf816,
+    mmCP_ME_RAM_WADDR = 0xf816, // also CP_ME_RAM_RADDR
     mmCP_ME_RAM_DATA = 0xf817,
     mmCP_CE_UCODE_ADDR = 0xf818,
     mmCP_CE_UCODE_DATA = 0xf819,
@@ -121,6 +124,11 @@ constexpr uint32_t CP_ME_CNTL__CE_HALT = 1u << 24, CP_ME_CNTL__PFP_HALT = 1u << 
 constexpr uint32_t CP_MEC_CNTL__ME2_HALT = 1u << 28, CP_MEC_CNTL__ME1_HALT = 1u << 30;
 constexpr uint32_t RLC_CNTL__RLC_ENABLE_F32 = 1u << 0;
 constexpr uint32_t GRBM_SOFT_RESET__SOFT_RESET_RLC = 1u << 2;
+constexpr uint32_t GRBM_SOFT_RESET__CP_ALL = 1u << 0 | 1u << 16 | 1u << 17 | 1u << 18 | 1u << 19; // CP, GFX, CPF, CPC, CPG
+constexpr uint32_t SRBM_SOFT_RESET__SOFT_RESET_GRBM = 1u << 8;
+constexpr uint32_t GMCON_DEBUG__GFX_STALL = 1u << 0, GMCON_DEBUG__GFX_CLEAR = 1u << 1;
+constexpr uint32_t PREAMBLE_BEGIN_CLEAR_STATE = 2u << 28, PREAMBLE_END_CLEAR_STATE = 3u << 28;
+constexpr uint32_t CE_PARTITION_BASE = 3;
 constexpr uint32_t RLC_CGCG_CGLS_CTRL__CGCG_EN = 1u << 0, RLC_CGCG_CGLS_CTRL__CGLS_EN = 1u << 1;
 constexpr uint32_t CP_INT_CNTL_RING0__IDLE_BITS = (1u << 18) | (1u << 19) | (1u << 20) | (1u << 21);
 constexpr uint32_t CP_RB0_CNTL__RB_RPTR_WR_ENA = 1u << 31;
@@ -135,6 +143,11 @@ constexpr uint32_t VM_L2_CNTL__ENABLE_L2_CACHE = 1u << 0;
 constexpr uint32_t packet3(uint32_t op, uint32_t count) { return (3u << 30) | ((count & 0x3fff) << 16) | ((op & 0xff) << 8); }
 enum : uint32_t {
     PACKET3_NOP = 0x10,
+    PACKET3_SET_BASE = 0x11,
+    PACKET3_CLEAR_STATE = 0x12,
+    PACKET3_PREAMBLE_CNTL = 0x4a,
+    PACKET3_SET_CONTEXT_REG = 0x69,
+    PACKET3_SET_CONTEXT_REG_START = 0xa000,
     PACKET3_CONTEXT_CONTROL = 0x28,
     PACKET3_WRITE_DATA = 0x37,
     PACKET3_EVENT_WRITE_EOP = 0x47,
@@ -287,6 +300,49 @@ void upload(const Gpu &g, const Firmware &fw, uint32_t addrReg, uint32_t dataReg
     g.wr(addrReg, fw.version);
 }
 
+// Reads the microcode back through the same port and compares it. The read
+// address register is the write address register for every engine here
+// (CP_ME_RAM_RADDR shares its offset with CP_ME_RAM_WADDR).
+bool verify(const Gpu &g, const Firmware &fw, uint32_t addrReg, uint32_t dataReg) {
+    g.wr(addrReg, 0);
+    uint32_t bad = 0, firstBad = 0, want = 0, got = 0;
+    for (uint32_t i = 0; i < fw.dwords; ++i) {
+        const uint32_t v = g.rd(dataReg), w = le32(fw.ucode + 4 * i);
+        if (v != w && !bad++) {
+            firstBad = i;
+            want = w;
+            got = v;
+        }
+    }
+    g.wr(addrReg, fw.version);
+    if (bad)
+        printf("  %-18s read-back: %u of %u dwords differ, first at %u (0x%08x, wanted 0x%08x)\n", fw.name.c_str(), bad,
+               fw.dwords, firstBad, got, want);
+    else
+        printf("  %-18s read-back matches\n", fw.name.c_str());
+    return !bad;
+}
+
+// gfx_v8_0_soft_reset for a CP the previous run left busy: stall the GFX
+// memory clients, pulse the CP and GRBM resets, release.
+void soft_reset_cp(const Gpu &g) {
+    g.mask(mmGMCON_DEBUG, 0, GMCON_DEBUG__GFX_STALL | GMCON_DEBUG__GFX_CLEAR);
+    sleep_us(50);
+    g.mask(mmGRBM_SOFT_RESET, 0, GRBM_SOFT_RESET__CP_ALL);
+    (void)g.rd(mmGRBM_SOFT_RESET);
+    sleep_us(50);
+    g.mask(mmGRBM_SOFT_RESET, GRBM_SOFT_RESET__CP_ALL, 0);
+    (void)g.rd(mmGRBM_SOFT_RESET);
+    g.mask(mmSRBM_SOFT_RESET, 0, SRBM_SOFT_RESET__SOFT_RESET_GRBM);
+    (void)g.rd(mmSRBM_SOFT_RESET);
+    sleep_us(50);
+    g.mask(mmSRBM_SOFT_RESET, SRBM_SOFT_RESET__SOFT_RESET_GRBM, 0);
+    (void)g.rd(mmSRBM_SOFT_RESET);
+    sleep_us(50);
+    g.mask(mmGMCON_DEBUG, GMCON_DEBUG__GFX_STALL | GMCON_DEBUG__GFX_CLEAR, 0);
+    sleep_us(50);
+}
+
 // ---------------------------------------------------------------------------
 // Memory controller: VMID 0 with no page table, physical access to VRAM
 // ---------------------------------------------------------------------------
@@ -384,9 +440,23 @@ void cp_gfx_resume(const Gpu &g, Ring &ring) {
     cp_gfx_halt(g, false);
 
     ring.wptr = 0;
+    ring.emit(packet3(PACKET3_PREAMBLE_CNTL, 0));
+    ring.emit(PREAMBLE_BEGIN_CLEAR_STATE);
     ring.emit(packet3(PACKET3_CONTEXT_CONTROL, 1));
     ring.emit(0x80000000);
     ring.emit(0x80000000);
+    ring.emit(packet3(PACKET3_SET_CONTEXT_REG, 2));
+    ring.emit(uint32_t(mmPA_SC_RASTER_CONFIG) - uint32_t(PACKET3_SET_CONTEXT_REG_START));
+    ring.emit(0x16000012); // Polaris 11/12 raster config
+    ring.emit(0x00000000);
+    ring.emit(packet3(PACKET3_PREAMBLE_CNTL, 0));
+    ring.emit(PREAMBLE_END_CLEAR_STATE);
+    ring.emit(packet3(PACKET3_CLEAR_STATE, 0));
+    ring.emit(0);
+    ring.emit(packet3(PACKET3_SET_BASE, 2)); // CE RAM partitions
+    ring.emit(CE_PARTITION_BASE);
+    ring.emit(0x8000);
+    ring.emit(0x8000);
     ring.commit();
 }
 
@@ -509,14 +579,23 @@ int gfx_ring_test(const Bus &bus, const char *fwDir, const char *chip) {
 
     printf("Programming the memory controller (VMID 0, no page table)\n");
     program_mc(g);
-    printf("Loading RLC microcode and starting the RLC\n");
-    rlc_resume(g, rlc);
-    printf("Halting the CP and loading PFP, CE and ME microcode\n");
+    printf("Halting and resetting the CP\n");
     cp_gfx_halt(g, true);
     g.wr(mmCP_MEC_CNTL, CP_MEC_CNTL__ME1_HALT | CP_MEC_CNTL__ME2_HALT); // compute stays halted for now
+    g.mask(mmRLC_CNTL, RLC_CNTL__RLC_ENABLE_F32, 0);
+    soft_reset_cp(g);
+    printf("Loading RLC microcode and starting the RLC\n");
+    rlc_resume(g, rlc);
+    printf("Loading PFP, CE and ME microcode\n");
+    cp_gfx_halt(g, true);
     upload(g, pfp, mmCP_PFP_UCODE_ADDR, mmCP_PFP_UCODE_DATA);
     upload(g, ce, mmCP_CE_UCODE_ADDR, mmCP_CE_UCODE_DATA);
     upload(g, me, mmCP_ME_RAM_WADDR, mmCP_ME_RAM_DATA);
+    bool loaded = verify(g, pfp, mmCP_PFP_UCODE_ADDR, mmCP_PFP_UCODE_DATA);
+    loaded &= verify(g, ce, mmCP_CE_UCODE_ADDR, mmCP_CE_UCODE_DATA);
+    loaded &= verify(g, me, mmCP_ME_RAM_WADDR, mmCP_ME_RAM_DATA);
+    // The RLC is already running its microcode, so only the CP is checked.
+    if (!loaded) printf("  The CP's microcode RAM did not keep what was written; direct loading looks blocked.\n");
 
     printf("Starting the GFX ring\n");
     Ring ring{g};
