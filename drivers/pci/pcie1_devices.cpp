@@ -1,4 +1,5 @@
 #include "pcie1_devices.hpp"
+#include "atom_bios.hpp"
 #include "pcie.hpp"
 #include "pcie_bars.hpp"
 #include "platform.hpp"
@@ -203,30 +204,43 @@ void write_bars(State *state, MmioRegion &rc) {
 }
 
 // Display controllers: prove the CPU can reach the device by reading a few
-// registers and copying the option ROM into the registry. Read-only apart
-// from the ROM BAR, which is disabled again afterwards.
+// registers and copying the option ROM into the registry. An AMD GPU that
+// the firmware left unposted is then initialized by running its VBIOS
+// ASIC_Init table, as amdgpu does on hosts without an x86 option ROM.
 constexpr unsigned kRomMax = 256u << 10;
 
-void probe_display(State *state, MmioRegion &rc, const Function &f, IOService *dev, uint64_t next) {
-    const platform::pcie::Bar *regs = nullptr;
-    for (unsigned i = 0; i < state->barCount; ++i) {
-        const auto &bar = state->bars[i];
-        // AMD GCN: registers are the 256 KiB non-prefetchable BAR5.
-        if (bar.function == f.fn && bar.address && !bar.prefetch && bar.size >= (256u << 10)) regs = &bar;
-    }
-    if (regs && (f.id & 0xffff) == 0x1002) {
-        MmioRegion mmio;
-        if (mmio.map(kWinCpu + (regs->address - kWinPci), regs->size)) {
-            const uint32_t memsize = mmio.rd32(0x150a * 4); // CONFIG_MEMSIZE, MiB
-            const uint32_t grbm = mmio.rd32(0x2004 * 4);    // GRBM_STATUS
-            const uint32_t scratch = mmio.rd32(0x5c9 * 4);  // BIOS_SCRATCH_0
-            klog("[pectin:pci] 01:00.%u MMIO BAR%u: CONFIG_MEMSIZE=0x%08x (%u MiB) GRBM_STATUS=0x%08x "
-                 "BIOS_SCRATCH_0=0x%08x\n", f.fn, regs->index, memsize, memsize, grbm, scratch);
-            kpi_IORegistryEntry_setPropU64(dev, "PectinVRAMMiB", memsize, 32);
-            kpi_IORegistryEntry_setPropU64(dev, "PectinGRBMStatus", grbm, 32);
-        }
-    }
+// AMD GCN register offsets (dword index), from amdgpu's VI headers.
+constexpr uint32_t kMmIndex = 0x0;          // mmMM_INDEX
+constexpr uint32_t kMmData = 0x1;           // mmMM_DATA
+constexpr uint32_t kConfigMemsize = 0x150a; // mmCONFIG_MEMSIZE, MiB
+constexpr uint32_t kGrbmStatus = 0x2004;    // mmGRBM_STATUS
+constexpr uint32_t kBiosScratch0 = 0x5c9;   // mmBIOS_SCRATCH_0
+constexpr uint32_t kAsicInitComplete = 0x200; // ATOM_S7_ASIC_INIT_COMPLETE_MASK in BIOS_SCRATCH_7
 
+struct Regs {
+    MmioRegion mmio;
+    uint32_t size;
+};
+// amdgpu_device_rreg/wreg: direct inside the BAR, else through MM_INDEX/MM_DATA.
+uint32_t gpu_rd(void *cookie, uint32_t reg) {
+    auto *r = static_cast<Regs *>(cookie);
+    const uint64_t off = uint64_t(reg) * 4;
+    if (off + 4 <= r->size) return r->mmio.rd32(uint32_t(off));
+    r->mmio.wr32(kMmIndex * 4, uint32_t(off));
+    return r->mmio.rd32(kMmData * 4);
+}
+void gpu_wr(void *cookie, uint32_t reg, uint32_t value) {
+    auto *r = static_cast<Regs *>(cookie);
+    const uint64_t off = uint64_t(reg) * 4;
+    if (off + 4 <= r->size) return r->mmio.wr32(uint32_t(off), value);
+    r->mmio.wr32(kMmIndex * 4, uint32_t(off));
+    r->mmio.wr32(kMmData * 4, value);
+}
+
+// Copies the option ROM image to the heap and publishes it as PectinVBIOS.
+// Returns the copy (caller frees `*length` bytes) or nullptr.
+uint32_t *read_rom(MmioRegion &rc, const Function &f, IOService *dev, uint64_t next, uint32_t *length) {
+    *length = 0;
     // Expansion ROM BAR (PCI 3.0 section 6.2.5.2).
     const uint32_t original = cfg_rd(rc, f.fn, 0x30);
     cfg_wr(rc, f.fn, 0x30, 0xFFFFF800u);
@@ -234,19 +248,20 @@ void probe_display(State *state, MmioRegion &rc, const Function &f, IOService *d
     cfg_wr(rc, f.fn, 0x30, original);
     if (!mask || !next) {
         klog("[pectin:pci] 01:00.%u has no option ROM BAR\n", f.fn);
-        return;
+        return nullptr;
     }
     const uint64_t size = uint64_t(~mask) + 1;
     const uint64_t base = (next + size - 1) & ~(size - 1);
-    if (base + size - 1 > kWinLimit) return;
+    if (base + size - 1 > kWinLimit) return nullptr;
     cfg_wr(rc, f.fn, 0x30, uint32_t(base) | 1u);
     MmioRegion rom;
+    uint32_t *bytes = nullptr;
     const uint32_t window = size < kRomMax ? uint32_t(size) : kRomMax;
     if (rom.map(kWinCpu + (base - kWinPci), window)) {
         const uint32_t head = rom.rd32(0);
-        const uint32_t length = (head & 0xffff) == 0xaa55 ? ((head >> 16) & 0xff) * 512u : 0;
+        const uint32_t image = (head & 0xffff) == 0xaa55 ? ((head >> 16) & 0xff) * 512u : 0;
         char sig[11] = {};
-        for (unsigned i = 0; i < 12 && length; i += 4) {
+        for (unsigned i = 0; i < 12 && image; i += 4) {
             const uint32_t w = rom.rd32(0x30 + i);
             for (unsigned b = 0; b < 4 && i + b < 10; ++b) sig[i + b] = char(w >> (8 * b));
         }
@@ -255,19 +270,110 @@ void probe_display(State *state, MmioRegion &rc, const Function &f, IOService *d
         auto word = [&byte](uint32_t off) {
             return byte(off) | byte(off + 1) << 8 | byte(off + 2) << 16 | byte(off + 3) << 24;
         };
-        const uint32_t header = length ? (byte(0x48) | byte(0x49) << 8) : 0;
+        const uint32_t header = image ? (byte(0x48) | byte(0x49) << 8) : 0;
         const uint32_t magic = header && header + 8 <= window ? word(header + 4) : 0;
         klog("[pectin:pci] 01:00.%u ROM pci=0x%llx size=0x%llx signature=0x%04x image=%u bytes id='%s' "
-             "atom=%s\n", f.fn, (unsigned long long)base, (unsigned long long)size, head & 0xffff, length, sig,
+             "atom=%s\n", f.fn, (unsigned long long)base, (unsigned long long)size, head & 0xffff, image, sig,
              magic == 0x4d4f5441u ? "yes" : "no");
-        const uint32_t copy = length && length <= window ? length : 0;
-        if (auto *bytes = copy ? static_cast<uint32_t *>(kpi_IOMallocData(copy)) : nullptr) {
+        const uint32_t copy = image && image <= window ? image : 0;
+        bytes = copy ? static_cast<uint32_t *>(kpi_IOMallocData(copy)) : nullptr;
+        if (bytes) {
             for (uint32_t i = 0; i < copy; i += 4) bytes[i / 4] = rom.rd32(i);
             data(dev, "PectinVBIOS", bytes, copy);
-            kpi_IOFreeData(bytes, copy);
+            *length = copy;
         }
     }
     cfg_wr(rc, f.fn, 0x30, original & ~1u);
+    return bytes;
+}
+
+// Writes and reads back a pattern 1 MiB into the VRAM aperture (BAR0),
+// restoring the original contents. Returns the number of mismatched words.
+unsigned vram_check(const platform::pcie::Bar &aperture) {
+    constexpr uint32_t kOffset = 1u << 20, kWords = 1024;
+    if (aperture.size < kOffset + kWords * 4) return kWords;
+    MmioRegion vram;
+    if (!vram.map(kWinCpu + (aperture.address - kWinPci) + kOffset, kWords * 4)) return kWords;
+    auto pattern = [](uint32_t i) { return (i * 0x9E3779B1u) ^ 0xA5A55A5Au; };
+    unsigned bad = 0;
+    for (uint32_t i = 0; i < kWords; i += 256) {
+        uint32_t saved[256];
+        for (uint32_t j = 0; j < 256; ++j) saved[j] = vram.rd32((i + j) * 4);
+        for (uint32_t j = 0; j < 256; ++j) vram.wr32((i + j) * 4, pattern(i + j));
+        for (uint32_t j = 0; j < 256; ++j) bad += vram.rd32((i + j) * 4) != pattern(i + j);
+        for (uint32_t j = 0; j < 256; ++j) vram.wr32((i + j) * 4, saved[j]);
+    }
+    return bad;
+}
+
+void post_amd(State *state, const Function &f, IOService *dev, Regs &regs, const uint8_t *rom, uint32_t length) {
+    const atom::Card card{&regs, gpu_rd, gpu_wr};
+    atom::Context *ctx = atom::parse(card, rom, length);
+    if (!ctx) {
+        klog("[pectin:pci] 01:00.%u VBIOS is not a usable AtomBIOS image\n", f.fn);
+        return;
+    }
+    uint32_t sclk = 0, mclk = 0;
+    atom::default_clocks(ctx, &sclk, &mclk);
+    klog("[pectin:pci] 01:00.%u running ASIC_Init: default sclk %u MHz, mclk %u MHz\n", f.fn, sclk / 100,
+         mclk / 100);
+    const uint64_t started = now_usec();
+    const int result = atom::asic_init(ctx);
+    const uint64_t elapsed = now_usec() - started;
+    const uint32_t memsize = gpu_rd(&regs, kConfigMemsize);
+    const uint32_t scratch7 = gpu_rd(&regs, kBiosScratch0 + 7);
+    klog("[pectin:pci] 01:00.%u ASIC_Init %s (result %d) in %llu ms: %u tables, %u problems; "
+         "CONFIG_MEMSIZE=0x%08x (%u MiB) GRBM_STATUS=0x%08x BIOS_SCRATCH_7=0x%08x%s\n", f.fn,
+         result ? "failed" : "finished", result, (unsigned long long)(elapsed / 1000), atom::tables_run(ctx),
+         atom::errors(ctx), memsize, memsize, gpu_rd(&regs, kGrbmStatus), scratch7,
+         scratch7 & kAsicInitComplete ? " init-complete" : "");
+    atom::destroy(ctx);
+    kpi_IORegistryEntry_setPropU64(dev, "PectinVRAMMiB", memsize, 32);
+    kpi_IORegistryEntry_setPropU64(dev, "PectinAsicInitResult", uint64_t(uint32_t(result)), 32);
+    if (result || !memsize || memsize == 0xffffffffu) return;
+
+    const platform::pcie::Bar *aperture = nullptr;
+    for (unsigned i = 0; i < state->barCount; ++i) {
+        const auto &bar = state->bars[i];
+        if (bar.function == f.fn && bar.address && bar.prefetch && (!aperture || bar.size > aperture->size))
+            aperture = &bar;
+    }
+    if (!aperture) return;
+    const unsigned bad = vram_check(*aperture);
+    klog("[pectin:pci] 01:00.%u VRAM check through BAR%u: %s (%u of 1024 words wrong)\n", f.fn, aperture->index,
+         bad ? "FAILED" : "ok", bad);
+    kpi_IORegistryEntry_setPropU64(dev, "PectinVRAMCheckErrors", bad, 32);
+}
+
+void probe_display(State *state, MmioRegion &rc, const Function &f, IOService *dev, uint64_t next) {
+    uint32_t length = 0;
+    uint32_t *rom = read_rom(rc, f, dev, next, &length);
+
+    const platform::pcie::Bar *bar5 = nullptr;
+    for (unsigned i = 0; i < state->barCount; ++i) {
+        const auto &bar = state->bars[i];
+        // AMD GCN: registers are the 256 KiB non-prefetchable BAR5.
+        if (bar.function == f.fn && bar.address && !bar.prefetch && bar.size >= (256u << 10)) bar5 = &bar;
+    }
+    Regs regs;
+    regs.size = bar5 ? uint32_t(bar5->size) : 0;
+    if (bar5 && (f.id & 0xffff) == 0x1002 && regs.mmio.map(kWinCpu + (bar5->address - kWinPci), regs.size)) {
+        const uint32_t memsize = gpu_rd(&regs, kConfigMemsize);
+        const uint32_t grbm = gpu_rd(&regs, kGrbmStatus);
+        const uint32_t scratch = gpu_rd(&regs, kBiosScratch0);
+        klog("[pectin:pci] 01:00.%u MMIO BAR%u: CONFIG_MEMSIZE=0x%08x (%u MiB) GRBM_STATUS=0x%08x "
+             "BIOS_SCRATCH_0=0x%08x\n", f.fn, bar5->index, memsize, memsize, grbm, scratch);
+        kpi_IORegistryEntry_setPropU64(dev, "PectinVRAMMiB", memsize, 32);
+        kpi_IORegistryEntry_setPropU64(dev, "PectinGRBMStatus", grbm, 32);
+        // amdgpu_device_need_post(): a posted ASIC reports its memory size.
+        uint32_t post = 1;
+        kpi_PE_parse_boot_argn("pectin_gpu_post", &post, sizeof post);
+        if ((!memsize || memsize == 0xffffffffu) && rom && post)
+            post_amd(state, f, dev, regs, reinterpret_cast<const uint8_t *>(rom), length);
+        else if (!post)
+            klog("[pectin:pci] 01:00.%u ASIC_Init skipped (pectin_gpu_post=0)\n", f.fn);
+    }
+    if (rom) kpi_IOFreeData(rom, length);
 }
 } // namespace
 

@@ -11,6 +11,10 @@ Thank you to the ravynOS community and the developers of the open-source project
 - **Trusted Firmware-A** provides the Raspberry Pi startup code used by the [timebase patch](third_party/tf-a/timebase.patch). See the [TF-A 2.16.0 notices](third_party/licenses/tf-a.txt) and [runtime component notices](third_party/licenses/tf-a-runtime.txt).
 - **RPi-Distro** packages the [Wi-Fi firmware](https://github.com/RPi-Distro/firmware-nonfree/blob/ebc0604ca8fdb9be70de35de546a665c4b150788/debian/copyright#L597-L599) and [Bluetooth firmware](https://github.com/RPi-Distro/bluez-firmware/blob/6851250bf9d51ff50e3c5b2cf2111e2419d4335b/debian/copyright#L6-L12). See the [Cypress terms](third_party/licenses/cypress.txt) and [Broadcom notice](third_party/licenses/broadcom.txt).
 
+## External GPUs
+
+The [AtomBIOS interpreter](drivers/pci/atom_bios.cpp) that initializes AMD graphics cards on the external PCIe port is adapted from Linux’s [amdgpu `atom.c`](https://github.com/torvalds/linux/blob/v6.18/drivers/gpu/drm/amd/amdgpu/atom.c), copyright 2008 Advanced Micro Devices, Inc., written by Stanislaw Skowronek, under the MIT license reproduced in that file.
+
 ## Raspberry Pi hardware
 
 The [Raspberry Pi Linux drivers](https://github.com/raspberrypi/linux) served as hardware references for the RP1 camera interface, Ethernet, cooling fan, SD card reader and [PCIe controller setup](drivers/storage/nvme/nvme_bcm2712.cpp). The [CPU frequency policy](drivers/power/cpu_dvfs_governor.hpp) draws on Linux’s ondemand governor and Raspberry Pi OS settings.
