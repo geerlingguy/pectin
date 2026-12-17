@@ -13,6 +13,6 @@ struct Target {
 };
 
 // Runs until Ctrl-C. Returns only on failure.
-int run(const Target &target, double fps);
+int run(const Target &target, double fps, bool left);
 
 } // namespace pectin_desktop
