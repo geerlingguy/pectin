@@ -938,7 +938,7 @@ void usage() {
     fprintf(stderr,
             "usage: sudo pectin-amdgpu [options] info|modeset|pattern|off\n"
             "       sudo pectin-amdgpu play FILE|- [--size WxH] [--fps N] [--gray]\n"
-            "       sudo pectin-amdgpu desktop [--fps N]   (macOS: extend the desktop onto the card)\n"
+            "       sudo pectin-amdgpu desktop [--fps N] [--left]   (macOS: extend the desktop onto the card)\n"
             "       pectin-amdgpu --rom FILE info\n"
             "options:\n"
             "  --connector N   connector index from 'info' (default: first with a monitor, else 0)\n"
@@ -959,7 +959,7 @@ void usage() {
 int main(int argc, char **argv) {
     const char *romPath = nullptr, *modeName = "edid", *command = nullptr;
     int connectorIndex = -1;
-    bool hdmi = false;
+    bool hdmi = false, left = false;
     Video video;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -967,6 +967,7 @@ int main(int argc, char **argv) {
         else if (a == "--connector" && i + 1 < argc) connectorIndex = atoi(argv[++i]);
         else if (a == "--mode" && i + 1 < argc) modeName = argv[++i];
         else if (a == "--hdmi") hdmi = true;
+        else if (a == "--left") left = true;
         else if (a == "-v") verbose = g_atom_trace = true;
         else if (a == "--size" && i + 1 < argc) {
             if (sscanf(argv[++i], "%ux%u", &video.w, &video.h) != 2 || !video.w || !video.h) usage();
@@ -1007,10 +1008,11 @@ int main(int argc, char **argv) {
         const Scanout so = current_scanout(dev);
         const pectin_desktop::Target target{so.fb, so.W, so.H, so.pitch,
                                             [](void *c) { flush_hdp(*static_cast<const Device *>(c)); }, &dev};
-        const int r = pectin_desktop::run(target, video.fps);
+        const int r = pectin_desktop::run(target, video.fps, left);
         atom::destroy(ctx);
         return r;
 #else
+        (void)left;
         die("desktop needs macOS");
 #endif
     }

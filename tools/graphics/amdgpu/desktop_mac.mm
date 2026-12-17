@@ -124,7 +124,7 @@ void copy_rect(const uint8_t *base, size_t stride, uint32_t x, uint32_t y, uint3
 
 namespace pectin_desktop {
 
-int run(const Target &target, double fps) {
+int run(const Target &target, double fps, bool left) {
     g_target = &target;
     @autoreleasepool {
         Class descriptorClass = NSClassFromString(@"CGVirtualDisplayDescriptor");
@@ -166,6 +166,25 @@ int run(const Target &target, double fps) {
         const CGDirectDisplayID displayID = display.displayID;
         printf("Virtual display %u created at %ux%u; waiting for WindowServer to add it\n", displayID, target.width,
                target.height);
+
+        // Put it beside the main display, top edges aligned (left with --left).
+        for (int attempt = 0; attempt < 50; ++attempt) {
+            uint32_t count = 0;
+            CGDirectDisplayID online[16];
+            CGGetOnlineDisplayList(16, online, &count);
+            bool present = false;
+            for (uint32_t i = 0; i < count; ++i) present |= online[i] == displayID;
+            if (present) break;
+            usleep(100000);
+        }
+        const CGRect main = CGDisplayBounds(CGMainDisplayID());
+        const int32_t x = left ? int32_t(main.origin.x) - int32_t(target.width) : int32_t(CGRectGetMaxX(main));
+        CGDisplayConfigRef cfg = nullptr;
+        if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess) {
+            CGConfigureDisplayOrigin(cfg, displayID, x, int32_t(main.origin.y));
+            if (CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession) != kCGErrorSuccess)
+                fprintf(stderr, "could not move the display; drag it in System Settings > Displays\n");
+        }
 
         __block SCDisplay *scDisplay = nil;
         for (int attempt = 0; attempt < 50 && !scDisplay; ++attempt) {
