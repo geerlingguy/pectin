@@ -23,6 +23,7 @@
 #include "desktop_mac.hpp"
 
 #include <cerrno>
+#include <csignal>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -850,6 +851,15 @@ struct Video {
     bool mono = true; // 1 bit per pixel, MSB first (ffmpeg -pix_fmt monob); else 8-bit gray
 };
 
+volatile sig_atomic_t g_stop = 0;
+void on_sigint(int) { g_stop = 1; }
+
+void fill_black(const Device &d, volatile uint32_t *fb, uint32_t W, uint32_t H, uint32_t pitch) {
+    for (uint32_t y = 0; y < H; ++y)
+        for (uint32_t x = 0; x < W; ++x) fb[uint64_t(y) * pitch + x] = 0xff000000u;
+    flush_hdp(d);
+}
+
 uint64_t now_ns() {
     timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -887,15 +897,15 @@ int play(const Device &d, const Video &v) {
     std::vector<uint32_t> line(size_t(v.w) * scale);
     volatile uint32_t *fb = so.fb;
 
-    for (uint32_t y = 0; y < H; ++y) // black background
-        for (uint32_t x = 0; x < W; ++x) fb[uint64_t(y) * pitch + x] = 0xff000000u;
-    flush_hdp(d);
+    fill_black(d, fb, W, H, pitch);
+    signal(SIGINT, on_sigint); // Ctrl-C: stop after this frame and leave the screen black
+    signal(SIGTERM, on_sigint);
     printf("Playing %ux%u %s video at %gx scale (%ux%u screen), %g fps\n", v.w, v.h, v.mono ? "1-bit" : "gray", double(scale),
            W, H, v.fps);
 
     const uint64_t period = uint64_t(1e9 / v.fps), start = now_ns();
     uint64_t frames = 0, dropped = 0, rowsWritten = 0;
-    while (fread(frame.data(), 1, frameBytes, f) == frameBytes) {
+    while (!g_stop && fread(frame.data(), 1, frameBytes, f) == frameBytes) {
         const uint64_t due = start + frames * period;
         ++frames;
         if (now_ns() > due + period) { // more than a frame late: skip drawing this one
@@ -931,6 +941,11 @@ int play(const Device &d, const Video &v) {
     printf("\nPlayed %llu frames in %.1f s (%llu dropped, %.1f rows rewritten per frame)\n", (unsigned long long)frames,
            secs, (unsigned long long)dropped, frames ? double(rowsWritten) / double(frames - dropped ? frames - dropped : 1) : 0.0);
     if (f != stdin) fclose(f);
+    fill_black(d, fb, W, H, pitch);
+    if (g_stop) {
+        printf("Stopped; screen cleared to black\n");
+        return 130; // like a shell after Ctrl-C, so loops around play end too
+    }
     return 0;
 }
 
