@@ -23,6 +23,8 @@ The binary lands in `build/pectin-amdgpu`. Copy it to the Pi.
 | `sudo pectin-amdgpu play FILE` | Plays raw video frames into the screen `modeset` set up, scaled by a whole number and centred. Only rows that change are rewritten. |
 | `sudo pectin-amdgpu desktop` | Adds a virtual display the size of the current mode, so macOS extends the desktop onto it, and copies what WindowServer draws there into VRAM. Runs until Ctrl-C. |
 | `sudo pectin-amdgpu off` | Blanks the CRTC and turns the transmitter off. |
+| `sudo pectin-amdgpu gfx-status` | Prints the memory-controller, command-processor and RLC registers. Changes nothing. |
+| `sudo pectin-amdgpu gfx-test` | Loads the graphics microcode, starts the GFX command ring in VRAM and runs three ring tests. See [Graphics engine](#graphics-engine). |
 
 Options: `--connector N`, `--mode edid|1080p|720p|1024x768`, `--hdmi` (HDMI encoder mode instead of DVI), `-v` (trace every command table).
 
@@ -42,6 +44,20 @@ The scanout buffer is linear XRGB8888 at VRAM offset 16 MiB. DisplayPort is not 
 
 This is a stopgap. A native display would be an IOMobileFramebuffer service for the card in the kext, with mode setting in the kernel.
 
+## Graphics engine
+
+`gfx-test` is the first step towards acceleration. It loads the RLC, PFP, CE and ME microcode through the command processor's direct upload registers, points VMID 0 at VRAM with no page table, starts the GFX ring and checks three things:
+
+1. A `SET_UCONFIG_REG` packet writes a scratch register (amdgpu's ring test).
+2. A `WRITE_DATA` packet writes a dword to VRAM.
+3. An `EVENT_WRITE_EOP` fence lands in VRAM after a cache flush.
+
+The ring, its write-back slots and the fences sit in the top 1 MiB of the VRAM aperture. The GPU never reaches system memory, so no bus mastering, GART or interrupts are involved, and completion is polled. The display keeps running.
+
+Linux has loaded Polaris microcode through the SMU since 4.15. The direct path used here is the one amdgpu 4.14 took with `amdgpu.fw_load_type=0`. If the CP rejects it, the fallback is loading the SMC firmware and letting the SMU load the rest.
+
+The microcode comes from [linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware/-/tree/main/amdgpu) and is not part of pectin. Put `polaris11_rlc.bin`, `polaris11_pfp.bin`, `polaris11_ce.bin` and `polaris11_me.bin` in a directory and pass it with `--fw DIR` (default `./firmware`). Polaris 10 and 12 cards use the `polaris10` and `polaris12` files with `--chip`.
+
 ## Safety
 
-The tool writes display-engine registers and runs VBIOS tables with no kernel driver arbitrating. A bad sequence can hang the card; if that happens, power-cycle the Pi and the GPU dock. It never enables bus mastering.
+The tool writes display-engine registers and runs VBIOS tables with no kernel driver arbitrating. A bad sequence can hang the card; if that happens, power-cycle the Pi and the GPU dock. It never enables bus mastering. `gfx-test` starts the command processor; a hung CP also needs a power cycle.
