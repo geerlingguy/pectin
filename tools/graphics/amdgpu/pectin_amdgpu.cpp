@@ -639,6 +639,10 @@ void load_lut(const Device &d, uint32_t o) { // dce_v11_0_crtc_load_lut with an 
     d.mask(mmALPHA_CONTROL + o, 0, 0x2);
 }
 
+// Linear surfaces need a 256-byte-aligned pitch (amdgpu_align_pitch: 64 px at 4 bytes per pixel).
+// The hardware ignores the low bits of GRPH_PITCH, so an unaligned width such as 1366 slants the image.
+uint32_t pitch_px(const Mode &m) { return (uint32_t(m.hdisplay) + 63u) & ~63u; }
+
 void vga_enable(const Device &d, uint8_t crtc, bool on) {
     const uint32_t reg = mmD1VGA_CONTROL + 2u * crtc;
     d.wr(reg, (d.rd(reg) & ~1u) | (on ? 1u : 0u));
@@ -665,14 +669,14 @@ void set_base(const Device &d, const Plan &p) { // dce_v11_0_crtc_do_set_base, l
     d.wr(mmGRPH_Y_START + o, 0);
     d.wr(mmGRPH_X_END + o, p.mode.hdisplay);
     d.wr(mmGRPH_Y_END + o, p.mode.vdisplay);
-    d.wr(mmGRPH_PITCH + o, p.mode.hdisplay);
+    d.wr(mmGRPH_PITCH + o, pitch_px(p.mode));
     d.wr(mmGRPH_ENABLE + o, 1);
     d.wr(mmLB_DESKTOP_HEIGHT + o, p.mode.vdisplay);
     d.wr(mmVIEWPORT_START + o, 0);
     d.wr(mmVIEWPORT_SIZE + o, uint32_t(p.mode.hdisplay) << 16 | ((p.mode.vdisplay + 1u) & ~1u));
     d.wr(mmCRTC_MASTER_UPDATE_MODE + o, 0);
     printf("  surface at MC 0x%llx (VRAM +%llu MiB), pitch %u px\n", (unsigned long long)surface,
-           (unsigned long long)(p.fbOffset >> 20), p.mode.hdisplay);
+           (unsigned long long)(p.fbOffset >> 20), pitch_px(p.mode));
 }
 
 void line_buffer(const Device &d, const Plan &p) { // dce_v11_0_line_buffer_adjust
@@ -692,8 +696,8 @@ void flush_hdp(const Device &d) {
 }
 
 void draw_pattern(const Device &d, const Plan &p) {
-    const uint32_t w = p.mode.hdisplay, h = p.mode.vdisplay;
-    if (p.fbOffset + uint64_t(w) * h * 4 > d.vramSize) die("framebuffer does not fit in the VRAM aperture");
+    const uint32_t w = p.mode.hdisplay, h = p.mode.vdisplay, pitch = pitch_px(p.mode);
+    if (p.fbOffset + uint64_t(pitch) * h * 4 > d.vramSize) die("framebuffer does not fit in the VRAM aperture");
     auto *fb = reinterpret_cast<volatile uint32_t *>(d.vram + p.fbOffset);
     static const uint32_t bars[8] = {0xffffff, 0xffff00, 0x00ffff, 0x00ff00, 0xff00ff, 0xff0000, 0x0000ff, 0x000000};
     std::vector<uint32_t> row(w);
@@ -706,7 +710,7 @@ void draw_pattern(const Device &d, const Plan &p) {
             else c = ((x / 32 + y / 32) & 1) ? 0xffffff : 0x000000;                  // checkerboard
             row[x] = 0xff000000u | c;
         }
-        for (uint32_t x = 0; x < w; ++x) fb[uint64_t(y) * w + x] = row[x];
+        for (uint32_t x = 0; x < w; ++x) fb[uint64_t(y) * pitch + x] = row[x];
     }
     flush_hdp(d);
     printf("  drew a %ux%u test pattern\n", w, h);
