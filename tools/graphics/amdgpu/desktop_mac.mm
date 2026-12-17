@@ -67,6 +67,15 @@ uint64_t now_ms() {
     return uint64_t(ts.tv_sec) * 1000u + uint64_t(ts.tv_nsec) / 1000000u;
 }
 
+// Leave the monitor black rather than frozen on the last desktop frame.
+void clear_screen() {
+    if (!g_target) return;
+    const auto &t = *g_target;
+    for (uint32_t y = 0; y < t.height; ++y)
+        for (uint32_t x = 0; x < t.width; ++x) t.fb[size_t(y) * t.pitch + x] = 0xff000000u;
+    t.flush(t.cookie);
+}
+
 // Device memory: aligned 32-bit stores only (memcpy's wide unaligned stores fault on the BAR).
 void copy_rect(const uint8_t *base, size_t stride, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     const auto &t = *g_target;
@@ -122,6 +131,7 @@ void copy_rect(const uint8_t *base, size_t stride, uint32_t x, uint32_t y, uint3
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     fprintf(stderr, "\ncapture stopped: %s\n", error.localizedDescription.UTF8String);
+    clear_screen();
     exit(1);
 }
 @end
@@ -153,6 +163,7 @@ int run(const Target &target, double fps, bool left) {
         desc.serialNum = 0x0460;
         desc.terminationHandler = ^(id, id) {
           fprintf(stderr, "\nWindowServer removed the virtual display\n");
+          clear_screen();
           exit(1);
         };
         CGVirtualDisplay *display = [[displayClass alloc] initWithDescriptor:desc];
@@ -250,11 +261,21 @@ int run(const Target &target, double fps, bool left) {
                displayID, fps);
 
         signal(SIGINT, SIG_IGN);
+        signal(SIGTERM, SIG_IGN);
+        dispatch_source_t sigterm = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, queue);
+        dispatch_source_set_event_handler(sigterm, ^{
+          clear_screen();
+          exit(0);
+        });
+        g_keep[5] = sigterm;
+        dispatch_resume(sigterm);
         dispatch_source_t sigint = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, queue);
         dispatch_source_set_event_handler(sigint, ^{
           const double secs = double(now_ms() - g_start_ms) / 1000.0;
           printf("\n%llu frames in %.0f s (%.1f fps average; macOS sends frames only when something changes)\n",
                  (unsigned long long)g_frames, secs, secs > 0 ? double(g_frames) / secs : 0.0);
+          clear_screen();
+          printf("Screen cleared to black\n");
           exit(0);
         });
         g_keep[3] = sigint;
