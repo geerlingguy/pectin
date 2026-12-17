@@ -899,7 +899,9 @@ int play(const Device &d, const Video &v) {
             }
             for (uint32_t k = 0; k < scale; ++k) {
                 volatile uint32_t *dst = fb + uint64_t(oy + sy * scale + k) * pitch + ox;
-                memcpy(const_cast<uint32_t *>(dst), line.data(), line.size() * 4);
+                // Device memory: plain aligned 32-bit stores only. memcpy may issue unaligned
+                // vector stores, which fault (SIGBUS) on a BAR mapping.
+                for (size_t x = 0; x < line.size(); ++x) dst[x] = line[x];
             }
             memcpy(prev.data() + size_t(sy) * rowBytes, src, rowBytes);
             ++rowsWritten;
