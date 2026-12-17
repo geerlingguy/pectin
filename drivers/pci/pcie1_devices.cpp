@@ -250,8 +250,13 @@ void probe_display(State *state, MmioRegion &rc, const Function &f, IOService *d
             const uint32_t w = rom.rd32(0x30 + i);
             for (unsigned b = 0; b < 4 && i + b < 10; ++b) sig[i + b] = char(w >> (8 * b));
         }
-        const uint32_t header = length ? rom.rd32(0x48) & 0xffff : 0;
-        const uint32_t magic = header && header + 8 <= window ? rom.rd32(header + 4) : 0;
+        // Device memory faults on unaligned loads, so assemble words from aligned reads.
+        auto byte = [&rom](uint32_t off) { return (rom.rd32(off & ~3u) >> (8 * (off & 3))) & 0xffu; };
+        auto word = [&byte](uint32_t off) {
+            return byte(off) | byte(off + 1) << 8 | byte(off + 2) << 16 | byte(off + 3) << 24;
+        };
+        const uint32_t header = length ? (byte(0x48) | byte(0x49) << 8) : 0;
+        const uint32_t magic = header && header + 8 <= window ? word(header + 4) : 0;
         klog("[pectin:pci] 01:00.%u ROM pci=0x%llx size=0x%llx signature=0x%04x image=%u bytes id='%s' "
              "atom=%s\n", f.fn, (unsigned long long)base, (unsigned long long)size, head & 0xffff, length, sig,
              magic == 0x4d4f5441u ? "yes" : "no");
