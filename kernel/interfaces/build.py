@@ -48,6 +48,7 @@ SOURCES = [
     "sdhci_bcm2712.cpp",
     "nvme_bcm2712.cpp",
     "pcie1_devices.cpp",
+    "atom_bios.cpp",
     "v3d71_hw.cpp",
     "v3d_service.cpp",
     "display_bcm2712.cpp",
@@ -383,7 +384,7 @@ def main() -> None:
     compact = {
         "header.cpp", "rp1.cpp", "registry.cpp", "rp1_msi.cpp", "pl011.cpp", "boot_device.cpp", "cam_rp1_csi.cpp", "cam_uvc_bridge.cpp",
         "vc_mailbox.cpp", "sysinfo_pi5.cpp", "bluetooth_cyw43455.cpp",
-        "hdmi_audio_bcm2712.cpp", "hdmi_audio_iokit.cpp",
+        "hdmi_audio_bcm2712.cpp", "hdmi_audio_iokit.cpp", "atom_bios.cpp",
     }
     size_opt_sources = {
         "v3d_service.cpp", "v3d71_hw.cpp",
