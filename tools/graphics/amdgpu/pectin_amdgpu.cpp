@@ -20,6 +20,7 @@
  */
 
 #include "atom_bios.hpp"
+#include "desktop_mac.hpp"
 
 #include <cerrno>
 #include <cstdarg>
@@ -857,12 +858,24 @@ uint64_t now_ns() {
 
 // Plays raw frames into whatever CRTC 0 is scanning out now (set up by 'modeset').
 // Each source row is scaled by an integer factor, centred, and written only when it changed.
-int play(const Device &d, const Video &v) {
+struct Scanout {
+    uint32_t W, H, pitch;
+    volatile uint32_t *fb;
+};
+
+// The surface CRTC 0 scans out now (set up by 'modeset').
+Scanout current_scanout(const Device &d) {
     const uint32_t W = d.rd(mmGRPH_X_END), H = d.rd(mmGRPH_Y_END), pitch = d.rd(mmGRPH_PITCH);
     const uint64_t surface = (uint64_t(d.rd(mmGRPH_PRIMARY_SURFACE_ADDRESS_HIGH)) << 32 |
                               d.rd(mmGRPH_PRIMARY_SURFACE_ADDRESS)) - fb_base(d);
     if (!(d.rd(mmGRPH_ENABLE) & 1) || !W || !H || pitch < W) die("CRTC 0 is not scanning out; run 'modeset' first");
     if (surface + uint64_t(pitch) * H * 4 > d.vramSize) die("scanout surface is outside the VRAM aperture");
+    return {W, H, pitch, reinterpret_cast<volatile uint32_t *>(d.vram + surface)};
+}
+
+int play(const Device &d, const Video &v) {
+    const Scanout so = current_scanout(d);
+    const uint32_t W = so.W, H = so.H, pitch = so.pitch;
     const uint32_t scale = std::min(W / v.w, H / v.h);
     if (!scale) die("video %ux%u is larger than the %ux%u screen", v.w, v.h, W, H);
     const uint32_t ox = (W - v.w * scale) / 2, oy = (H - v.h * scale) / 2;
@@ -872,7 +885,7 @@ int play(const Device &d, const Video &v) {
     const size_t rowBytes = frameBytes / v.h;
     std::vector<uint8_t> frame(frameBytes), prev(frameBytes, 0xa5);
     std::vector<uint32_t> line(size_t(v.w) * scale);
-    auto *fb = reinterpret_cast<volatile uint32_t *>(d.vram + surface);
+    volatile uint32_t *fb = so.fb;
 
     for (uint32_t y = 0; y < H; ++y) // black background
         for (uint32_t x = 0; x < W; ++x) fb[uint64_t(y) * pitch + x] = 0xff000000u;
@@ -925,6 +938,7 @@ void usage() {
     fprintf(stderr,
             "usage: sudo pectin-amdgpu [options] info|modeset|pattern|off\n"
             "       sudo pectin-amdgpu play FILE|- [--size WxH] [--fps N] [--gray]\n"
+            "       sudo pectin-amdgpu desktop [--fps N]   (macOS: extend the desktop onto the card)\n"
             "       pectin-amdgpu --rom FILE info\n"
             "options:\n"
             "  --connector N   connector index from 'info' (default: first with a monitor, else 0)\n"
@@ -966,7 +980,9 @@ int main(int argc, char **argv) {
     }
     if (!command) usage();
     const std::string cmd = command;
-    if (cmd != "info" && cmd != "modeset" && cmd != "pattern" && cmd != "off" && cmd != "play") usage();
+    if (cmd != "info" && cmd != "modeset" && cmd != "pattern" && cmd != "off" && cmd != "play" &&
+        cmd != "desktop")
+        usage();
     if ((cmd == "play") != (video.path != nullptr)) usage();
 
     Device dev;
@@ -986,6 +1002,18 @@ int main(int argc, char **argv) {
         if (!memsize || memsize == 0xffffffffu) die("the GPU is not posted; boot a kernel with AtomBIOS post support");
     }
 
+    if (cmd == "desktop") {
+#ifdef __APPLE__
+        const Scanout so = current_scanout(dev);
+        const pectin_desktop::Target target{so.fb, so.W, so.H, so.pitch,
+                                            [](void *c) { flush_hdp(*static_cast<const Device *>(c)); }, &dev};
+        const int r = pectin_desktop::run(target, video.fps);
+        atom::destroy(ctx);
+        return r;
+#else
+        die("desktop needs macOS");
+#endif
+    }
     if (cmd == "play") {
         const int r = play(dev, video);
         atom::destroy(ctx);
