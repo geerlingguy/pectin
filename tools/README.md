@@ -9,6 +9,7 @@ Run the examples from the repository root. The table shows which tools run on th
 | Regenerate the boot logo | [boot_logo.swift](graphics/boot_logo.swift) on the Mac | Convert the [SVG wordmark](../assets/pectin.svg) to the boot image format. |
 | Inspect a Metal library | [metallib.py](graphics/metallib.py) with Python 3 | Lists functions or architecture slices. Extraction writes files to the destination you choose. |
 | Examine V3D command generation | [GPU test source](graphics/gpu_test/gpu_test.c) | The compiled test validates jobs on a Mac with `--offline`. Hardware mode submits jobs to the Pi GPU. |
+| Light up an AMD Polaris display | [pectin-amdgpu](graphics/amdgpu/README.md), built on the Mac, run on the Pi as root | Reads connectors and EDID from the VBIOS, sets a mode through the card's AtomBIOS tables and draws a test pattern. |
 
 ## Regenerate the boot logo
 
