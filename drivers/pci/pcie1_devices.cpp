@@ -27,7 +27,12 @@ struct State {
     platform::pcie::Bar bars[kMaxBars];
     unsigned barCount;
 };
-State *state;
+// The kext's RW section is full, so the state lives on the heap and the
+// cloned method table's unused type slot points back to it.
+State *owner(const void *self) {
+    const auto *methods = *static_cast<const uint64_t *const *>(self);
+    return reinterpret_cast<State *>(methods[-1]);
+}
 
 uint32_t cfg_rd(MmioRegion &rc, uint8_t fn, uint16_t off) noexcept {
     rc.wr32(platform::kPcieExtCfgIndex, (1u << 20) | (uint32_t(fn) << 12));
@@ -42,7 +47,7 @@ void cfg_wr(MmioRegion &rc, uint8_t fn, uint16_t off, uint32_t v) noexcept {
 }
 bool present(uint32_t id) noexcept { return id && (id & 0xFFFFu) != 0xFFFFu; }
 
-const OSMetaClass *meta(const void *) { return state->pci.as_meta(); }
+const OSMetaClass *meta(const void *self) { return owner(self)->pci.as_meta(); }
 OSObject *noFactory(const OSMetaClass *) { return nullptr; }
 void permanent(void *) {}
 // No personality may claim these nubs yet: an unprepared driver touching
@@ -81,7 +86,7 @@ void pci_name(char *out, uint32_t id) {
     out[n] = 0;
 }
 
-bool prepare_class() {
+bool prepare_class(State *state) {
     if (state->methods) return true;
     if (kpi_OSKextLoadKextWithIdentifier("com.apple.iokit.IOPCIFamily") ||
         !*reinterpret_cast<const volatile uint64_t *>(&kpi_gMetaClass_IOPCIDevice)) return false;
@@ -97,11 +102,12 @@ bool prepare_class() {
     set_vslot(methods, kpi::kSlotGetMetaClass, meta);
     set_vslot(methods, kpi::kSlotMatchPropertyTableScore, scored);
     set_vslot(methods, kpi::kSlotMatchPropertyTable, matches);
+    methods[-1] = reinterpret_cast<uintptr_t>(state);
     state->methods = methods;
     return true;
 }
 
-OSArray *bar_array(uint8_t fn) {
+OSArray *bar_array(State *state, uint8_t fn) {
     auto *list = kpi_OSArray_withCapacity(6);
     if (!list) return nullptr;
     for (unsigned i = 0; i < state->barCount; ++i) {
@@ -126,9 +132,9 @@ OSArray *bar_array(uint8_t fn) {
     return list;
 }
 
-IOService *publish(const Function &f, uint8_t gen, uint8_t width) {
+IOService *publish(State *state, const Function &f, uint8_t gen, uint8_t width) {
     auto *resources = kpi_IOService_getResourceService();
-    if (!resources || !prepare_class()) return nullptr;
+    if (!resources || !prepare_class(state)) return nullptr;
     constexpr unsigned bytes = 0x180;
     auto *dev = static_cast<IOService *>(kpi_IOMallocData(bytes));
     if (!dev) return nullptr;
@@ -155,7 +161,7 @@ IOService *publish(const Function &f, uint8_t gen, uint8_t width) {
     // Same layout as PCIe Link Status: speed in bits 3:0, width in 9:4.
     kpi_IORegistryEntry_setPropU64(dev, "IOPCIExpressLinkStatus", uint64_t(gen) | (uint64_t(width) << 4), 32);
     data(dev, "AAPL,slot-name", "Slot-1", sizeof("Slot-1"));
-    if (auto *bars = bar_array(f.fn)) {
+    if (auto *bars = bar_array(state, f.fn)) {
         kpi_IORegistryEntry_setPropObj(dev, "PectinBARs", reinterpret_cast<OSObject *>(bars));
         kpi_OSObject_release(reinterpret_cast<OSObject *>(bars));
     }
@@ -164,7 +170,7 @@ IOService *publish(const Function &f, uint8_t gen, uint8_t width) {
     return dev;
 }
 
-void size_bars(MmioRegion &rc, uint8_t fn) {
+void size_bars(State *state, MmioRegion &rc, uint8_t fn) {
     for (uint8_t i = 0; i < 6 && state->barCount < kMaxBars; ++i) {
         const uint16_t off = uint16_t(0x10 + i * 4);
         const uint32_t original = cfg_rd(rc, fn, off);
@@ -185,7 +191,7 @@ void size_bars(MmioRegion &rc, uint8_t fn) {
     }
 }
 
-void write_bars(MmioRegion &rc) {
+void write_bars(State *state, MmioRegion &rc) {
     for (unsigned i = 0; i < state->barCount; ++i) {
         const auto &bar = state->bars[i];
         if (!bar.address) continue;
@@ -198,8 +204,8 @@ void write_bars(MmioRegion &rc) {
 } // namespace
 
 unsigned publish_pcie1(MmioRegion &rc, uint8_t link_gen, uint8_t link_width) noexcept {
-    if (state) return state->count;
-    state = static_cast<State *>(kpi_IOMallocData(sizeof(State)));
+    // Called once per boot from register_nvme(). Published nubs keep the state alive.
+    auto *state = static_cast<State *>(kpi_IOMallocData(sizeof(State)));
     if (!state) return 0;
     mem_zero(state, sizeof(State));
 
@@ -218,7 +224,7 @@ unsigned publish_pcie1(MmioRegion &rc, uint8_t link_gen, uint8_t link_width) noe
         cfg_wr(rc, fn, 0x04, cfg_rd(rc, fn, 0x04) & ~0x7u & 0xFFFFu);
         auto &f = state->functions[state->count++];
         f = {fn, id, cfg_rd(rc, fn, 0x08), cfg_rd(rc, fn, 0x2C), nullptr};
-        size_bars(rc, fn);
+        size_bars(state, rc, fn);
     }
     if (!state->count) return 0;
 
@@ -231,7 +237,7 @@ unsigned publish_pcie1(MmioRegion &rc, uint8_t link_gen, uint8_t link_width) noe
 
     const uint64_t end = platform::pcie::assign_bars(state->bars, state->barCount, kWinPci, kWinLimit);
     if (!end && state->barCount) klog("[pectin:pci] PCIe1 BARs do not fit in the 2 GiB window\n");
-    write_bars(rc);
+    write_bars(state, rc);
 
     for (unsigned i = 0; i < state->count; ++i) {
         auto &f = state->functions[i];
@@ -244,7 +250,7 @@ unsigned publish_pcie1(MmioRegion &rc, uint8_t link_gen, uint8_t link_width) noe
                      (unsigned long long)bar.address, (unsigned long long)(kWinCpu + bar.address - kWinPci),
                      (unsigned long long)bar.size, bar.wide ? " 64-bit" : "", bar.prefetch ? " prefetch" : "");
         }
-        f.service = publish(f, link_gen, link_width);
+        f.service = publish(state, f, link_gen, link_width);
         klog("[pectin:pci] PCIe1 01:00.%u id=0x%08x class=0x%06x Gen%u x%u %s\n", f.fn, f.id, f.classRevision >> 8,
              link_gen, link_width, f.service ? "published" : "not published");
     }
