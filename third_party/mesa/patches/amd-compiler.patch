@@ -1,0 +1,182 @@
+Build Mesa 26.3.2's AMD shader compiler (ACO), amd/common and addrlib without a driver or libdrm.
+
+Adds -Damd-compiler=true. When neither RADV nor radeonsi is enabled, AC_NO_LIBDRM selects the
+libdrm-free stubs the Windows build already uses, but keeps Mesa's own drm-uapi structs so the
+device tables in amdgpu_devices.c keep their layout. For the RX 460 (Polaris, gfx803) work in
+tools/graphics/amdgpu; not used by the V3D build.
+
+diff --git a/meson.build b/meson.build
+index f676f57..2a5e5ec 100644
+--- a/meson.build
++++ b/meson.build
+@@ -302,6 +302,11 @@ endif
+ with_intel_vk = _vulkan_drivers.contains('intel')
+ with_intel_hasvk = _vulkan_drivers.contains('intel_hasvk')
+ with_amd_vk = _vulkan_drivers.contains('amd')
++with_amd_compiler = get_option('amd-compiler')
++if with_amd_compiler and not with_amd_vk and not with_gallium_radeonsi
++  # Compiler-only build: no libdrm, use the same stubs as the Windows build.
++  pre_args += '-DAC_NO_LIBDRM'
++endif
+ with_freedreno_vk = _vulkan_drivers.contains('freedreno')
+ with_panfrost_vk = _vulkan_drivers.contains('panfrost')
+ with_swrast_vk = _vulkan_drivers.contains('swrast')
+diff --git a/meson.options b/meson.options
+index beb2837..53dc6ea 100644
+--- a/meson.options
++++ b/meson.options
+@@ -188,6 +188,13 @@ option(
+   description : 'Link libclc SPIR-V statically.',
+ )
+ 
++option(
++  'amd-compiler',
++  type : 'boolean',
++  value : false,
++  description : 'Build the AMD shader compiler (ACO) and common libraries without a driver',
++)
++
+ option(
+   'vulkan-drivers',
+   type : 'array',
+diff --git a/src/amd/common/ac_drm_fourcc.h b/src/amd/common/ac_drm_fourcc.h
+index 9478f48..81a2e77 100644
+--- a/src/amd/common/ac_drm_fourcc.h
++++ b/src/amd/common/ac_drm_fourcc.h
+@@ -7,7 +7,7 @@
+ #ifndef AC_DRM_FOURCC_H
+ #define AC_DRM_FOURCC_H
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(AC_NO_LIBDRM)
+ #include <stdint.h>
+ typedef uint64_t __u64;
+ #define DRM_FORMAT_MOD_VENDOR_NONE    0
+diff --git a/src/amd/common/ac_gpu_info.c b/src/amd/common/ac_gpu_info.c
+index aae6e0b..22de9ea 100644
+--- a/src/amd/common/ac_gpu_info.c
++++ b/src/amd/common/ac_gpu_info.c
+@@ -31,7 +31,8 @@
+ #define ASICREV_IS_MI200(r)      ASICREV_IS(r, MI200)
+ #define ASICREV_IS_GFX940(r)     ASICREV_IS(r, GFX940)
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(AC_NO_LIBDRM)
++#include <errno.h>
+ static int drmGetCap(int fd, uint64_t capability, uint64_t *value)
+ {
+    return -EINVAL;
+@@ -43,10 +44,14 @@ static int drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *device)
+ {
+    return -ENODEV;
+ }
++#ifdef _WIN32
+ static intptr_t readlink(const char *path, char *buf, size_t bufsiz)
+ {
+    return -1;
+ }
++#else
++#include <unistd.h>
++#endif
+ static char *
+ drmGetFormatModifierName(uint64_t modifier)
+ {
+diff --git a/src/amd/common/ac_linux_drm.h b/src/amd/common/ac_linux_drm.h
+index 3843b25..d7fc588 100644
+--- a/src/amd/common/ac_linux_drm.h
++++ b/src/amd/common/ac_linux_drm.h
+@@ -9,10 +9,14 @@
+ #include <stdbool.h>
+ #include <stdint.h>
+ 
+-#if !defined(_WIN32)
++#if !defined(_WIN32) && !defined(AC_NO_LIBDRM)
+ #include "drm-uapi/amdgpu_drm.h"
+ #include "amdgpu.h"
+ #else
++#ifdef AC_NO_LIBDRM
++/* No libdrm, but the kernel UAPI structs are Mesa's own copies. */
++#include "drm-uapi/amdgpu_drm.h"
++#else
+ #define DRM_CAP_ADDFB2_MODIFIERS 0x10
+ #define DRM_CAP_SYNCOBJ 0x13
+ #define DRM_CAP_SYNCOBJ_TIMELINE 0x14
+@@ -231,6 +235,8 @@ struct drm_amdgpu_info_uq_metadata {
+    };
+ };
+ 
++#endif /* AC_NO_LIBDRM */
++
+ typedef struct _drmPciBusInfo {
+    uint16_t domain;
+    uint8_t bus;
+@@ -325,7 +331,7 @@ extern "C" {
+ #endif
+ 
+ /* All functions are static inline stubs on Windows. */
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(AC_NO_LIBDRM)
+ #define __U_STUB__
+ #endif
+ #include "util/u_stub.h"
+@@ -336,7 +342,7 @@ struct util_sync_provider;
+ struct radeon_info;
+ 
+ typedef union ac_drm_bo {
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(AC_NO_LIBDRM)
+    void *abo;
+ #else
+    amdgpu_bo_handle abo;
+diff --git a/src/amd/common/ac_surface.c b/src/amd/common/ac_surface.c
+index a9494fb..15147b7 100644
+--- a/src/amd/common/ac_surface.c
++++ b/src/amd/common/ac_surface.c
+@@ -23,7 +23,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(AC_NO_LIBDRM)
+ #define AMDGPU_TILING_ARRAY_MODE_SHIFT			0
+ #define AMDGPU_TILING_ARRAY_MODE_MASK			0xf
+ #define AMDGPU_TILING_PIPE_CONFIG_SHIFT			4
+diff --git a/src/amd/common/meson.build b/src/amd/common/meson.build
+index 819bec0..144cbe4 100644
+--- a/src/amd/common/meson.build
++++ b/src/amd/common/meson.build
+@@ -203,7 +203,7 @@ if with_gfx_compute
+   )
+ endif
+ 
+-if not with_platform_windows
++if not with_platform_windows and (with_amd_vk or with_gallium_radeonsi)
+   amd_common_files += files(
+     'ac_linux_drm.c',
+   )
+diff --git a/src/amd/meson.build b/src/amd/meson.build
+index 92fe3d1..d5d1559 100644
+--- a/src/amd/meson.build
++++ b/src/amd/meson.build
+@@ -7,7 +7,7 @@ if with_tools.contains('drm-shim')
+   subdir('drm-shim')
+ endif
+ 
+-if with_amd_vk or with_gallium_radeonsi
++if with_amd_vk or with_gallium_radeonsi or with_amd_compiler
+   subdir('addrlib')
+   subdir('common')
+   if amd_with_llvm
+diff --git a/src/meson.build b/src/meson.build
+index c4dece9..4da7311 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -83,7 +83,7 @@ endif
+ if with_vdrm
+   subdir('virtio/vdrm')
+ endif
+-if with_gallium_radeonsi or with_amd_vk or with_gallium_r300 or with_gallium_r600
++if with_gallium_radeonsi or with_amd_vk or with_gallium_r300 or with_gallium_r600 or with_amd_compiler
+   subdir('amd')
+ endif
+ if with_any_broadcom
