@@ -201,6 +201,69 @@ void write_bars(State *state, MmioRegion &rc) {
         if (bar.wide) cfg_wr(rc, bar.function, off + 4, uint32_t(bar.address >> 32));
     }
 }
+
+// Display controllers: prove the CPU can reach the device by reading a few
+// registers and copying the option ROM into the registry. Read-only apart
+// from the ROM BAR, which is disabled again afterwards.
+constexpr unsigned kRomMax = 256u << 10;
+
+void probe_display(State *state, MmioRegion &rc, const Function &f, IOService *dev, uint64_t next) {
+    const platform::pcie::Bar *regs = nullptr;
+    for (unsigned i = 0; i < state->barCount; ++i) {
+        const auto &bar = state->bars[i];
+        // AMD GCN: registers are the 256 KiB non-prefetchable BAR5.
+        if (bar.function == f.fn && bar.address && !bar.prefetch && bar.size >= (256u << 10)) regs = &bar;
+    }
+    if (regs && (f.id & 0xffff) == 0x1002) {
+        MmioRegion mmio;
+        if (mmio.map(kWinCpu + (regs->address - kWinPci), regs->size)) {
+            const uint32_t memsize = mmio.rd32(0x150a * 4); // CONFIG_MEMSIZE, MiB
+            const uint32_t grbm = mmio.rd32(0x2004 * 4);    // GRBM_STATUS
+            const uint32_t scratch = mmio.rd32(0x5c9 * 4);  // BIOS_SCRATCH_0
+            klog("[pectin:pci] 01:00.%u MMIO BAR%u: CONFIG_MEMSIZE=0x%08x (%u MiB) GRBM_STATUS=0x%08x "
+                 "BIOS_SCRATCH_0=0x%08x\n", f.fn, regs->index, memsize, memsize, grbm, scratch);
+            kpi_IORegistryEntry_setPropU64(dev, "PectinVRAMMiB", memsize, 32);
+            kpi_IORegistryEntry_setPropU64(dev, "PectinGRBMStatus", grbm, 32);
+        }
+    }
+
+    // Expansion ROM BAR (PCI 3.0 section 6.2.5.2).
+    const uint32_t original = cfg_rd(rc, f.fn, 0x30);
+    cfg_wr(rc, f.fn, 0x30, 0xFFFFF800u);
+    const uint32_t mask = cfg_rd(rc, f.fn, 0x30) & 0xFFFFF800u;
+    cfg_wr(rc, f.fn, 0x30, original);
+    if (!mask || !next) {
+        klog("[pectin:pci] 01:00.%u has no option ROM BAR\n", f.fn);
+        return;
+    }
+    const uint64_t size = uint64_t(~mask) + 1;
+    const uint64_t base = (next + size - 1) & ~(size - 1);
+    if (base + size - 1 > kWinLimit) return;
+    cfg_wr(rc, f.fn, 0x30, uint32_t(base) | 1u);
+    MmioRegion rom;
+    const uint32_t window = size < kRomMax ? uint32_t(size) : kRomMax;
+    if (rom.map(kWinCpu + (base - kWinPci), window)) {
+        const uint32_t head = rom.rd32(0);
+        const uint32_t length = (head & 0xffff) == 0xaa55 ? ((head >> 16) & 0xff) * 512u : 0;
+        char sig[11] = {};
+        for (unsigned i = 0; i < 12 && length; i += 4) {
+            const uint32_t w = rom.rd32(0x30 + i);
+            for (unsigned b = 0; b < 4 && i + b < 10; ++b) sig[i + b] = char(w >> (8 * b));
+        }
+        const uint32_t header = length ? rom.rd32(0x48) & 0xffff : 0;
+        const uint32_t magic = header && header + 8 <= window ? rom.rd32(header + 4) : 0;
+        klog("[pectin:pci] 01:00.%u ROM pci=0x%llx size=0x%llx signature=0x%04x image=%u bytes id='%s' "
+             "atom=%s\n", f.fn, (unsigned long long)base, (unsigned long long)size, head & 0xffff, length, sig,
+             magic == 0x4d4f5441u ? "yes" : "no");
+        const uint32_t copy = length && length <= window ? length : 0;
+        if (auto *bytes = copy ? static_cast<uint32_t *>(kpi_IOMallocData(copy)) : nullptr) {
+            for (uint32_t i = 0; i < copy; i += 4) bytes[i / 4] = rom.rd32(i);
+            data(dev, "PectinVBIOS", bytes, copy);
+            kpi_IOFreeData(bytes, copy);
+        }
+    }
+    cfg_wr(rc, f.fn, 0x30, original & ~1u);
+}
 } // namespace
 
 unsigned publish_pcie1(MmioRegion &rc, uint8_t link_gen, uint8_t link_width) noexcept {
@@ -251,6 +314,7 @@ unsigned publish_pcie1(MmioRegion &rc, uint8_t link_gen, uint8_t link_width) noe
                      (unsigned long long)bar.size, bar.wide ? " 64-bit" : "", bar.prefetch ? " prefetch" : "");
         }
         f.service = publish(state, f, link_gen, link_width);
+        if (f.service && end && (f.classRevision >> 24) == 0x03) probe_display(state, rc, f, f.service, end);
         klog("[pectin:pci] PCIe1 01:00.%u id=0x%08x class=0x%06x Gen%u x%u %s\n", f.fn, f.id, f.classRevision >> 8,
              link_gen, link_width, f.service ? "published" : "not published");
     }
