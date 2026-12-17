@@ -26,7 +26,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <cstring>
+#include <ctime>
 #include <unistd.h>
 #include <string>
 #include <vector>
@@ -833,16 +835,102 @@ int disable(const Device &d, atom::Context *ctx, Plan &p) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Video playback into the live scanout surface
+// ---------------------------------------------------------------------------
+struct Video {
+    const char *path = nullptr;
+    uint32_t w = 480, h = 360;
+    double fps = 30;
+    bool mono = true; // 1 bit per pixel, MSB first (ffmpeg -pix_fmt monob); else 8-bit gray
+};
+
+uint64_t now_ns() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
+}
+
+// Plays raw frames into whatever CRTC 0 is scanning out now (set up by 'modeset').
+// Each source row is scaled by an integer factor, centred, and written only when it changed.
+int play(const Device &d, const Video &v) {
+    const uint32_t W = d.rd(mmGRPH_X_END), H = d.rd(mmGRPH_Y_END), pitch = d.rd(mmGRPH_PITCH);
+    const uint64_t surface = (uint64_t(d.rd(mmGRPH_PRIMARY_SURFACE_ADDRESS_HIGH)) << 32 |
+                              d.rd(mmGRPH_PRIMARY_SURFACE_ADDRESS)) - fb_base(d);
+    if (!(d.rd(mmGRPH_ENABLE) & 1) || !W || !H || pitch < W) die("CRTC 0 is not scanning out; run 'modeset' first");
+    if (surface + uint64_t(pitch) * H * 4 > d.vramSize) die("scanout surface is outside the VRAM aperture");
+    const uint32_t scale = std::min(W / v.w, H / v.h);
+    if (!scale) die("video %ux%u is larger than the %ux%u screen", v.w, v.h, W, H);
+    const uint32_t ox = (W - v.w * scale) / 2, oy = (H - v.h * scale) / 2;
+    FILE *f = strcmp(v.path, "-") ? fopen(v.path, "rb") : stdin;
+    if (!f) die("cannot open %s: %s", v.path, strerror(errno));
+    const size_t frameBytes = v.mono ? size_t(v.w + 7) / 8 * v.h : size_t(v.w) * v.h;
+    const size_t rowBytes = frameBytes / v.h;
+    std::vector<uint8_t> frame(frameBytes), prev(frameBytes, 0xa5);
+    std::vector<uint32_t> line(size_t(v.w) * scale);
+    auto *fb = reinterpret_cast<volatile uint32_t *>(d.vram + surface);
+
+    for (uint32_t y = 0; y < H; ++y) // black background
+        for (uint32_t x = 0; x < W; ++x) fb[uint64_t(y) * pitch + x] = 0xff000000u;
+    flush_hdp(d);
+    printf("Playing %ux%u %s video at %gx scale (%ux%u screen), %g fps\n", v.w, v.h, v.mono ? "1-bit" : "gray", double(scale),
+           W, H, v.fps);
+
+    const uint64_t period = uint64_t(1e9 / v.fps), start = now_ns();
+    uint64_t frames = 0, dropped = 0, rowsWritten = 0;
+    while (fread(frame.data(), 1, frameBytes, f) == frameBytes) {
+        const uint64_t due = start + frames * period;
+        ++frames;
+        if (now_ns() > due + period) { // more than a frame late: skip drawing this one
+            ++dropped;
+            continue;
+        }
+        for (uint32_t sy = 0; sy < v.h; ++sy) {
+            const uint8_t *src = frame.data() + size_t(sy) * rowBytes;
+            if (!memcmp(src, prev.data() + size_t(sy) * rowBytes, rowBytes)) continue;
+            for (uint32_t sx = 0; sx < v.w; ++sx) {
+                uint32_t g = v.mono ? ((src[sx >> 3] >> (7 - (sx & 7))) & 1) * 255u : src[sx];
+                const uint32_t px = 0xff000000u | g << 16 | g << 8 | g;
+                for (uint32_t k = 0; k < scale; ++k) line[size_t(sx) * scale + k] = px;
+            }
+            for (uint32_t k = 0; k < scale; ++k) {
+                volatile uint32_t *dst = fb + uint64_t(oy + sy * scale + k) * pitch + ox;
+                memcpy(const_cast<uint32_t *>(dst), line.data(), line.size() * 4);
+            }
+            memcpy(prev.data() + size_t(sy) * rowBytes, src, rowBytes);
+            ++rowsWritten;
+        }
+        flush_hdp(d);
+        const uint64_t t = now_ns();
+        if (t < due + period) usleep(useconds_t((due + period - t) / 1000));
+        if (frames % 300 == 0) {
+            printf("\r  frame %llu, %llu dropped", (unsigned long long)frames, (unsigned long long)dropped);
+            fflush(stdout);
+        }
+    }
+    const double secs = double(now_ns() - start) / 1e9;
+    printf("\nPlayed %llu frames in %.1f s (%llu dropped, %.1f rows rewritten per frame)\n", (unsigned long long)frames,
+           secs, (unsigned long long)dropped, frames ? double(rowsWritten) / double(frames - dropped ? frames - dropped : 1) : 0.0);
+    if (f != stdin) fclose(f);
+    return 0;
+}
+
 void usage() {
     fprintf(stderr,
             "usage: sudo pectin-amdgpu [options] info|modeset|pattern|off\n"
+            "       sudo pectin-amdgpu play FILE|- [--size WxH] [--fps N] [--gray]\n"
             "       pectin-amdgpu --rom FILE info\n"
             "options:\n"
             "  --connector N   connector index from 'info' (default: first with a monitor, else 0)\n"
             "  --mode M        edid (default), 1080p, 720p or 1024x768\n"
             "  --hdmi          HDMI encoder mode instead of DVI (no audio either way)\n"
             "  --rom FILE      parse a VBIOS dump instead of the attached card (info only)\n"
-            "  -v              trace every AtomBIOS command table\n");
+            "  -v              trace every AtomBIOS command table\n"
+            "play (after modeset) shows raw frames, 1 bit per pixel MSB first by default:\n"
+            "  ffmpeg -i in.mp4 -vf scale=480:360 -pix_fmt monob -f rawvideo out.raw\n"
+            "  --size WxH      frame size (default 480x360)\n"
+            "  --fps N         frame rate (default 30)\n"
+            "  --gray          8-bit grayscale frames (-pix_fmt gray) instead of 1 bit\n");
     exit(2);
 }
 
@@ -852,6 +940,7 @@ int main(int argc, char **argv) {
     const char *romPath = nullptr, *modeName = "edid", *command = nullptr;
     int connectorIndex = -1;
     bool hdmi = false;
+    Video video;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--rom" && i + 1 < argc) romPath = argv[++i];
@@ -859,12 +948,20 @@ int main(int argc, char **argv) {
         else if (a == "--mode" && i + 1 < argc) modeName = argv[++i];
         else if (a == "--hdmi") hdmi = true;
         else if (a == "-v") verbose = g_atom_trace = true;
+        else if (a == "--size" && i + 1 < argc) {
+            if (sscanf(argv[++i], "%ux%u", &video.w, &video.h) != 2 || !video.w || !video.h) usage();
+        } else if (a == "--fps" && i + 1 < argc) {
+            video.fps = atof(argv[++i]);
+            if (!(video.fps > 0)) usage();
+        } else if (a == "--gray") video.mono = false;
+        else if ((a[0] != '-' || a == "-") && command && !video.path) video.path = argv[i];
         else if (a[0] != '-' && !command) command = argv[i];
         else usage();
     }
     if (!command) usage();
     const std::string cmd = command;
-    if (cmd != "info" && cmd != "modeset" && cmd != "pattern" && cmd != "off") usage();
+    if (cmd != "info" && cmd != "modeset" && cmd != "pattern" && cmd != "off" && cmd != "play") usage();
+    if ((cmd == "play") != (video.path != nullptr)) usage();
 
     Device dev;
     if (romPath) {
@@ -881,6 +978,12 @@ int main(int argc, char **argv) {
         const uint32_t memsize = dev.rd(mmCONFIG_MEMSIZE);
         printf("CONFIG_MEMSIZE %u MiB, FB at MC 0x%llx\n", memsize, (unsigned long long)fb_base(dev));
         if (!memsize || memsize == 0xffffffffu) die("the GPU is not posted; boot a kernel with AtomBIOS post support");
+    }
+
+    if (cmd == "play") {
+        const int r = play(dev, video);
+        atom::destroy(ctx);
+        return r;
     }
 
     const auto cons = connectors(dev, ctx);
