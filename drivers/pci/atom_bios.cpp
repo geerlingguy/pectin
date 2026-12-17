@@ -928,6 +928,30 @@ int asic_init(Context *ctx) noexcept {
     return execute_table(ctx, kCmdInit, ps, 16);
 }
 
+bool command_revision(const Context *ctx, int index, uint8_t *frev, uint8_t *crev) noexcept {
+    const uint32_t at = CU16(ctx->cmd_table + 4 + 2 * index);
+    if (!at) return false;
+    *frev = CU8(at + 2);
+    *crev = CU8(at + 3);
+    return true;
+}
+
+bool data_table(const Context *ctx, int index, uint16_t *offset, uint16_t *size, uint8_t *frev,
+                uint8_t *crev) noexcept {
+    const uint16_t at = CU16(ctx->data_table + 4 + 2 * index);
+    if (!at) return false;
+    *offset = at;
+    if (size) *size = CU16(at);
+    if (frev) *frev = CU8(at + 2u);
+    if (crev) *crev = CU8(at + 3u);
+    return true;
+}
+
+const uint8_t *scratch(const Context *ctx, uint32_t *bytes) noexcept {
+    *bytes = ctx->scratch_size_bytes;
+    return reinterpret_cast<const uint8_t *>(ctx->scratch);
+}
+
 unsigned tables_run(const Context *ctx) noexcept { return ctx->tables; }
 unsigned errors(const Context *ctx) noexcept { return ctx->errors; }
 
