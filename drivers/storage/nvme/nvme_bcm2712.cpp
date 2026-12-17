@@ -416,29 +416,43 @@ bool nvme_identify_and_smart(NvmeDriver &d) noexcept {
     return true;
 }
 
-/* Explicit ARM64 cache maintenance on host block buffer before WRITE and after READ. */
-void cache_sync_md_slice(IOMemoryDescriptor *md, uint64_t offset, uint64_t bytes) noexcept {
-    if (!md || bytes == 0ULL) return;
-    IOMemoryMap *mp = kpi_IOMemoryDescriptor_map(md, 0u);
-    if (!mp) return;
-    const uintptr_t va = kpi_IOMemoryMap_getVirtualAddress(mp);
-    const uint64_t md_len = kpi_IOMemoryDescriptor_getLength(md);
-    if (va != 0u && offset < md_len) {
-        const uint64_t avail = md_len - offset;
-        const size_t sync_len = static_cast<size_t>(bytes < avail ? bytes : avail);
-        cpu_cache_clean_inv(reinterpret_cast<void *>(va + static_cast<uintptr_t>(offset)), sync_len);
-    }
-    kpi_OSObject_release(reinterpret_cast<const OSObject *>(mp));
-}
+/* Kernel mapping of a block request's buffer for ARM64 cache maintenance.
+ * Map the descriptor once per request, not once per controller transfer:
+ * the cluster layer sends writes of up to 64 MiB, and mapping the whole
+ * descriptor for each 128 KiB command dominated the write path. */
+struct BufferMapping {
+    IOMemoryMap *map{};
+    uintptr_t va{};
+    uint64_t length{};
 
-bool nvme_rw_chunk_locked(NvmeDriver &d, IOMemoryDescriptor *md, uint64_t md_offset, uint64_t lba,
-                          uint32_t nblocks, bool is_write) noexcept {
+    explicit BufferMapping(IOMemoryDescriptor *md) noexcept {
+        if (!md || !(map = kpi_IOMemoryDescriptor_map(md, 0u))) return;
+        va = kpi_IOMemoryMap_getVirtualAddress(map);
+        length = va ? kpi_IOMemoryDescriptor_getLength(md) : 0u;
+    }
+    ~BufferMapping() {
+        if (map) kpi_OSObject_release(reinterpret_cast<const OSObject *>(map));
+    }
+    BufferMapping(const BufferMapping &) = delete;
+    BufferMapping &operator=(const BufferMapping &) = delete;
+
+    /* Clean dirty lines before DMA WRITE, or evict stale lines around DMA READ. */
+    void sync(uint64_t offset, uint64_t bytes) const noexcept {
+        if (!va || bytes == 0u || offset >= length) return;
+        const uint64_t avail = length - offset;
+        cpu_cache_clean_inv(reinterpret_cast<void *>(va + static_cast<uintptr_t>(offset)),
+                            static_cast<size_t>(bytes < avail ? bytes : avail));
+    }
+};
+
+bool nvme_rw_chunk_locked(NvmeDriver &d, IOMemoryDescriptor *md, const BufferMapping &mapping,
+                          uint64_t md_offset, uint64_t lba, uint32_t nblocks, bool is_write) noexcept {
     if (nblocks == 0u || lba >= d.info.total_blocks || nblocks > (d.info.total_blocks - lba)) return false;
     const uint64_t total_bytes = static_cast<uint64_t>(nblocks) * d.info.sector_bytes;
     if (total_bytes > d.info.max_transfer_bytes) return false;
 
     /* Flush dirty CPU lines before DMA WRITE (or evict stale lines before DMA READ) */
-    cache_sync_md_slice(md, md_offset, total_bytes);
+    mapping.sync(md_offset, total_bytes);
 
     protocol::Pages pages{d.prp_list_dma.as<volatile uint64_t>()};
     for (uint64_t offset = 0; offset < total_bytes;) {
@@ -457,9 +471,7 @@ bool nvme_rw_chunk_locked(NvmeDriver &d, IOMemoryDescriptor *md, uint64_t md_off
     const auto io = protocol::transfer(is_write, lba, nblocks, pages.first, pages.second(list));
 
     const bool ok = submit_io_cmd_locked(d, io);
-    if (!is_write) {
-        cache_sync_md_slice(md, md_offset, total_bytes);
-    }
+    if (!is_write) mapping.sync(md_offset, total_bytes);
     if (ok) {
         if (is_write) {
             ++d.write_ops;
@@ -644,10 +656,12 @@ IOReturn blk_doAsyncReadWrite(void *, IOMemoryDescriptor *buffer, uint64_t block
 
     storage::Progress result;
     {
+        const BufferMapping mapping(buffer);
         platform::ScopedIoLock guard(g_nvme->lock);
         result = storage::issue(block, nblks, g_nvme->info.sector_bytes, max_blks_per_cmd,
                                 [&](storage::Chunk chunk) {
-            return nvme_rw_chunk_locked(*g_nvme, buffer, chunk.offset, chunk.lba, chunk.blocks, is_write);
+            return nvme_rw_chunk_locked(*g_nvme, buffer, mapping, chunk.offset, chunk.lba, chunk.blocks,
+                                        is_write);
         });
     }
     complete_storage(completion, result.complete ? kIOReturnSuccess : kIOReturnIOError, result.bytes);
