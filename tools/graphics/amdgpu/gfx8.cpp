@@ -13,6 +13,16 @@
  * oss_3_0_d.h, bif_5_0_d.h and their _sh_mask.h files; packet encodings from
  * vid.h; the firmware header layout from amdgpu_ucode.h.
  *
+ * Polaris rejects that direct path on this card (the microcode RAM reads
+ * back as noise), so the default is the SMU path Linux uses today:
+ * drivers/gpu/drm/amd/pm/powerplay/smumgr/smu7_smumgr.c and polaris10_smumgr.c
+ * (smu7_upload_smu_firmware_image, polaris10_start_smu_in_*_mode,
+ * smu7_request_smu_load_fw, smu7_check_fw_load_finish), amdgpu_cgs.c
+ * (amdgpu_cgs_get_firmware_info) and amdgpu_ucode.c (image layout,
+ * amdgpu_ucode_patch_jt) at v6.12; registers from smu_7_1_3_d.h and
+ * _sh_mask.h, messages from smu7_ppsmc.h, the TOC from smu_ucode_xfer_vi.h,
+ * firmware header and soft-register offsets from smu74.h.
+ *
  * Differences from Linux, all to keep the GPU inside its own VRAM:
  *  - The ring, the read-pointer write-back and the fences live in the VRAM
  *    BAR, not in system memory, and VMID 0 runs without a page table.
@@ -51,6 +61,12 @@ enum : uint32_t {
     mmMC_VM_MX_L1_TLB_CNTL = 0x819,
     mmMC_VM_FB_OFFSET = 0x81a,
     // OSS / BIF / HDP
+    mmSMC_IND_ACCESS_CNTL = 0x92,
+    mmSMC_MESSAGE_0 = 0x94,
+    mmSMC_RESP_0 = 0x95,
+    mmSMC_MSG_ARG_0 = 0xa4,
+    mmSMC_IND_INDEX_11 = 0x1ac,
+    mmSMC_IND_DATA_11 = 0x1ad,
     mmSRBM_STATUS = 0x394,
     mmSRBM_SOFT_RESET = 0x398,
     mmGMCON_DEBUG = 0xd5f,
@@ -139,6 +155,43 @@ constexpr uint32_t L1_TLB__ENABLE = 1u << 0, L1_TLB__FRAGMENT = 1u << 1, L1_TLB_
 constexpr uint32_t VM_CONTEXT__ENABLE = 1u << 0;
 constexpr uint32_t VM_L2_CNTL__ENABLE_L2_CACHE = 1u << 0;
 
+// SMC indirect registers (smu_7_1_3_d.h) and fields
+enum : uint32_t {
+    ixSMC_SYSCON_RESET_CNTL = 0x80000000,
+    ixSMC_SYSCON_CLOCK_CNTL_0 = 0x80000004,
+    ixSMC_PC_C = 0x80000370,
+    ixRCU_UC_EVENTS = 0xc0000004,
+    ixSMU_STATUS = 0xe0003088,
+    ixSMU_FIRMWARE = 0xe00030a4,
+    ixFIRMWARE_FLAGS = 0x3f000,
+};
+constexpr uint32_t SMC_IND_ACCESS_CNTL__AUTO_INCREMENT_IND_11 = 0x800;
+constexpr uint32_t RCU_UC_EVENTS__boot_seq_done = 0x80, RCU_UC_EVENTS__INTERRUPTS_ENABLED = 0x10000;
+constexpr uint32_t SMU_STATUS__SMU_DONE = 0x1, SMU_STATUS__SMU_PASS = 0x2;
+constexpr uint32_t SMU_FIRMWARE__SMU_MODE = 0x10000, SMU_FIRMWARE__SMU_SEL = 0x20000;
+constexpr uint32_t FIRMWARE_FLAGS__INTERRUPTS_ENABLED = 0x1;
+constexpr uint32_t kSmcRamSize = 0x20000, kSmcFirmwareHeader = 0x20000; // SMU7_SMC_SIZE, SMU7_FIRMWARE_HEADER_LOCATION
+constexpr uint32_t kSmuHeaderSoftRegisters = 48;     // offsetof(SMU74_Firmware_Header, SoftRegisters)
+constexpr uint32_t kSoftRegsUcodeLoadStatus = 108;   // offsetof(SMU74_SoftRegisters, UcodeLoadStatus)
+enum : uint16_t { // smu7_ppsmc.h
+    PPSMC_MSG_Test = 0x100,
+    PPSMC_MSG_DRV_DRAM_ADDR_HI = 0x250,
+    PPSMC_MSG_DRV_DRAM_ADDR_LO = 0x251,
+    PPSMC_MSG_SMU_DRAM_ADDR_HI = 0x252,
+    PPSMC_MSG_SMU_DRAM_ADDR_LO = 0x253,
+    PPSMC_MSG_LoadUcodes = 0x254,
+};
+enum : uint16_t { // smu_ucode_xfer_vi.h UCODE_ID_*
+    UCODE_ID_CP_CE = 3,
+    UCODE_ID_CP_PFP = 4,
+    UCODE_ID_CP_ME = 5,
+    UCODE_ID_CP_MEC = 6,
+    UCODE_ID_CP_MEC_JT1 = 7,
+    UCODE_ID_CP_MEC_JT2 = 8,
+    UCODE_ID_RLC_G = 10,
+};
+constexpr uint32_t ucode_mask(uint16_t id) { return 1u << id; }
+
 // PM4 type-3 packets (vid.h)
 constexpr uint32_t packet3(uint32_t op, uint32_t count) { return (3u << 30) | ((count & 0x3fff) << 16) | ((op & 0xff) << 8); }
 enum : uint32_t {
@@ -171,7 +224,7 @@ constexpr uint32_t data_sel(uint32_t x) { return x << 29; }
 
 // Layout of the area this tool claims, from the top of the VRAM aperture
 // downwards so it stays clear of the scanout surface at 16 MiB.
-constexpr uint64_t kAreaSize = 1u << 20;
+constexpr uint64_t kAreaSize = 4u << 20;
 constexpr uint32_t kRingBytes = 16u << 10; // 4096 dwords
 constexpr uint64_t kRingOffset = 0;        // 256-byte aligned (CP_RB0_BASE is addr >> 8)
 constexpr uint64_t kWritebackOffset = 64u << 10;
@@ -180,6 +233,11 @@ constexpr uint64_t kScratchPageOffset = 128u << 10; // MC_VM_SYSTEM_APERTURE_DEF
 constexpr uint64_t kShaderOffset = 256u << 10;      // 256-byte aligned (COMPUTE_PGM_LO is addr >> 8)
 constexpr uint64_t kOutputOffset = 512u << 10;
 constexpr uint32_t kGroups = 16, kGroupSize = 64;
+constexpr uint64_t kTocOffset = 1u << 20;                 // SMU_DRAMData_TOC (header_buffer)
+constexpr uint64_t kImagesOffset = kTocOffset + (64u << 10); // microcode images, 4 KiB aligned
+constexpr uint64_t kSmuBufferOffset = 2u << 20;           // SMU scratch (smu_buffer, 200 pages)
+constexpr uint32_t kSmuBufferSize = 200u * 4096u;
+constexpr uint32_t kPage = 4096;
 
 // Test 4's compute shader, GCN 3 (gfx803). Each lane stores 0xC0DE0000 | its
 // global id into the buffer whose address arrives in user SGPRs s[0:1]; s2 is
@@ -244,6 +302,17 @@ uint64_t now_us() {
     return uint64_t(t.tv_sec) * 1000000u + uint64_t(t.tv_nsec) / 1000u;
 }
 
+// Polls a VRAM dword (or register) until it equals `want`.
+template <typename Read> bool poll(Read read, uint32_t want, uint32_t &got, unsigned timeoutUs = 100000) {
+    const uint64_t end = now_us() + timeoutUs;
+    do {
+        got = read();
+        if (got == want) return true;
+        sleep_us(10);
+    } while (now_us() < end);
+    return false;
+}
+
 // ---------------------------------------------------------------------------
 // Firmware files (amdgpu_ucode.h: common_firmware_header, then
 // gfx_firmware_header_v1_0 or rlc_firmware_header_v2_0)
@@ -252,6 +321,7 @@ struct Firmware {
     std::string name;
     std::vector<uint8_t> file;
     uint32_t version = 0, feature = 0;
+    uint32_t jtOffset = 0, jtSize = 0; // gfx_firmware_header_v1_0 (dwords); SMC: ucode_start_addr in jtOffset
     const uint8_t *ucode = nullptr;
     uint32_t dwords = 0;
 };
@@ -259,12 +329,12 @@ struct Firmware {
 uint32_t le32(const uint8_t *p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24; }
 uint16_t le16(const uint8_t *p) { return uint16_t(p[0] | p[1] << 8); }
 
-bool load_firmware(const char *dir, const char *chip, const char *block, Firmware &fw) {
+bool load_firmware(const char *dir, const char *chip, const char *block, Firmware &fw, bool quiet = false) {
     fw.name = std::string(chip) + "_" + block + ".bin";
     const std::string path = std::string(dir) + "/" + fw.name;
     FILE *f = fopen(path.c_str(), "rb");
     if (!f) {
-        fprintf(stderr, "cannot open %s: %s\n", path.c_str(), strerror(errno));
+        if (!quiet) fprintf(stderr, "cannot open %s: %s\n", path.c_str(), strerror(errno));
         return false;
     }
     uint8_t buf[4096];
@@ -280,11 +350,13 @@ bool load_firmware(const char *dir, const char *chip, const char *block, Firmwar
     const uint32_t ucodeSize = le32(&d[20]), ucodeOffset = le32(&d[24]);
     fw.version = le32(&d[16]);
     fw.feature = le32(&d[32]); // ucode_feature_version, first field after the common header
+    fw.jtOffset = le32(&d[36]);
+    fw.jtSize = d.size() >= 48 ? le32(&d[40]) : 0;
     if (size != d.size() || ucodeOffset > d.size() || ucodeSize > d.size() - ucodeOffset || ucodeSize % 4) {
         fprintf(stderr, "%s: header sizes do not match the file (%zu bytes)\n", fw.name.c_str(), d.size());
         return false;
     }
-    if (ipMajor != 8) {
+    if (ipMajor != 8 && !strstr(block, "smc")) {
         fprintf(stderr, "%s: built for IP version %u, not GFX8\n", fw.name.c_str(), ipMajor);
         return false;
     }
@@ -344,6 +416,213 @@ void soft_reset_cp(const Gpu &g) {
 }
 
 // ---------------------------------------------------------------------------
+// SMU (SMC) firmware and SMU-driven microcode loading
+// ---------------------------------------------------------------------------
+uint32_t smc_rd(const Gpu &g, uint32_t ix) { // vi_smc_rreg, also SMC SRAM reads (smu7_read_smc_sram_dword)
+    g.mask(mmSMC_IND_ACCESS_CNTL, SMC_IND_ACCESS_CNTL__AUTO_INCREMENT_IND_11, 0);
+    g.wr(mmSMC_IND_INDEX_11, ix);
+    return g.rd(mmSMC_IND_DATA_11);
+}
+void smc_wr(const Gpu &g, uint32_t ix, uint32_t v) {
+    g.mask(mmSMC_IND_ACCESS_CNTL, SMC_IND_ACCESS_CNTL__AUTO_INCREMENT_IND_11, 0);
+    g.wr(mmSMC_IND_INDEX_11, ix);
+    g.wr(mmSMC_IND_DATA_11, v);
+}
+void smc_mask(const Gpu &g, uint32_t ix, uint32_t clear, uint32_t set) { smc_wr(g, ix, (smc_rd(g, ix) & ~clear) | set); }
+
+bool smc_wait(const Gpu &g, uint32_t ix, uint32_t mask, uint32_t value, bool equal, const char *what,
+              unsigned timeoutUs = 2000000) {
+    const uint64_t end = now_us() + timeoutUs;
+    uint32_t v = 0;
+    do {
+        v = smc_rd(g, ix) & mask;
+        if ((v == value) == equal) return true;
+        sleep_us(10);
+    } while (now_us() < end);
+    printf("  timed out waiting for %s (0x%x)\n", what, v);
+    return false;
+}
+
+void dump_smc(const Gpu &g) {
+    printf("  SMU_FIRMWARE 0x%08x SMC_SYSCON_RESET_CNTL 0x%x CLOCK_CNTL_0 0x%x SMC_PC_C 0x%x\n", smc_rd(g, ixSMU_FIRMWARE),
+           smc_rd(g, ixSMC_SYSCON_RESET_CNTL), smc_rd(g, ixSMC_SYSCON_CLOCK_CNTL_0), smc_rd(g, ixSMC_PC_C));
+    printf("  RCU_UC_EVENTS 0x%08x SMU_STATUS 0x%08x FIRMWARE_FLAGS 0x%08x SMC_RESP_0 0x%x\n", smc_rd(g, ixRCU_UC_EVENTS),
+           smc_rd(g, ixSMU_STATUS), smc_rd(g, ixFIRMWARE_FLAGS), g.rd(mmSMC_RESP_0));
+}
+
+bool smc_running(const Gpu &g) { // smu7_is_smc_ram_running
+    return !(smc_rd(g, ixSMC_SYSCON_CLOCK_CNTL_0) & 1) && smc_rd(g, ixSMC_PC_C) >= 0x20100;
+}
+
+// smu7_send_msg_to_smc(_with_parameter): wait for the previous answer, post, wait for this one.
+bool smc_msg(const Gpu &g, uint16_t msg, uint32_t arg, bool withArg = true) {
+    uint32_t resp = 0;
+    if (!poll([&] { return g.rd(mmSMC_RESP_0) & 0xffff ? 1u : 0u; }, 1u, resp, 2000000)) {
+        printf("  SMC busy before message 0x%x\n", msg);
+        return false;
+    }
+    if (withArg) g.wr(mmSMC_MSG_ARG_0, arg);
+    g.wr(mmSMC_RESP_0, 0);
+    g.wr(mmSMC_MESSAGE_0, msg);
+    if (!poll([&] { return g.rd(mmSMC_RESP_0) & 0xffff ? 1u : 0u; }, 1u, resp, 2000000)) {
+        printf("  SMC did not answer message 0x%x\n", msg);
+        return false;
+    }
+    resp = g.rd(mmSMC_RESP_0) & 0xffff;
+    if (resp != 1) printf("  SMC answered message 0x%x with 0x%x\n", msg, resp);
+    return resp == 1;
+}
+
+// smu7_upload_smc_firmware_data: the image goes to SMC RAM at 0x20000 through the auto-incrementing port.
+void smc_upload(const Gpu &g, const Firmware &smc) {
+    g.wr(mmSMC_IND_INDEX_11, kSmcFirmwareHeader);
+    g.mask(mmSMC_IND_ACCESS_CNTL, 0, SMC_IND_ACCESS_CNTL__AUTO_INCREMENT_IND_11);
+    for (uint32_t i = 0; i < smc.dwords; ++i) g.wr(mmSMC_IND_DATA_11, le32(smc.ucode + 4 * i));
+    g.mask(mmSMC_IND_ACCESS_CNTL, SMC_IND_ACCESS_CNTL__AUTO_INCREMENT_IND_11, 0);
+}
+
+// polaris10_start_smu: start the SMC on our firmware unless it already runs.
+bool start_smc(const Gpu &g, const char *fwDir, const char *chip) {
+    if (smc_running(g)) {
+        printf("  SMC firmware is already running (PC 0x%x); not reloading it\n", smc_rd(g, ixSMC_PC_C));
+        return true;
+    }
+    const uint32_t fwreg = smc_rd(g, ixSMU_FIRMWARE);
+    const bool protectedMode = fwreg & SMU_FIRMWARE__SMU_MODE, hardKey = fwreg & SMU_FIRMWARE__SMU_SEL;
+    // amdgpu_cgs_get_firmware_info: SMU_SEL picks the production image (kicker parts have their own)
+    // or the _sk one.
+    std::string block = "smc_sk";
+    if (hardKey) {
+        block = "smc";
+        if (g.bus.deviceId == 0x67ef && (g.bus.revision == 0xe0 || g.bus.revision == 0xe5)) block = "k_smc";
+        if (g.bus.deviceId == 0x67ef && g.bus.revision == 0xe2) block = "k2_smc";
+        if (g.bus.deviceId == 0x67ff && (g.bus.revision == 0xcf || g.bus.revision == 0xef || g.bus.revision == 0xff))
+            block = "k_smc";
+    }
+    printf("  SMC is stopped: %s mode, %s key; loading %s_%s.bin\n", protectedMode ? "protected" : "non-protected",
+           hardKey ? "hard" : "soft", chip, block.c_str());
+    Firmware smc;
+    if (!load_firmware(fwDir, chip, block.c_str(), smc)) return false;
+    if (smc.dwords * 4 > kSmcRamSize) {
+        printf("  SMC image too large\n");
+        return false;
+    }
+    if (!protectedMode) { // polaris10_start_smu_in_non_protection_mode
+        if (!smc_wait(g, ixRCU_UC_EVENTS, RCU_UC_EVENTS__boot_seq_done, 0, false, "SMC boot sequence")) return false;
+        smc_wr(g, ixFIRMWARE_FLAGS, 0);
+        smc_mask(g, ixSMC_SYSCON_RESET_CNTL, 0, 1);
+        smc_upload(g, smc);
+        smc_wr(g, 0, 0xE0008040); // smu7_program_jump_on_start: bytes E0 00 80 40, MSB first
+        smc_mask(g, ixSMC_SYSCON_CLOCK_CNTL_0, 1, 0);
+        smc_mask(g, ixSMC_SYSCON_RESET_CNTL, 1, 0);
+        return smc_wait(g, ixFIRMWARE_FLAGS, FIRMWARE_FLAGS__INTERRUPTS_ENABLED, FIRMWARE_FLAGS__INTERRUPTS_ENABLED, true,
+                        "SMC firmware to initialize");
+    }
+    // polaris10_start_smu_in_protection_mode
+    smc_mask(g, ixSMC_SYSCON_RESET_CNTL, 0, 1);
+    smc_upload(g, smc);
+    smc_wr(g, ixSMU_STATUS, 0);
+    smc_mask(g, ixSMC_SYSCON_CLOCK_CNTL_0, 1, 0);
+    smc_mask(g, ixSMC_SYSCON_RESET_CNTL, 1, 0);
+    if (!smc_wait(g, ixRCU_UC_EVENTS, RCU_UC_EVENTS__INTERRUPTS_ENABLED, RCU_UC_EVENTS__INTERRUPTS_ENABLED, true,
+                  "SMC boot ROM"))
+        return false;
+    smc_msg(g, PPSMC_MSG_Test, 0x20000); // smu7_send_msg_to_smc_offset: authenticate and start the image
+    if (!smc_wait(g, ixSMU_STATUS, SMU_STATUS__SMU_DONE, 0, false, "SMU_DONE")) return false;
+    if (!(smc_rd(g, ixSMU_STATUS) & SMU_STATUS__SMU_PASS)) {
+        printf("  SMU firmware start failed (SMU_STATUS 0x%x)\n", smc_rd(g, ixSMU_STATUS));
+        return false;
+    }
+    smc_wr(g, ixFIRMWARE_FLAGS, 0);
+    smc_mask(g, ixSMC_SYSCON_RESET_CNTL, 0, 1);
+    smc_mask(g, ixSMC_SYSCON_RESET_CNTL, 1, 0);
+    return smc_wait(g, ixFIRMWARE_FLAGS, FIRMWARE_FLAGS__INTERRUPTS_ENABLED, FIRMWARE_FLAGS__INTERRUPTS_ENABLED, true,
+                    "SMC firmware to initialize");
+}
+
+void vram_copy(const Gpu &g, uint64_t offset, const uint8_t *src, uint32_t bytes) {
+    for (uint32_t i = 0; i < bytes; i += 4) {
+        uint32_t v = 0;
+        for (uint32_t b = 0; b < 4 && i + b < bytes; ++b) v |= uint32_t(src[i + b]) << (8 * b);
+        *g.cpu(offset + i) = v;
+    }
+}
+
+struct TocEntry {
+    uint16_t id, version;
+    uint64_t mc;
+    uint32_t bytes;
+    uint16_t flags;
+};
+
+// smu7_request_smu_load_fw with the images laid out as amdgpu_ucode_init_bo does:
+// each image 4 KiB aligned, the MEC jump table in the page after the MEC code.
+bool smu_load_ucode(const Gpu &g, const Firmware &rlc, const Firmware &ce, const Firmware &pfp, const Firmware &me,
+                    const Firmware &mec) {
+    const uint32_t softRegs = smc_rd(g, kSmcFirmwareHeader + kSmuHeaderSoftRegisters);
+    printf("  SMU soft registers at SMC 0x%x\n", softRegs);
+    if (!softRegs || softRegs >= 0x40000) {
+        printf("  that is not a valid SMC RAM address; the SMC firmware is not what we expect\n");
+        return false;
+    }
+    std::vector<TocEntry> toc;
+    uint64_t off = kImagesOffset;
+    auto place = [&](uint16_t id, const Firmware &fw, uint32_t bytes, uint16_t flags) {
+        vram_copy(g, off, fw.ucode, bytes);
+        toc.push_back({id, uint16_t(fw.version), g.mc(off), bytes, flags});
+        const uint64_t at = off;
+        off += (uint64_t(bytes) + kPage - 1) / kPage * kPage;
+        return at;
+    };
+    place(UCODE_ID_RLC_G, rlc, rlc.dwords * 4, 1);
+    place(UCODE_ID_CP_CE, ce, ce.dwords * 4, 0);
+    place(UCODE_ID_CP_PFP, pfp, pfp.dwords * 4, 0);
+    place(UCODE_ID_CP_ME, me, me.dwords * 4, 0);
+    // MEC: code without the jump table, then the jump table on the next page boundary past the full image.
+    const uint64_t mecAt = off;
+    vram_copy(g, mecAt, mec.ucode, mec.dwords * 4);
+    toc.push_back({UCODE_ID_CP_MEC, uint16_t(mec.version), g.mc(mecAt), mec.jtOffset * 4, 1});
+    const uint64_t jtAt = mecAt + (uint64_t(mec.dwords) * 4 + kPage - 1) / kPage * kPage;
+    vram_copy(g, jtAt, mec.ucode + mec.jtOffset * 4, mec.jtSize * 4);
+    toc.push_back({UCODE_ID_CP_MEC_JT1, uint16_t(mec.version), g.mc(jtAt), mec.jtSize * 4, 0});
+    toc.push_back({UCODE_ID_CP_MEC_JT2, uint16_t(mec.version), g.mc(jtAt), mec.jtSize * 4, 0});
+    if (jtAt + kPage > kSmuBufferOffset) {
+        printf("  microcode images overflow their VRAM window\n");
+        return false;
+    }
+    // SMU_DRAMData_TOC
+    *g.cpu(kTocOffset + 0) = 1; // structure_version
+    *g.cpu(kTocOffset + 4) = uint32_t(toc.size());
+    for (size_t i = 0; i < toc.size(); ++i) {
+        const uint64_t e = kTocOffset + 8 + 28 * i;
+        const TocEntry &t = toc[i];
+        *g.cpu(e + 0) = uint32_t(t.id) | uint32_t(t.version) << 16;
+        *g.cpu(e + 4) = uint32_t(t.mc >> 32);
+        *g.cpu(e + 8) = uint32_t(t.mc);
+        *g.cpu(e + 12) = 0;
+        *g.cpu(e + 16) = 0;
+        *g.cpu(e + 20) = t.bytes;
+        *g.cpu(e + 24) = t.flags; // num_register_entries 0
+    }
+    for (uint32_t i = 0; i < kSmuBufferSize; i += 4) *g.cpu(kSmuBufferOffset + i) = 0;
+    g.publish();
+
+    const uint32_t mask = ucode_mask(UCODE_ID_RLC_G) | ucode_mask(UCODE_ID_CP_CE) | ucode_mask(UCODE_ID_CP_PFP) |
+                          ucode_mask(UCODE_ID_CP_ME) | ucode_mask(UCODE_ID_CP_MEC);
+    smc_wr(g, softRegs + kSoftRegsUcodeLoadStatus, 0);
+    const uint64_t smuBuf = g.mc(kSmuBufferOffset), tocAddr = g.mc(kTocOffset);
+    bool ok = smc_msg(g, PPSMC_MSG_SMU_DRAM_ADDR_HI, uint32_t(smuBuf >> 32));
+    ok &= smc_msg(g, PPSMC_MSG_SMU_DRAM_ADDR_LO, uint32_t(smuBuf));
+    ok &= smc_msg(g, PPSMC_MSG_DRV_DRAM_ADDR_HI, uint32_t(tocAddr >> 32));
+    ok &= smc_msg(g, PPSMC_MSG_DRV_DRAM_ADDR_LO, uint32_t(tocAddr));
+    ok &= smc_msg(g, PPSMC_MSG_LoadUcodes, mask);
+    if (!ok) printf("  an SMC message failed; waiting for the load anyway\n");
+    const bool loaded = smc_wait(g, softRegs + kSoftRegsUcodeLoadStatus, mask, mask, true, "UcodeLoadStatus");
+    printf("  UcodeLoadStatus 0x%x (wanted 0x%x)\n", smc_rd(g, softRegs + kSoftRegsUcodeLoadStatus), mask);
+    return loaded;
+}
+
+// ---------------------------------------------------------------------------
 // Memory controller: VMID 0 with no page table, physical access to VRAM
 // ---------------------------------------------------------------------------
 void program_mc(const Gpu &g) {
@@ -372,7 +651,7 @@ bool wait_rlc_serdes(const Gpu &g) {
     return false;
 }
 
-void rlc_resume(const Gpu &g, const Firmware &rlc) {
+void rlc_resume(const Gpu &g, const Firmware *rlc) { // rlc == nullptr: the SMU loaded it
     g.mask(mmRLC_CNTL, RLC_CNTL__RLC_ENABLE_F32, 0);
     g.mask(mmCP_INT_CNTL_RING0, CP_INT_CNTL_RING0__IDLE_BITS, 0);
     if (!wait_rlc_serdes(g)) printf("  RLC serdes still busy after stop\n");
@@ -383,7 +662,7 @@ void rlc_resume(const Gpu &g, const Firmware &rlc) {
     sleep_us(50);
     g.mask(mmGRBM_SOFT_RESET, GRBM_SOFT_RESET__SOFT_RESET_RLC, 0);
     sleep_us(50);
-    upload(g, rlc, mmRLC_GPM_UCODE_ADDR, mmRLC_GPM_UCODE_DATA);
+    if (rlc) upload(g, *rlc, mmRLC_GPM_UCODE_ADDR, mmRLC_GPM_UCODE_DATA);
     g.mask(mmRLC_CNTL, 0, RLC_CNTL__RLC_ENABLE_F32);
     sleep_us(50);
 }
@@ -530,16 +809,6 @@ bool init_layout(Gpu &g) {
     return true;
 }
 
-// Polls a VRAM dword (or register) until it equals `want`.
-template <typename Read> bool poll(Read read, uint32_t want, uint32_t &got, unsigned timeoutUs = 100000) {
-    const uint64_t end = now_us() + timeoutUs;
-    do {
-        got = read();
-        if (got == want) return true;
-        sleep_us(10);
-    } while (now_us() < end);
-    return false;
-}
 
 } // namespace
 
@@ -550,21 +819,26 @@ void gfx_status(const Bus &bus) {
     dump_mc(g);
     printf("Graphics engine:\n");
     dump_cp(g);
+    printf("SMC (PCI %04x rev %02x):\n", bus.deviceId, bus.revision);
+    dump_smc(g);
 }
 
-int gfx_ring_test(const Bus &bus, const char *fwDir, const char *chip) {
+int gfx_ring_test(const Bus &bus, const char *fwDir, const char *chip, bool direct) {
     Gpu g{bus};
     if (!init_layout(g)) return 1;
 
     printf("Firmware from %s:\n", fwDir);
-    Firmware rlc, pfp, ce, me;
+    Firmware rlc, pfp, ce, me, mec;
     if (!load_firmware(fwDir, chip, "rlc", rlc) || !load_firmware(fwDir, chip, "pfp", pfp) ||
         !load_firmware(fwDir, chip, "ce", ce) || !load_firmware(fwDir, chip, "me", me))
         return 1;
+    if (!direct && !load_firmware(fwDir, chip, "mec", mec)) return 1;
 
     printf("Before:\n");
     dump_mc(g);
     dump_cp(g);
+    printf("  PCI device %04x revision %02x\n", bus.deviceId, bus.revision);
+    dump_smc(g);
     printf("GPU work area: BAR offset 0x%llx, MC 0x%llx\n", (unsigned long long)g.area,
            (unsigned long long)g.mc(0));
 
@@ -584,18 +858,33 @@ int gfx_ring_test(const Bus &bus, const char *fwDir, const char *chip) {
     g.wr(mmCP_MEC_CNTL, CP_MEC_CNTL__ME1_HALT | CP_MEC_CNTL__ME2_HALT); // compute stays halted for now
     g.mask(mmRLC_CNTL, RLC_CNTL__RLC_ENABLE_F32, 0);
     soft_reset_cp(g);
-    printf("Loading RLC microcode and starting the RLC\n");
-    rlc_resume(g, rlc);
-    printf("Loading PFP, CE and ME microcode\n");
-    cp_gfx_halt(g, true);
-    upload(g, pfp, mmCP_PFP_UCODE_ADDR, mmCP_PFP_UCODE_DATA);
-    upload(g, ce, mmCP_CE_UCODE_ADDR, mmCP_CE_UCODE_DATA);
-    upload(g, me, mmCP_ME_RAM_WADDR, mmCP_ME_RAM_DATA);
-    bool loaded = verify(g, pfp, mmCP_PFP_UCODE_ADDR, mmCP_PFP_UCODE_DATA);
-    loaded &= verify(g, ce, mmCP_CE_UCODE_ADDR, mmCP_CE_UCODE_DATA);
-    loaded &= verify(g, me, mmCP_ME_RAM_WADDR, mmCP_ME_RAM_DATA);
-    // The RLC is already running its microcode, so only the CP is checked.
-    if (!loaded) printf("  The CP's microcode RAM did not keep what was written; direct loading looks blocked.\n");
+    if (direct) {
+        printf("Loading RLC microcode and starting the RLC\n");
+        rlc_resume(g, &rlc);
+        printf("Loading PFP, CE and ME microcode directly\n");
+        cp_gfx_halt(g, true);
+        upload(g, pfp, mmCP_PFP_UCODE_ADDR, mmCP_PFP_UCODE_DATA);
+        upload(g, ce, mmCP_CE_UCODE_ADDR, mmCP_CE_UCODE_DATA);
+        upload(g, me, mmCP_ME_RAM_WADDR, mmCP_ME_RAM_DATA);
+        bool loaded = verify(g, pfp, mmCP_PFP_UCODE_ADDR, mmCP_PFP_UCODE_DATA);
+        loaded &= verify(g, ce, mmCP_CE_UCODE_ADDR, mmCP_CE_UCODE_DATA);
+        loaded &= verify(g, me, mmCP_ME_RAM_WADDR, mmCP_ME_RAM_DATA);
+        if (!loaded) printf("  The CP's microcode RAM did not keep what was written; direct loading looks blocked.\n");
+    } else {
+        printf("Starting the SMC\n");
+        if (!start_smc(g, fwDir, chip)) {
+            dump_smc(g);
+            return 1;
+        }
+        printf("Asking the SMU to load RLC, CE, PFP, ME and MEC microcode from VRAM\n");
+        if (!smu_load_ucode(g, rlc, ce, pfp, me, mec)) {
+            dump_smc(g);
+            dump_cp(g);
+            return 1;
+        }
+        printf("Restarting the RLC on the loaded microcode\n");
+        rlc_resume(g, nullptr);
+    }
 
     printf("Starting the GFX ring\n");
     Ring ring{g};

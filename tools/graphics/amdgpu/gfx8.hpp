@@ -12,16 +12,19 @@ struct Bus {
     void (*wr)(void *cookie, uint32_t reg, uint32_t value);
     volatile uint8_t *vram; // CPU view of the VRAM BAR, starting at the MC frame-buffer base
     uint64_t vramSize;      // bytes visible through the BAR
+    uint16_t deviceId;      // PCI device and revision IDs: pick the SMC firmware variant
+    uint8_t revision;
 };
 
 // Prints the GRBM, CP, RLC and memory-controller state. Reads registers only.
 void gfx_status(const Bus &bus);
 
-// Loads RLC, PFP, CE and ME microcode from `fwDir` (files `<chip>_rlc.bin`,
-// `<chip>_pfp.bin`, `<chip>_ce.bin`, `<chip>_me.bin` from linux-firmware's
-// amdgpu directory), starts the GFX ring in VRAM and runs three tests: a
-// scratch-register write, a WRITE_DATA to memory and an end-of-pipe fence.
-// Returns 0 when all three pass.
-int gfx_ring_test(const Bus &bus, const char *fwDir, const char *chip);
+// Loads the graphics microcode from `fwDir` (linux-firmware's amdgpu files:
+// `<chip>_rlc.bin`, `_pfp`, `_ce`, `_me`, `_mec` and the SMC image), starts
+// the GFX ring in VRAM and runs the ring and shader tests. By default the SMC
+// is started and the SMU loads the microcode, as Linux does on Polaris;
+// `direct` writes it through the CP's own ports instead (amdgpu 4.14's
+// fw_load_type=0). Returns 0 when every test passes.
+int gfx_ring_test(const Bus &bus, const char *fwDir, const char *chip, bool direct);
 
 } // namespace pectin::amdgpu

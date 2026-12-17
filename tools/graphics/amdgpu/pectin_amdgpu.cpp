@@ -183,6 +183,8 @@ struct Device {
     volatile uint8_t *vram = nullptr;
     uint64_t vramSize = 0;
     std::vector<uint8_t> rom;
+    uint16_t deviceId = 0;
+    uint8_t revision = 0;
     bool offline = false; // --rom: no hardware, registers read as zero
 
     uint32_t rd(uint32_t reg) const {
@@ -247,6 +249,18 @@ void open_hardware(Device &dev) {
     }
     IOObjectRelease(it);
     if (!gpu) die("no PCIe1 display controller with a PectinVBIOS property");
+    auto pci_id = [&](CFStringRef key) -> uint32_t {
+        uint32_t v = 0;
+        CFTypeRef d = IORegistryEntryCreateCFProperty(gpu, key, kCFAllocatorDefault, 0);
+        if (d && CFGetTypeID(d) == CFDataGetTypeID())
+            CFDataGetBytes(static_cast<CFDataRef>(d),
+                           CFRangeMake(0, std::min<CFIndex>(4, CFDataGetLength(static_cast<CFDataRef>(d)))),
+                           reinterpret_cast<UInt8 *>(&v));
+        if (d) CFRelease(d);
+        return v;
+    };
+    dev.deviceId = uint16_t(pci_id(CFSTR("device-id")));
+    dev.revision = uint8_t(pci_id(CFSTR("revision-id")));
 
     int regsBar = -1, vramBar = -1;
     uint64_t vramSize = 0;
@@ -965,6 +979,7 @@ void usage() {
             "  -v              trace every AtomBIOS command table\n"
             "  --fw DIR        linux-firmware amdgpu files for gfx-test (default ./firmware)\n"
             "  --chip NAME     firmware name prefix (default polaris11)\n"
+            "  --direct        gfx-test: write microcode through the CP ports instead of the SMU\n"
             "play (after modeset) shows raw frames, 1 bit per pixel MSB first by default:\n"
             "  ffmpeg -i in.mp4 -vf scale=480:360 -pix_fmt monob -f rawvideo out.raw\n"
             "  --size WxH      frame size (default 480x360)\n"
@@ -978,6 +993,7 @@ void usage() {
 int main(int argc, char **argv) {
     const char *romPath = nullptr, *modeName = "edid", *command = nullptr;
     const char *fwDir = "firmware", *chip = "polaris11";
+    bool directLoad = false;
     int connectorIndex = -1;
     bool hdmi = false, left = false;
     Video video;
@@ -989,6 +1005,7 @@ int main(int argc, char **argv) {
         else if (a == "--hdmi") hdmi = true;
         else if (a == "--fw" && i + 1 < argc) fwDir = argv[++i];
         else if (a == "--chip" && i + 1 < argc) chip = argv[++i];
+        else if (a == "--direct") directLoad = true;
         else if (a == "--left") left = true;
         else if (a == "-v") verbose = g_atom_trace = true;
         else if (a == "--size" && i + 1 < argc) {
@@ -1026,10 +1043,10 @@ int main(int argc, char **argv) {
     }
 
     if (cmd == "gfx-status" || cmd == "gfx-test") {
-        const pectin::amdgpu::Bus bus{&dev, card_rd, card_wr, dev.vram, dev.vramSize};
+        const pectin::amdgpu::Bus bus{&dev, card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId, dev.revision};
         int r = 0;
         if (cmd == "gfx-status") pectin::amdgpu::gfx_status(bus);
-        else r = pectin::amdgpu::gfx_ring_test(bus, fwDir, chip);
+        else r = pectin::amdgpu::gfx_ring_test(bus, fwDir, chip, directLoad);
         atom::destroy(ctx);
         return r;
     }

@@ -55,9 +55,9 @@ This is a stopgap. A native display would be an IOMobileFramebuffer service for 
 
 The ring, its write-back slots and the fences sit in the top 1 MiB of the VRAM aperture. The GPU never reaches system memory, so no bus mastering, GART or interrupts are involved, and completion is polled. The display keeps running.
 
-Linux has loaded Polaris microcode through the SMU since 4.15. The direct path used here is the one amdgpu 4.14 took with `amdgpu.fw_load_type=0`. If the CP rejects it, the fallback is loading the SMC firmware and letting the SMU load the rest.
+The microcode is loaded the way Linux loads it on Polaris: the tool starts the SMC (the card's power-management microcontroller) on its firmware, unless it is already running, then places the RLC, CE, PFP, ME and MEC images and a table of contents in VRAM and asks the SMU to load them. The first attempt wrote the microcode straight into the command processor, as amdgpu 4.14 could with `amdgpu.fw_load_type=0`, but on the RX 460 tested the microcode RAM did not keep it. `--direct` still selects that path.
 
-The microcode comes from [linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware/-/tree/main/amdgpu) and is not part of pectin. Put `polaris11_rlc.bin`, `polaris11_pfp.bin`, `polaris11_ce.bin` and `polaris11_me.bin` in a directory and pass it with `--fw DIR` (default `./firmware`). Polaris 10 and 12 cards use the `polaris10` and `polaris12` files with `--chip`.
+The microcode comes from [linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware/-/tree/main/amdgpu) and is not part of pectin. Put the `polaris11_` files `rlc`, `pfp`, `ce`, `me`, `mec`, `smc`, `smc_sk`, `k_smc` and `k2_smc` (each `.bin`) in a directory and pass it with `--fw DIR` (default `./firmware`). The tool picks the SMC image from the card's PCI revision and the SMC's key setting, as amdgpu does. Polaris 10 and 12 cards use the `polaris10` and `polaris12` files with `--chip`.
 
 ## Safety
 
