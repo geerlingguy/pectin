@@ -46,8 +46,17 @@ int main(int argc, char **argv) {
                 break;
             first += 2;
         }
-        if (airDir)
-            mkdir(airDir, 0755);
+        if (airDir) { /* mkdir -p */
+            char path[1024];
+            snprintf(path, sizeof path, "%s", airDir);
+            for (char *p = path + 1; *p; p++)
+                if (*p == '/') {
+                    *p = 0;
+                    mkdir(path, 0755);
+                    *p = '/';
+                }
+            mkdir(path, 0755);
+        }
         if (first >= argc) {
             fprintf(stderr, "usage: ggml-sweep [--only TEXT] [--air-dir DIR] FILE.metal...\n");
             return 2;
