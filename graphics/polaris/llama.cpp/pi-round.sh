@@ -11,6 +11,7 @@
 #   air                 polaris-metal-test --system with MFCS_DUMP_AIR: simdgroup lines of its kernels' AIR
 #   opsair OP NAME      test-backend-ops -o OP with MFCS_DUMP_AIR; allocas and their uses in kernels named *NAME*
 #   airgrep NAME        allocas, memcpy/memset and matrix loads/stores/phis in /tmp/pectin-air/NAME.ll
+#   dump NAME [ENV..]   llama-bench pp128 once; compile stats and code (hex) of kernels named *NAME*
 #   llama-mm            patch ~/llama.cpp for GGML_METAL_SIMDGROUP_MM (once) and rebuild it
 # MODEL defaults to the Llama 3.2 1B Q8_0 file in ~/llama.cpp. Any argument of
 # the form NAME=VALUE is exported first (e.g. GGML_METAL_SIMDGROUP_MM=1).
@@ -96,6 +97,12 @@ airgrep)
     f=/tmp/pectin-air/$1.ll
     echo "===== $f: $(wc -l < $f) lines ====="
     grep -nE "alloca|llvm\.mem(cpy|set|move)|load <64|store <64|phi <64|load %\"struct.metal::simdgroup|store %\"struct.metal::simdgroup|select .*<64|insertelement <64|shufflevector <64" $f | head -60 | cut -c1-260
+    ;;
+dump)
+    PECTIN_POLARIS_TRACE=1 PECTIN_POLARIS_DUMP=$1 ./build/bin/llama-bench -m $model -ngl 99 -lm none -p 128 -n 0 -r 1 > /tmp/round-dump.log 2>&1
+    grep -a "compiled .*$1" /tmp/round-dump.log | sort -u | cut -c1-250
+    grep -a "\] DUMP" /tmp/round-dump.log | head -4
+    awk '/\] DUMP/{n++} n==1 && /\] CODE/' /tmp/round-dump.log | sed 's/.*CODE //'
     ;;
 llama-mm)
     f=ggml/src/ggml-metal/ggml-metal-device.m
