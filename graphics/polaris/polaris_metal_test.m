@@ -39,6 +39,55 @@ static BOOL run(id<MTLCommandQueue> q, void (^encode)(id<MTLBlitCommandEncoder>)
     return cb.status == MTLCommandBufferStatusCompleted;
 }
 
+static BOOL run_compute(id<MTLCommandQueue> q, void (^encode)(id<MTLComputeCommandEncoder>)) {
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    encode(e);
+    [e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted)
+        printf("  command buffer status %ld, error %s\n", (long)cb.status, cb.error.description.UTF8String);
+    return cb.status == MTLCommandBufferStatusCompleted;
+}
+
+static NSString *const kComputeSource = @
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "kernel void vadd(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]],\n"
+    "                 device float *c [[buffer(2)]], constant uint &n [[buffer(3)]],\n"
+    "                 uint i [[thread_position_in_grid]]) {\n"
+    "    if (i < n) c[i] = a[i] + b[i];\n"
+    "}\n"
+    "struct SaxpyParams { float alpha; uint n; };\n"
+    "kernel void saxpy(device const float *x [[buffer(0)]], device float *y [[buffer(1)]],\n"
+    "                  constant SaxpyParams &p [[buffer(2)]], uint i [[thread_position_in_grid]]) {\n"
+    "    if (i < p.n) y[i] = p.alpha * x[i] + y[i];\n"
+    "}\n"
+    "kernel void grid2d(device uint *out [[buffer(0)]], constant uint &w [[buffer(1)]],\n"
+    "                   uint2 p [[thread_position_in_grid]]) {\n"
+    "    out[p.y * w + p.x] = p.x * 1000 + p.y;\n"
+    "}\n"
+    "kernel void group_sum(device const uint *in [[buffer(0)]], device uint *out [[buffer(1)]],\n"
+    "                      uint i [[thread_position_in_grid]], uint l [[thread_position_in_threadgroup]],\n"
+    "                      uint g [[threadgroup_position_in_grid]]) {\n"
+    "    threadgroup uint tmp[256];\n"
+    "    tmp[l] = in[i];\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    for (uint s = 128; s > 0; s >>= 1) {\n"
+    "        if (l < s) tmp[l] += tmp[l + s];\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    }\n"
+    "    if (l == 0) out[g] = tmp[0];\n"
+    "}\n"
+    "kernel void count_odd(device const float *v [[buffer(0)]], device atomic_uint *count [[buffer(1)]],\n"
+    "                      constant uint &n [[buffer(2)]], uint i [[thread_position_in_grid]]) {\n"
+    "    if (i < n && (uint(v[i]) & 1)) atomic_fetch_add_explicit(count, 1, memory_order_relaxed);\n"
+    "}\n"
+    "kernel void uses_texture(texture2d<float, access::write> t [[texture(0)]], uint2 p [[thread_position_in_grid]]) {\n"
+    "    t.write(float4(1), p);\n"
+    "}\n";
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         NSString *path = argc > 1 ? @(argv[1]) : @"PectinPolaris.bundle";
@@ -133,6 +182,151 @@ int main(int argc, char **argv) {
               @"copy from a private buffer, then a fill, in one command buffer");
         check(handled, @"completed handler ran with status completed");
 
+        printf("Compute, through MTLLibrary, MTLComputePipelineState and MTLComputeCommandEncoder:\n");
+        @autoreleasepool {
+            double t = now_s();
+            id<MTLLibrary> lib = [dev newLibraryWithSource:kComputeSource options:nil error:&err];
+            const double libS = now_s() - t;
+            check(lib != nil, [NSString stringWithFormat:@"compile Metal source to AIR (%.0f ms)%s%s", libS * 1e3,
+                                                         lib ? "" : ": ", lib ? "" : err.description.UTF8String]);
+            NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pso = [NSMutableDictionary dictionary];
+            for (NSString *name in @[ @"vadd", @"saxpy", @"grid2d", @"group_sum", @"count_odd" ]) {
+                id<MTLFunction> fn = [lib newFunctionWithName:name];
+                NSError *perr = nil;
+                t = now_s();
+                id<MTLComputePipelineState> p = fn ? [dev newComputePipelineStateWithFunction:fn error:&perr] : nil;
+                const double ps = now_s() - t;
+                if (p) pso[name] = p;
+                check(p != nil, [NSString stringWithFormat:@"pipeline %@ (%.0f ms, max %lu threads, %lu bytes threadgroup "
+                                                           @"memory)%s%s",
+                                                           name, ps * 1e3, (unsigned long)p.maxTotalThreadsPerThreadgroup,
+                                                           (unsigned long)p.staticThreadgroupMemoryLength, p ? "" : ": ",
+                                                           p ? "" : (perr ? perr.localizedDescription.UTF8String
+                                                                          : "no function")]);
+            }
+
+            const uint32_t n = 100003;
+            id<MTLBuffer> a = [dev newBufferWithLength:n * 4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> b = [dev newBufferWithLength:n * 4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> c = [dev newBufferWithLength:n * 4 options:MTLResourceStorageModeShared];
+            float *af = a.contents, *bf = b.contents, *cf = c.contents;
+            for (uint32_t i = 0; i < n; ++i) {
+                af[i] = (float)i * 0.5f;
+                bf[i] = (float)(n - i);
+                cf[i] = -1.0f;
+            }
+            if (pso[@"vadd"]) {
+                const BOOL ran = run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+                    [e setComputePipelineState:pso[@"vadd"]];
+                    [e setBuffer:a offset:0 atIndex:0];
+                    [e setBuffer:b offset:0 atIndex:1];
+                    [e setBuffer:c offset:0 atIndex:2];
+                    [e setBytes:&n length:4 atIndex:3];
+                    [e dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                });
+                NSUInteger wrong = 0;
+                for (uint32_t i = 0; i < n; ++i) wrong += cf[i] != af[i] + bf[i];
+                check(ran && !wrong, [NSString stringWithFormat:@"vadd, %u floats, dispatchThreads with a partial "
+                                                                @"threadgroup (%lu wrong)", n, (unsigned long)wrong]);
+            }
+            if (pso[@"saxpy"]) {
+                struct { float alpha; uint32_t n; } params = {2.5f, n};
+                for (uint32_t i = 0; i < n; ++i) cf[i] = (float)(i % 97);
+                const BOOL ran = run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+                    [e setComputePipelineState:pso[@"saxpy"]];
+                    [e setBuffer:a offset:0 atIndex:0];
+                    [e setBuffer:c offset:0 atIndex:1];
+                    [e setBytes:&params length:sizeof params atIndex:2];
+                    [e dispatchThreadgroups:MTLSizeMake((n + 127) / 128, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                });
+                NSUInteger wrong = 0;
+                for (uint32_t i = 0; i < n; ++i) wrong += cf[i] != 2.5f * af[i] + (float)(i % 97);
+                check(ran && !wrong, [NSString stringWithFormat:@"saxpy with setBytes parameters, dispatchThreadgroups "
+                                                                @"(%lu wrong)", (unsigned long)wrong]);
+            }
+            if (pso[@"grid2d"]) {
+                const uint32_t w = 100, h = 37;
+                id<MTLBuffer> g = [dev newBufferWithLength:128 * 48 * 4 options:MTLResourceStorageModeShared];
+                uint32_t *gp = g.contents;
+                for (uint32_t i = 0; i < 128 * 48; ++i) gp[i] = 0xdeadbeef;
+                const BOOL ran = run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+                    [e setComputePipelineState:pso[@"grid2d"]];
+                    [e setBuffer:g offset:0 atIndex:0];
+                    [e setBytes:&w length:4 atIndex:1];
+                    [e dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                });
+                NSUInteger wrong = 0;
+                for (uint32_t i = 0; i < 128 * 48; ++i) {
+                    const uint32_t x = i % w, y = i / w;
+                    wrong += gp[i] != (i < w * h ? x * 1000 + y : 0xdeadbeef);
+                }
+                check(ran && !wrong, [NSString stringWithFormat:@"grid2d, %ux%u threads in 16x16 threadgroups, nothing "
+                                                                @"written outside the grid (%lu wrong)",
+                                                                w, h, (unsigned long)wrong]);
+            }
+            if (pso[@"group_sum"]) {
+                const uint32_t groups = 64;
+                id<MTLBuffer> in = [dev newBufferWithLength:groups * 256 * 4 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> out = [dev newBufferWithLength:groups * 4 options:MTLResourceStorageModeShared];
+                uint32_t *ip = in.contents, *op = out.contents;
+                for (uint32_t i = 0; i < groups * 256; ++i) ip[i] = arc4random() & 0xffff;
+                const BOOL ran = run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+                    [e setComputePipelineState:pso[@"group_sum"]];
+                    [e setBuffer:in offset:0 atIndex:0];
+                    [e setBuffer:out offset:0 atIndex:1];
+                    [e dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                });
+                NSUInteger wrong = 0;
+                for (uint32_t gi = 0; gi < groups; ++gi) {
+                    uint32_t sum = 0;
+                    for (uint32_t i = 0; i < 256; ++i) sum += ip[gi * 256 + i];
+                    wrong += op[gi] != sum;
+                }
+                check(ran && !wrong, [NSString stringWithFormat:@"group_sum, threadgroup memory and barriers, %u groups "
+                                                                @"(%lu wrong)", groups, (unsigned long)wrong]);
+            }
+            if (pso[@"count_odd"]) {
+                id<MTLBuffer> counter = [dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
+                *(uint32_t *)counter.contents = 7;
+                uint32_t want = 7;
+                for (uint32_t i = 0; i < n; ++i) want += ((uint32_t)bf[i]) & 1;
+                const BOOL ran = run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+                    [e setComputePipelineState:pso[@"count_odd"]];
+                    [e setBuffer:b offset:0 atIndex:0];
+                    [e setBuffer:counter offset:0 atIndex:1];
+                    [e setBytes:&n length:4 atIndex:2];
+                    [e dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                });
+                const uint32_t got = *(uint32_t *)counter.contents;
+                check(ran && got == want, [NSString stringWithFormat:@"count_odd, device atomics (%u, want %u)", got, want]);
+            }
+            if (pso[@"vadd"]) {
+                const uint32_t big = 8u << 20;
+                id<MTLBuffer> x = [dev newBufferWithLength:big * 4 options:MTLResourceStorageModePrivate];
+                id<MTLBuffer> y = [dev newBufferWithLength:big * 4 options:MTLResourceStorageModePrivate];
+                id<MTLBuffer> z = [dev newBufferWithLength:big * 4 options:MTLResourceStorageModePrivate];
+                if (x && y && z) {
+                    t = now_s();
+                    run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+                        [e setComputePipelineState:pso[@"vadd"]];
+                        [e setBuffer:x offset:0 atIndex:0];
+                        [e setBuffer:y offset:0 atIndex:1];
+                        [e setBuffer:z offset:0 atIndex:2];
+                        [e setBytes:&big length:4 atIndex:3];
+                        [e dispatchThreads:MTLSizeMake(big, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    });
+                    const double s = now_s() - t;
+                    printf("  vadd of 8M floats in VRAM: %.2f ms (%.1f GB/s of loads and stores)\n", s * 1e3,
+                           3.0 * 4 * big / s / 1e9);
+                }
+            }
+            id<MTLFunction> tex = [lib newFunctionWithName:@"uses_texture"];
+            NSError *perr = nil;
+            id<MTLComputePipelineState> bad = tex ? [dev newComputePipelineStateWithFunction:tex error:&perr] : nil;
+            check(tex && !bad && perr, [NSString stringWithFormat:@"a kernel with a texture is refused with an error (%s)",
+                                                                  perr ? perr.localizedDescription.UTF8String : "none"]);
+        }
+
         printf("Throughput (includes moving host copies over PCIe):\n");
         const NSUInteger big = 64u << 20;
         id<MTLBuffer> a = [dev newBufferWithLength:big options:MTLResourceStorageModePrivate];
@@ -152,7 +346,7 @@ int main(int argc, char **argv) {
             check(NO, @"allocate two 64 MiB private buffers");
         }
         free(want);
-        printf(failures ? "\nRESULT: %d check(s) failed\n" : "\nRESULT: all checks passed, Metal blits ran on the RX 460.\n",
+        printf(failures ? "\nRESULT: %d check(s) failed\n" : "\nRESULT: all checks passed, Metal blits and compute kernels ran on the RX 460.\n",
                failures);
         return failures ? 1 : 0;
     }

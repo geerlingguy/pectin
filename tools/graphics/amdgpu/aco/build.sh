@@ -125,8 +125,16 @@ CFLAGS=("${ARCH[@]}" -O2 -g -std=gnu11 -Wall -Wno-unused-function -Wno-missing-f
 "$CXX" "${ARCH[@]}" -O2 -g -std=c++17 -fno-rtti -fno-exceptions -DNDEBUG -I"$LLVM_INC" \
     -c "$PROJECT/graphics/compiler/air2nir_passes.cpp" -o "$OBJ/air2nir_passes.o"
 "$CC" "${CFLAGS[@]}" -c "$MESA/src/amd/common/amdgpu_devices.c" -o "$OBJ/amdgpu_devices.o"
+"$CC" "${CFLAGS[@]}" -c "$HERE/paco_compile.c" -o "$OBJ/paco_compile.o"
 "$CC" "${CFLAGS[@]}" -c "$HERE/pectin_aco.c" -o "$OBJ/pectin_aco.o"
-"$CXX" "${ARCH[@]}" -o "$PROJECT/build/pectin-aco/pectin-aco" "$OBJ/pectin_aco.o" "$OBJ/air2nir.o" \
+# libpaco.a: the compiler without its command line, for the PectinPolaris
+# Metal plug-in (graphics/polaris/build.sh), with the Mesa archives it needs
+# listed in mesa.libs.
+rm -f "$ROOT/libpaco.a"
+"$(command -v xcrun >/dev/null && xcrun -f ar || echo ar)" rcs "$ROOT/libpaco.a" "$OBJ/paco_compile.o" "$OBJ/air2nir.o" \
+    "$OBJ/air2nir_passes.o" "$OBJ/amdgpu_devices.o"
+printf '%s\n' "${LIBS[@]/#/$BUILD/}" > "$ROOT/mesa.libs"
+"$CXX" "${ARCH[@]}" -o "$PROJECT/build/pectin-aco/pectin-aco" "$OBJ/pectin_aco.o" "$OBJ/paco_compile.o" "$OBJ/air2nir.o" \
     "$OBJ/air2nir_passes.o" "$OBJ/amdgpu_devices.o" "${LIBS[@]/#/$BUILD/}" \
     -L"$LLVM_LIB" $("$LLVM_CONFIG" --link-shared --libs) -Wl,-rpath,"$LLVM_LIB" -lexpat -lz -lpthread -lm
 echo "built $ROOT/pectin-aco"

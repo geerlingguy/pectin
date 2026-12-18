@@ -3,7 +3,9 @@
 # and polaris-metal-test on the Mac, into build/polaris-metal.
 #
 # The bundle's blit kernels come from pectin-aco (tools/graphics/amdgpu/aco),
-# which must be built first. Both outputs are arm64 and ad hoc signed: the
+# which must be built first; its libpaco.a (the same compiler as a library)
+# is linked in for compute pipelines, with the Mesa archives it lists and a
+# static LLVM, as graphics/metal does for PectinMetal. Both outputs are arm64 and ad hoc signed: the
 # test tool dlopens the bundle, so neither needs the kernel's trust cache yet.
 # Platform processes (arm64e, trust cache) come with the MetalPluginName step.
 set -euo pipefail
@@ -11,10 +13,14 @@ PROJECT="$(cd "$(dirname "$0")/../.." && pwd)"
 HERE="$PROJECT/graphics/polaris"
 OUT="$PROJECT/build/polaris-metal"
 ACO="$PROJECT/build/pectin-aco/pectin-aco"
+PACO="$PROJECT/build/pectin-aco/libpaco.a"
+LLVM_CONFIG="${LLVM_CONFIG:-/opt/homebrew/opt/llvm/bin/llvm-config}"
 BUNDLE="$OUT/PectinPolaris.bundle"
 mkdir -p "$OUT" "$BUNDLE/Contents/MacOS"
 
-test -x "$ACO" || { echo "Missing $ACO: run tools/graphics/amdgpu/aco/build.sh first" >&2; exit 1; }
+for f in "$ACO" "$PACO" "$PROJECT/build/pectin-aco/mesa.libs"; do
+    test -e "$f" || { echo "Missing $f: run tools/graphics/amdgpu/aco/build.sh first" >&2; exit 1; }
+done
 "$ACO" --builtin fill_buffer -o "$OUT/fill.paco"
 "$ACO" --builtin copy_bytes -o "$OUT/copy.paco"
 python3 - "$OUT" <<'EOF'
@@ -59,8 +65,13 @@ EOF
 COMMON=(-arch arm64 -mmacosx-version-min=15.0 -O2 -g -Wall -Wextra -Wno-unused-parameter)
 # _MTLDevice is Metal's private device base class: not in the SDK's stubs,
 # so it is looked up when the bundle loads into a process that has Metal.
-xcrun clang "${COMMON[@]}" -fno-objc-arc -I"$OUT" -bundle "$HERE/device.m" \
-    -framework Foundation -framework Metal -framework IOKit \
+xcrun clang "${COMMON[@]}" -c "$PROJECT/graphics/compiler/mfcs_zstd_stubs.c" -o "$OUT/zstd_stubs.o"
+read -r -a MESA_LIBS < <(tr '\n' ' ' < "$PROJECT/build/pectin-aco/mesa.libs")
+read -r -a LLVM_LIBS < <("$LLVM_CONFIG" --link-static --libs core bitreader ipo instcombine scalaropts transformutils \
+    analysis target)
+xcrun clang "${COMMON[@]}" -fno-objc-arc -I"$OUT" -I"$PROJECT/tools/graphics/amdgpu" -bundle "$HERE/device.m" \
+    "$PACO" "${MESA_LIBS[@]}" "$OUT/zstd_stubs.o" -L"$("$LLVM_CONFIG" --libdir)" "${LLVM_LIBS[@]}" \
+    -lc++ -lz -lexpat -framework Foundation -framework Metal -framework IOKit \
     -Wl,-U,'_OBJC_CLASS_$__MTLDevice' -Wl,-U,'_OBJC_METACLASS_$__MTLDevice' \
     -o "$BUNDLE/Contents/MacOS/PectinPolaris"
 codesign --force --sign - "$BUNDLE"

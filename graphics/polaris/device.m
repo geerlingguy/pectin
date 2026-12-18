@@ -1,6 +1,6 @@
 /*
  * PectinPolaris: a compute-only Metal device for Polaris GPUs (RX 460,
- * Polaris 11) on PCIe1, stage 4b of the RX 460 Metal plan.
+ * Polaris 11) on PCIe1, stage 4c of the RX 460 Metal plan.
  *
  * The kernel's PectinPolarisAccelerator (drivers/pci/polaris_accel.cpp) owns
  * the GFX ring that `sudo pectin-amdgpu gfx-init` started; this plug-in opens
@@ -23,8 +23,11 @@
  * Blits run the plug-in's own Metal kernels (graphics/compiler/
  * mfcs_fill_buffer.metal and mfcs_copy_bytes.metal), compiled for gfx803 by
  * pectin-aco at build time (kernels.h). Every operation is one submission
- * that the command buffer waits for: correct before fast. Compute pipelines
- * are stage 4c.
+ * that the command buffer waits for: correct before fast.
+ *
+ * Compute pipelines compile the function's AIR with paco_compile
+ * (tools/graphics/amdgpu/aco, linked in as libpaco.a), once per threadgroup
+ * size; see graphics/polaris/README.md for what isn't supported yet.
  *
  * Built by graphics/polaris/build.sh on the Mac. Until the kernel names this
  * bundle in the accelerator's MetalPluginName, tools load it directly
@@ -38,6 +41,7 @@
 #include <mach/mach_time.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,9 +50,55 @@
 
 #include "kernels.h" /* kPolarisFillPaco, kPolarisCopyPaco: PACO files (tools/graphics/amdgpu/paco.h) */
 #include "../../tools/graphics/amdgpu/paco.h"
+#include "../../tools/graphics/amdgpu/aco/paco_compile.h"
 
 @interface _MTLDevice : NSObject
 @end
+@interface NSObject (PectinPolarisAIR)
+- (id)bitcodeData; /* -[_MTLFunction bitcodeData]: the function's AIR module */
+@end
+
+/* Selectors these classes don't implement: answered with zeros and named on
+ * stderr (once each), instead of an unrecognized-selector exception, so a
+ * test run shows what Metal or an app expected. The signature comes from the
+ * Metal protocol that declares the selector when there is one. */
+static NSMethodSignature *polaris_signature(SEL sel, const char *const *protocols) {
+    for (; protocols && *protocols; ++protocols) {
+        Protocol *p = objc_getProtocol(*protocols);
+        for (int required = 1; p && required >= 0; --required) {
+            struct objc_method_description d = protocol_getMethodDescription(p, sel, required, YES);
+            if (d.types) return [NSMethodSignature signatureWithObjCTypes:d.types];
+        }
+    }
+    char enc[40] = "q@:";
+    size_t n = 3;
+    for (const char *c = sel_getName(sel); *c && n < sizeof enc - 1; ++c)
+        if (*c == ':') enc[n++] = 'Q';
+    enc[n] = 0;
+    return [NSMethodSignature signatureWithObjCTypes:enc];
+}
+static void polaris_forward(id self, NSInvocation *inv) {
+    const NSUInteger len = [[inv methodSignature] methodReturnLength];
+    if (len && len <= 256) {
+        uint8_t zero[256] = {0};
+        [inv setReturnValue:zero];
+    }
+    static SEL seen[64];
+    static unsigned count;
+    const SEL sel = [inv selector];
+    for (unsigned i = 0; i < count; ++i)
+        if (seen[i] == sel) return;
+    if (count < 64) seen[count++] = sel;
+    fprintf(stderr, "PectinPolaris: -[%s %s] is not implemented; answered with zeros\n", object_getClassName(self),
+            sel_getName(sel));
+}
+#define POLARIS_FORWARDING(...)                                                                                        \
+    -(NSMethodSignature *)methodSignatureForSelector : (SEL)sel {                                                      \
+        static const char *const kProtocols[] = {__VA_ARGS__, NULL};                                                   \
+        NSMethodSignature *sig = [super methodSignatureForSelector:sel];                                               \
+        return sig ? sig : polaris_signature(sel, kProtocols);                                                         \
+    }                                                                                                                  \
+    -(void)forwardInvocation : (NSInvocation *)inv { polaris_forward(self, inv); }
 
 /* ------------------------------------------------------------------------- */
 /* PM4 (gfx_v8_0.c, vid.h)                                                   */
@@ -78,7 +128,9 @@ enum {
     kIbOffset = 0,                /* within the client area */
     kIbBytes = 64u << 10,
     kCodeOffset = 64u << 10,
-    kScratchOffset = 128u << 10,  /* binding table and parameters */
+    kScratchOffset = 128u << 10,  /* binding table, then 4 KiB of setBytes: data per slot */
+    kInlineOffset = kScratchOffset + 4096,
+    kInlineBytes = 4096,          /* Metal's limit for setBytes:length:atIndex: */
     kHeapOffset = 256u << 10,
     kAlign = 4096,
 };
@@ -231,25 +283,37 @@ static void ib_sh_regs(PolarisIb *ib, uint32_t reg, const uint32_t *v, uint32_t 
     for (uint32_t i = 0; i < count; ++i) ib_emit(ib, v[i]);
 }
 
-/* Binds buffers (MC address, size) at the PACO table slots and dispatches
- * groups[0..2] threadgroups of k; params are copied to scratch and bound at
- * paramSlot. Holds gpuLock. */
-static int gpu_dispatch(const PolarisKernel *k, const uint64_t *addr, const uint32_t *size, uint32_t nbuf,
-                        const uint32_t *params, uint32_t paramWords, uint32_t paramSlot, const uint32_t groups[3]) {
-    const uint64_t table = gPol.clientOffset + kScratchOffset, param = table + PACO_TABLE_SLOTS * PACO_TABLE_ENTRY_BYTES;
-    for (uint32_t s = 0; s < nbuf; ++s) {
-        volatile uint32_t *e = vram32(table + s * PACO_TABLE_ENTRY_BYTES);
-        e[0] = (uint32_t)addr[s];
-        e[1] = (uint32_t)(addr[s] >> 32);
-        e[2] = size[s];
+/* A binding table entry: VRAM (MC) address and size of the buffer at a
+ * Metal [[buffer(n)]] slot. */
+typedef struct {
+    uint64_t addr;
+    uint32_t size;
+} PolarisBinding;
+
+/* setBytes: data for a slot goes to that slot's place in the scratch area. */
+static PolarisBinding scratch_bytes(uint32_t slot, const void *data, uint32_t length) {
+    const uint64_t at = gPol.clientOffset + kInlineOffset + (uint64_t)slot * kInlineBytes;
+    uint32_t words[kInlineBytes / 4];
+    memset(words, 0, sizeof words);
+    memcpy(words, data, length < kInlineBytes ? length : kInlineBytes);
+    for (uint32_t i = 0; i < (length + 3) / 4; ++i) *vram32(at + 4u * i) = words[i];
+    return (PolarisBinding){vram_mc(at), length};
+}
+
+/* Dispatches groups[0..2] threadgroups of the code at codeOffset with the
+ * given binding table. partial[i], if not 0, is the size of the last
+ * threadgroup in dimension i (dispatchThreads: with a grid that isn't a
+ * multiple of the threadgroup size). Holds gpuLock. */
+static int gpu_dispatch(uint64_t codeOffset, const struct paco_header *h, const PolarisBinding table[PACO_TABLE_SLOTS],
+                        const uint32_t groups[3], const uint32_t partial[3]) {
+    const uint64_t tableOffset = gPol.clientOffset + kScratchOffset;
+    for (uint32_t s = 0; s < PACO_TABLE_SLOTS; ++s) {
+        volatile uint32_t *e = vram32(tableOffset + s * PACO_TABLE_ENTRY_BYTES);
+        e[0] = (uint32_t)table[s].addr;
+        e[1] = (uint32_t)(table[s].addr >> 32);
+        e[2] = table[s].size;
         e[3] = 0;
     }
-    for (uint32_t i = 0; i < paramWords; ++i) *vram32(param + 4u * i) = params[i];
-    volatile uint32_t *pe = vram32(table + paramSlot * PACO_TABLE_ENTRY_BYTES);
-    pe[0] = (uint32_t)vram_mc(param);
-    pe[1] = (uint32_t)(vram_mc(param) >> 32);
-    pe[2] = paramWords * 4u;
-    pe[3] = 0;
 
     PolarisIb ib = {.n = 0};
     ib_emit(&ib, pm4_type3(PM4_SURFACE_SYNC, 3));
@@ -257,10 +321,12 @@ static int gpu_dispatch(const PolarisKernel *k, const uint64_t *addr, const uint
     ib_emit(&ib, 0xffffffff);
     ib_emit(&ib, 0);
     ib_emit(&ib, 0x0a);
-    const uint64_t pgm = vram_mc(k->codeOffset), tableMc = vram_mc(table);
-    const uint32_t start[6] = {0, 0, 0, k->h.local[0], k->h.local[1], k->h.local[2]};
+    const uint64_t pgm = vram_mc(codeOffset), tableMc = vram_mc(tableOffset);
+    /* COMPUTE_NUM_THREAD_*: NUM_THREAD_FULL, NUM_THREAD_PARTIAL << 16 */
+    const uint32_t start[6] = {0, 0, 0, h->local[0] | partial[0] << 16, h->local[1] | partial[1] << 16,
+                               h->local[2] | partial[2] << 16};
     const uint32_t pgmLo[2] = {(uint32_t)(pgm >> 8), (uint32_t)(pgm >> 40) & 0xff};
-    const uint32_t rsrc[2] = {k->h.rsrc1, k->h.rsrc2};
+    const uint32_t rsrc[2] = {h->rsrc1, h->rsrc2};
     const uint32_t limits[6] = {0, 0xffffffff, 0xffffffff, 0, 0xffffffff, 0xffffffff};
     const uint32_t user[5] = {(uint32_t)tableMc, (uint32_t)(tableMc >> 32), groups[0], groups[1], groups[2]};
     ib_sh_regs(&ib, mmCOMPUTE_START_X, start, 6);
@@ -272,7 +338,8 @@ static int gpu_dispatch(const PolarisKernel *k, const uint64_t *addr, const uint
     ib_emit(&ib, groups[0]);
     ib_emit(&ib, groups[1]);
     ib_emit(&ib, groups[2]);
-    ib_emit(&ib, 1u << 0 | 1u << 2); /* COMPUTE_SHADER_EN, FORCE_START_AT_000 */
+    /* COMPUTE_SHADER_EN, PARTIAL_TG_EN, FORCE_START_AT_000 */
+    ib_emit(&ib, 1u << 0 | (partial[0] | partial[1] | partial[2] ? 1u << 1 : 0) | 1u << 2);
     while (ib.n & 7) ib_emit(&ib, pm4_type3(PM4_NOP, 0x3fff));
     return gpu_submit_and_wait(ib.dw, ib.n);
 }
@@ -407,6 +474,7 @@ static int polaris_open(io_service_t service) {
     _syncedHash = hash_bytes(_host, _allocLength);
     _synced = YES;
 }
+POLARIS_FORWARDING("MTLBuffer", "MTLResource")
 @end
 
 static PectinPolarisBuffer *new_buffer(id device, NSUInteger length, NSUInteger options) {
@@ -434,13 +502,16 @@ static PectinPolarisBuffer *new_buffer(id device, NSUInteger length, NSUInteger 
 /* ------------------------------------------------------------------------- */
 /* Command queue, command buffer, blit encoder                               */
 /* ------------------------------------------------------------------------- */
-typedef enum { OpFill, OpCopy } PolarisOpKind;
+typedef enum { OpFill, OpCopy, OpDispatch } PolarisOpKind;
+struct PolarisDispatch;
 typedef struct {
     PolarisOpKind kind;
     PectinPolarisBuffer *dst, *src; /* retained */
     uint64_t dstOffset, srcOffset, length;
     uint8_t value;
+    struct PolarisDispatch *dispatch; /* OpDispatch: owned */
 } PolarisOp;
+static void free_dispatch(struct PolarisDispatch *d);
 
 @interface PectinPolarisCommandQueue : NSObject {
 @public
@@ -458,7 +529,7 @@ typedef struct {
     NSMutableArray *_completedHandlers, *_scheduledHandlers;
     MTLCommandBufferStatus _status;
     NSError *_error;
-    BOOL _encoding;
+    BOOL _encoding, _encodeFailed;
     CFTimeInterval _gpuStart, _gpuEnd;
 }
 - (void)addOp:(PolarisOp)op;
@@ -515,20 +586,357 @@ static CFTimeInterval host_seconds(void) {
 - (void)updateFence:(id)fence { (void)fence; }
 - (void)waitForFence:(id)fence { (void)fence; }
 - (void)endEncoding { _cb->_encoding = NO; }
+POLARIS_FORWARDING("MTLBlitCommandEncoder", "MTLCommandEncoder")
 @end
+
+/* ------------------------------------------------------------------------- */
+/* Compute pipelines                                                         */
+/* ------------------------------------------------------------------------- */
+/* paco_compile fixes the threadgroup size, so a pipeline keeps one compiled
+ * variant per threadgroup size it is dispatched with. */
+enum { kMaxVariants = 16, kMaxLds = 32768 };
+typedef struct {
+    struct paco_header h;
+    uint64_t codeOffset, codeBytes; /* heap allocation */
+} PolarisVariant;
+
+static pthread_mutex_t gCompileLock = PTHREAD_MUTEX_INITIALIZER; /* paco_compile isn't thread-safe */
+
+@interface PectinPolarisComputePipeline : NSObject {
+@public
+    id _device;
+    NSString *_label;
+    NSData *_air;
+    char *_name;
+    PolarisVariant _variants[kMaxVariants];
+    uint32_t _variantCount;
+    NSUInteger _maxThreads;
+    uint32_t _lds;
+}
+@end
+
+/* The variant for a threadgroup size, compiled on first use. NULL with a
+ * reason in err if it doesn't compile. */
+static const PolarisVariant *pipeline_variant(PectinPolarisComputePipeline *p, const uint32_t local[3], char *err,
+                                              size_t errlen) {
+    pthread_mutex_lock(&gCompileLock);
+    const PolarisVariant *found = NULL;
+    for (uint32_t i = 0; i < p->_variantCount && !found; ++i)
+        if (!memcmp(p->_variants[i].h.local, local, sizeof(uint32_t) * 3)) found = &p->_variants[i];
+    if (found || p->_variantCount == kMaxVariants) {
+        if (!found) snprintf(err, errlen, "%s: more than %d threadgroup sizes", p->_name, kMaxVariants);
+        pthread_mutex_unlock(&gCompileLock);
+        return found;
+    }
+    struct paco_kernel k = {0};
+    const CFTimeInterval t0 = CFAbsoluteTimeGetCurrent();
+    const unsigned l[3] = {local[0], local[1], local[2]};
+    if (paco_compile([p->_air bytes], [p->_air length], p->_name, l, false, false, &k, err, errlen)) {
+        PolarisVariant v = {.h = k.h, .codeBytes = ((uint64_t)k.h.code_dw * 4 + kAlign - 1) & ~(uint64_t)(kAlign - 1)};
+        if (k.h.scratch_bytes_per_wave) {
+            snprintf(err, errlen, "%s needs %u bytes of scratch per wave (register spills or a private array); "
+                     "scratch memory is not supported yet", p->_name, k.h.scratch_bytes_per_wave);
+        } else if (k.h.lds_bytes > kMaxLds) {
+            snprintf(err, errlen, "%s uses %u bytes of threadgroup memory, more than %d", p->_name, k.h.lds_bytes,
+                     kMaxLds);
+        } else if (!heap_alloc(v.codeBytes, &v.codeOffset)) {
+            snprintf(err, errlen, "%s: out of VRAM for the kernel's code", p->_name);
+        } else {
+            for (uint32_t i = 0; i < k.h.code_dw; ++i) *vram32(v.codeOffset + 4u * i) = k.code[i];
+            vram_barrier();
+            p->_variants[p->_variantCount] = v;
+            found = &p->_variants[p->_variantCount++];
+            polaris_log("compiled %s for %ux%ux%u: %u dwords, %u SGPRs, %u VGPRs, %u bytes LDS, %.1f ms", p->_name,
+                        l[0], l[1], l[2], k.h.code_dw, k.h.num_sgprs, k.h.num_vgprs, k.h.lds_bytes,
+                        (CFAbsoluteTimeGetCurrent() - t0) * 1e3);
+        }
+    }
+    paco_kernel_free(&k);
+    pthread_mutex_unlock(&gCompileLock);
+    return found;
+}
+
+@implementation PectinPolarisComputePipeline
+- (void)dealloc {
+    for (uint32_t i = 0; i < _variantCount; ++i) heap_free(_variants[i].codeOffset, _variants[i].codeBytes);
+    free(_name);
+    [_air release];
+    [_label release];
+    [_device release];
+    [super dealloc];
+}
+- (BOOL)conformsToProtocol:(Protocol *)p {
+    if (!strcmp(protocol_getName(p), "MTLComputePipelineState")) return YES;
+    return [super conformsToProtocol:p];
+}
+- (id)device { return _device; }
+- (NSString *)label { return _label; }
+- (NSUInteger)maxTotalThreadsPerThreadgroup { return _maxThreads; }
+- (NSUInteger)threadExecutionWidth { return 64; }
+- (NSUInteger)staticThreadgroupMemoryLength { return _lds; }
+- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)d { (void)d; return 0; }
+- (BOOL)supportIndirectCommandBuffers { return NO; }
+- (MTLShaderValidation)shaderValidation { return MTLShaderValidationDefault; }
+POLARIS_FORWARDING("MTLComputePipelineState")
+@end
+
+static NSError *library_error(const char *msg) {
+    NSDictionary *info = @{NSLocalizedDescriptionKey : [NSString stringWithUTF8String:msg]};
+    return [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure userInfo:info];
+}
+
+/* A pipeline for an AIR kernel function, compiled for 64x1x1 to check it
+ * (and to size maxTotalThreadsPerThreadgroup); other sizes compile when
+ * dispatched. descMax: the descriptor's maxTotalThreadsPerThreadgroup, or 0. */
+static PectinPolarisComputePipeline *new_compute_pipeline(id device, id fn, NSString *label, NSUInteger descMax,
+                                                          NSError **error) {
+    char err[400] = "";
+    NSString *nm = fn && [fn respondsToSelector:@selector(name)] ? [fn name] : nil;
+    id bc = fn && [fn respondsToSelector:@selector(bitcodeData)] ? [fn bitcodeData] : nil;
+    if (!nm || !bc || ![bc length]) {
+        snprintf(err, sizeof err, "compute pipeline: function %s (%s) has no AIR", nm ? [nm UTF8String] : "?",
+                 fn ? object_getClassName(fn) : "nil");
+        if (error) *error = library_error(err);
+        return nil;
+    }
+    PectinPolarisComputePipeline *p = [[PectinPolarisComputePipeline alloc] init];
+    p->_device = [device retain];
+    p->_label = [label copy];
+    p->_air = [[NSData alloc] initWithBytes:[bc bytes] length:[bc length]];
+    p->_name = strdup([nm UTF8String]);
+    static const uint32_t kProbe[3] = {64, 1, 1};
+    const PolarisVariant *v = pipeline_variant(p, kProbe, err, sizeof err);
+    if (!v) {
+        fprintf(stderr, "PectinPolaris: %s\n", err);
+        if (error) *error = library_error(err);
+        [p release];
+        return nil;
+    }
+    /* GCN: 256 VGPRs and 800 SGPRs per SIMD lane/SIMD, 4 SIMDs per CU, at
+     * most 10 waves per SIMD; a threadgroup runs on one CU. */
+    const uint32_t vgprs = v->h.num_vgprs ? (v->h.num_vgprs + 3) & ~3u : 4;
+    const uint32_t sgprs = v->h.num_sgprs ? (v->h.num_sgprs + 7) & ~7u : 8;
+    uint32_t waves = 256 / vgprs;
+    if (800 / sgprs < waves) waves = 800 / sgprs;
+    if (waves > 10) waves = 10;
+    NSUInteger max = (NSUInteger)waves * 4 * 64;
+    if (max > 1024) max = 1024;
+    if (descMax && descMax < max) max = descMax;
+    p->_maxThreads = max;
+    p->_lds = v->h.lds_bytes;
+    return p;
+}
+
+/* A dispatch as encoded: the pipeline variant, grid, and what each Metal
+ * buffer slot held. */
+enum { kSlots = 31 };
+struct PolarisDispatch {
+    PectinPolarisComputePipeline *pso; /* retained */
+    const PolarisVariant *variant;
+    uint32_t groups[3], partial[3];
+    PectinPolarisBuffer *buf[kSlots]; /* retained */
+    uint64_t off[kSlots];
+    uint8_t *bytes[kSlots];           /* setBytes: copies */
+    uint32_t len[kSlots];
+};
+static void free_dispatch(struct PolarisDispatch *d) {
+    if (!d) return;
+    for (uint32_t i = 0; i < kSlots; ++i) {
+        [d->buf[i] release];
+        free(d->bytes[i]);
+    }
+    [d->pso release];
+    free(d);
+}
+
+/* Holds gpuLock. */
+static int run_dispatch(const PolarisOp *op) {
+    static const uint32_t kNone[3] = {0, 0, 0};
+    const struct PolarisDispatch *d = op->dispatch;
+    PolarisBinding table[PACO_TABLE_SLOTS];
+    memset(table, 0, sizeof table);
+    for (uint32_t s = 0; s < kSlots; ++s) {
+        if (d->buf[s]) {
+            [d->buf[s] prepareForGPU];
+            table[s] = (PolarisBinding){vram_mc(d->buf[s]->_offset + d->off[s]), (uint32_t)(d->buf[s]->_length - d->off[s])};
+        } else if (d->bytes[s]) {
+            table[s] = scratch_bytes(s, d->bytes[s], d->len[s]);
+        }
+    }
+    vram_barrier();
+    const uint32_t *partial = d->partial[0] | d->partial[1] | d->partial[2] ? d->partial : kNone;
+    if (!gpu_dispatch(d->variant->codeOffset, &d->variant->h, table, d->groups, partial)) return 0;
+    /* The kernel may have written any buffer that isn't constant. */
+    for (uint32_t s = 0; s < kSlots; ++s)
+        if (d->buf[s] && !(d->variant->h.buffer_mask & 1u << s)) [d->buf[s] gpuWroteFrom:d->off[s] to:d->buf[s]->_length];
+    return 1;
+}
+
+@interface PectinPolarisComputeEncoder : NSObject {
+@public
+    PectinPolarisCommandBuffer *_cb; /* not retained, as the blit encoder */
+    NSString *_label;
+    PectinPolarisComputePipeline *_pso;
+    PectinPolarisBuffer *_buf[kSlots];
+    uint64_t _off[kSlots];
+    uint8_t *_bytes[kSlots];
+    uint32_t _len[kSlots];
+}
+@end
+
+@implementation PectinPolarisComputeEncoder
+- (void)dealloc {
+    for (uint32_t i = 0; i < kSlots; ++i) {
+        [_buf[i] release];
+        free(_bytes[i]);
+    }
+    [_pso release];
+    [_label release];
+    [super dealloc];
+}
+- (BOOL)conformsToProtocol:(Protocol *)p {
+    const char *n = protocol_getName(p);
+    if (!strcmp(n, "MTLComputeCommandEncoder") || !strcmp(n, "MTLCommandEncoder")) return YES;
+    return [super conformsToProtocol:p];
+}
+- (id)device { return _cb->_queue->_device; }
+- (NSString *)label { return _label; }
+- (void)setLabel:(NSString *)label {
+    [_label release];
+    _label = [label copy];
+}
+- (MTLDispatchType)dispatchType { return MTLDispatchTypeSerial; }
+- (void)setComputePipelineState:(id)pso {
+    [_pso release];
+    _pso = [pso retain];
+}
+- (void)clearSlot:(NSUInteger)i {
+    [_buf[i] release];
+    _buf[i] = nil;
+    free(_bytes[i]);
+    _bytes[i] = NULL;
+    _len[i] = 0;
+    _off[i] = 0;
+}
+- (void)setBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (index >= kSlots) return;
+    [buffer retain];
+    [self clearSlot:index];
+    _buf[index] = buffer;
+    _off[index] = offset;
+}
+- (void)setBuffers:(const id __unsafe_unretained *)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; ++i)
+        [self setBuffer:buffers[i] offset:offsets ? offsets[i] : 0 atIndex:range.location + i];
+}
+- (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (index < kSlots) _off[index] = offset;
+}
+- (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (index >= kSlots || !bytes || !length || length > kInlineBytes) return;
+    [self clearSlot:index];
+    _bytes[index] = malloc(length);
+    memcpy(_bytes[index], bytes, length);
+    _len[index] = (uint32_t)length;
+}
+- (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (length)
+        fprintf(stderr, "PectinPolaris: setThreadgroupMemoryLength:%lu atIndex:%lu: threadgroup buffer arguments are "
+                "not supported yet\n", (unsigned long)length, (unsigned long)index);
+}
+/* groups: threadgroups per dimension; partial: threads in the last
+ * threadgroup of a dimension when it is smaller, else 0. */
+- (void)encodeGroups:(const uint32_t[3])groups partial:(const uint32_t[3])partial local:(MTLSize)tg {
+    char err[400] = "";
+    const uint32_t local[3] = {(uint32_t)tg.width, (uint32_t)tg.height, (uint32_t)tg.depth};
+    const PolarisVariant *v = NULL;
+    if (!_pso) {
+        snprintf(err, sizeof err, "dispatch without a compute pipeline state");
+    } else if (!local[0] || !local[1] || !local[2] || (NSUInteger)local[0] * local[1] * local[2] > _pso->_maxThreads) {
+        snprintf(err, sizeof err, "%s: threadgroup %ux%ux%u is outside 1..%lu threads", _pso->_name, local[0],
+                 local[1], local[2], (unsigned long)_pso->_maxThreads);
+    } else {
+        v = pipeline_variant(_pso, local, err, sizeof err);
+    }
+    if (!groups[0] || !groups[1] || !groups[2]) return; /* an empty grid does nothing */
+    if (!v) {
+        fprintf(stderr, "PectinPolaris: %s\n", err);
+        _cb->_encodeFailed = YES;
+        return;
+    }
+    struct PolarisDispatch *d = calloc(1, sizeof *d);
+    d->pso = [_pso retain];
+    d->variant = v;
+    memcpy(d->groups, groups, sizeof d->groups);
+    memcpy(d->partial, partial, sizeof d->partial);
+    for (uint32_t i = 0; i < kSlots; ++i) {
+        d->buf[i] = [_buf[i] retain];
+        d->off[i] = _off[i];
+        if (_bytes[i]) {
+            d->bytes[i] = malloc(_len[i]);
+            memcpy(d->bytes[i], _bytes[i], _len[i]);
+            d->len[i] = _len[i];
+        }
+    }
+    [_cb addOp:(PolarisOp){.kind = OpDispatch, .dispatch = d}];
+}
+- (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)tg {
+    const uint32_t g[3] = {(uint32_t)groups.width, (uint32_t)groups.height, (uint32_t)groups.depth};
+    const uint32_t none[3] = {0, 0, 0};
+    [self encodeGroups:g partial:none local:tg];
+}
+- (void)dispatchThreads:(MTLSize)grid threadsPerThreadgroup:(MTLSize)tg {
+    if (!tg.width || !tg.height || !tg.depth) {
+        const uint32_t none[3] = {0, 0, 0}, one[3] = {1, 1, 1};
+        [self encodeGroups:one partial:none local:tg];
+        return;
+    }
+    const NSUInteger n[3] = {grid.width, grid.height, grid.depth}, l[3] = {tg.width, tg.height, tg.depth};
+    uint32_t g[3], partial[3] = {0, 0, 0};
+    BOOL uneven = NO;
+    for (int i = 0; i < 3; ++i) {
+        g[i] = (uint32_t)((n[i] + l[i] - 1) / l[i]);
+        uneven |= n[i] % l[i] != 0;
+    }
+    /* With PARTIAL_TG_EN every dimension's last threadgroup takes its size
+     * from NUM_THREAD_PARTIAL, so a dimension that divides evenly gets the
+     * full size there (as RADV's unaligned dispatch). */
+    for (int i = 0; i < 3 && uneven; ++i) partial[i] = (uint32_t)(n[i] % l[i] ? n[i] % l[i] : l[i]);
+    [self encodeGroups:g partial:partial local:tg];
+}
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope { (void)scope; }
+- (void)memoryBarrierWithResources:(const id __unsafe_unretained *)r count:(NSUInteger)n { (void)r; (void)n; }
+- (void)useResource:(id)r usage:(MTLResourceUsage)u { (void)r; (void)u; }
+- (void)useResources:(const id __unsafe_unretained *)r count:(NSUInteger)n usage:(MTLResourceUsage)u {
+    (void)r; (void)n; (void)u;
+}
+- (void)useHeap:(id)h { (void)h; }
+- (void)updateFence:(id)fence { (void)fence; }
+- (void)waitForFence:(id)fence { (void)fence; }
+- (void)insertDebugSignpost:(NSString *)s { (void)s; }
+- (void)pushDebugGroup:(NSString *)s { (void)s; }
+- (void)popDebugGroup { }
+- (void)endEncoding { _cb->_encoding = NO; }
+POLARIS_FORWARDING("MTLComputeCommandEncoder", "MTLCommandEncoder")
+@end
+
 
 /* Runs one operation on the GPU. Holds gpuLock. */
 static int run_op(const PolarisOp *op) {
+    static const uint32_t kFull[3] = {0, 0, 0};
+    PolarisBinding table[PACO_TABLE_SLOTS];
+    memset(table, 0, sizeof table);
+    if (op->kind == OpDispatch) return run_dispatch(op);
     if (op->kind == OpFill) {
         [op->dst prepareForGPU];
         const uint64_t start = op->dst->_offset + op->dstOffset, word = start & ~3ull;
         const uint32_t first = (uint32_t)(start & 3);
         const uint64_t threads = (first + op->length + 3) / 4, local = gPol.fill.h.local[0];
-        const uint64_t addr[1] = {vram_mc(word)};
-        const uint32_t size[1] = {(uint32_t)(op->dst->_allocLength - (word - op->dst->_offset))};
         const uint32_t params[4] = {first, (uint32_t)op->length, op->value * 0x01010101u, 0};
+        table[0] = (PolarisBinding){vram_mc(word), (uint32_t)(op->dst->_allocLength - (word - op->dst->_offset))};
+        table[1] = scratch_bytes(1, params, sizeof params);
         const uint32_t groups[3] = {(uint32_t)((threads + local - 1) / local), 1, 1};
-        if (!gpu_dispatch(&gPol.fill, addr, size, 1, params, 4, 1, groups)) return 0;
+        if (!gpu_dispatch(gPol.fill.codeOffset, &gPol.fill.h, table, groups, kFull)) return 0;
         [op->dst gpuWroteFrom:op->dstOffset to:op->dstOffset + op->length];
         return 1;
     }
@@ -537,12 +945,12 @@ static int run_op(const PolarisOp *op) {
     const uint64_t d = op->dst->_offset + op->dstOffset, s = op->src->_offset + op->srcOffset;
     const uint64_t dw = d & ~3ull, sw = s & ~3ull;
     const uint32_t threadsPerRow = (uint32_t)(((d & 3) + op->length + 3) / 4), local = gPol.copy.h.local[0];
-    const uint64_t addr[2] = {vram_mc(dw), vram_mc(sw)};
-    const uint32_t size[2] = {(uint32_t)(op->dst->_allocLength - (dw - op->dst->_offset)),
-                              (uint32_t)(op->src->_allocLength - (sw - op->src->_offset))};
     const uint32_t params[8] = {(uint32_t)(d & 3), (uint32_t)(s & 3), (uint32_t)op->length, 1, 0, 0, threadsPerRow, 0};
+    table[0] = (PolarisBinding){vram_mc(dw), (uint32_t)(op->dst->_allocLength - (dw - op->dst->_offset))};
+    table[1] = (PolarisBinding){vram_mc(sw), (uint32_t)(op->src->_allocLength - (sw - op->src->_offset))};
+    table[2] = scratch_bytes(2, params, sizeof params);
     const uint32_t groups[3] = {(threadsPerRow + local - 1) / local, 1, 1};
-    if (!gpu_dispatch(&gPol.copy, addr, size, 2, params, 8, 2, groups)) return 0;
+    if (!gpu_dispatch(gPol.copy.codeOffset, &gPol.copy.h, table, groups, kFull)) return 0;
     [op->dst gpuWroteFrom:op->dstOffset to:op->dstOffset + op->length];
     return 1;
 }
@@ -552,6 +960,7 @@ static int run_op(const PolarisOp *op) {
     for (uint32_t i = 0; i < _opCount; ++i) {
         [_ops[i].dst release];
         [_ops[i].src release];
+        free_dispatch(_ops[i].dispatch);
     }
     free(_ops);
     [_completedHandlers release];
@@ -596,7 +1005,15 @@ static int run_op(const PolarisOp *op) {
     return [e autorelease];
 }
 - (id)blitCommandEncoderWithDescriptor:(id)desc { (void)desc; return [self blitCommandEncoder]; }
-- (id)computeCommandEncoder { return nil; /* stage 4c */ }
+- (id)computeCommandEncoder {
+    if (_status != MTLCommandBufferStatusNotEnqueued || _encoding) return nil;
+    PectinPolarisComputeEncoder *e = [[PectinPolarisComputeEncoder alloc] init];
+    e->_cb = self;
+    _encoding = YES;
+    return [e autorelease];
+}
+- (id)computeCommandEncoderWithDispatchType:(MTLDispatchType)t { (void)t; return [self computeCommandEncoder]; }
+- (id)computeCommandEncoderWithDescriptor:(id)desc { (void)desc; return [self computeCommandEncoder]; }
 - (id)renderCommandEncoderWithDescriptor:(id)desc { (void)desc; return nil; }
 - (void)addScheduledHandler:(MTLCommandBufferHandler)block {
     if (!_scheduledHandlers) _scheduledHandlers = [[NSMutableArray alloc] init];
@@ -627,12 +1044,14 @@ static int run_op(const PolarisOp *op) {
     _status = MTLCommandBufferStatusScheduled;
     for (MTLCommandBufferHandler h in _scheduledHandlers) h((id<MTLCommandBuffer>)self);
     _gpuStart = host_seconds();
-    int ok = 1;
+    int ok = !_encodeFailed;
     for (uint32_t i = 0; i < _opCount && ok; ++i) ok = run_op(&_ops[i]);
     _gpuEnd = host_seconds();
     os_unfair_lock_unlock(&gPol.gpuLock);
     if (!ok) {
-        _error = [[NSError alloc] initWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorTimeout
+        _error = [[NSError alloc] initWithDomain:MTLCommandBufferErrorDomain
+                                            code:_encodeFailed ? MTLCommandBufferErrorInvalidResource
+                                                               : MTLCommandBufferErrorTimeout
                                         userInfo:nil];
         _status = MTLCommandBufferStatusError;
     } else {
@@ -643,6 +1062,7 @@ static int run_op(const PolarisOp *op) {
 }
 - (void)waitUntilScheduled { }
 - (void)waitUntilCompleted { }
+POLARIS_FORWARDING("MTLCommandBuffer")
 @end
 
 @implementation PectinPolarisCommandQueue
@@ -669,11 +1089,33 @@ static int run_op(const PolarisOp *op) {
 - (id)commandBufferWithUnretainedReferences { return [self commandBuffer]; }
 - (id)commandBufferWithDescriptor:(id)desc { (void)desc; return [self commandBuffer]; }
 - (void)insertDebugCaptureBoundary { }
+POLARIS_FORWARDING("MTLCommandQueue")
 @end
 
 /* ------------------------------------------------------------------------- */
 /* Device                                                                    */
 /* ------------------------------------------------------------------------- */
+/* -[MTLDevice architecture]: not an Apple GPU. */
+@interface PectinPolarisArchitecture : NSObject
+@end
+@implementation PectinPolarisArchitecture
+- (NSString *)name { return @"amd_gfx803"; }
+POLARIS_FORWARDING("MTLArchitecture")
+@end
+
+/* -[MTLDevice compiler]: Metal's back-end compiler object. Pipelines don't go
+ * through it here; whatever Metal asks it is answered with nothing. */
+@interface PectinPolarisCompiler : NSObject {
+@public
+    id _device; /* not retained: the device lives as long as the process */
+}
+@end
+@implementation PectinPolarisCompiler
+- (id)device { return _device; }
+- (uint64_t)compilerFlags { return 0; }
+POLARIS_FORWARDING("MTLCompiler")
+@end
+
 @interface PectinPolarisDevice : _MTLDevice
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
 - (instancetype)initWithAcceleratorPort:(io_service_t)port options:(uint64_t)opts;
@@ -719,7 +1161,7 @@ static int run_op(const PolarisOp *op) {
 - (NSUInteger)currentAllocatedSize { return (NSUInteger)gPol.allocated; }
 - (NSUInteger)maxBufferLength { return (NSUInteger)(gPol.clientBytes - kHeapOffset); }
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 1024); }
-- (NSUInteger)maxThreadgroupMemoryLength { return 0; /* stage 4c */ }
+- (NSUInteger)maxThreadgroupMemoryLength { return kMaxLds; }
 - (BOOL)supportsFamily:(MTLGPUFamily)family { return family == MTLGPUFamilyCommon1; }
 - (BOOL)supportsFeatureSet:(NSUInteger)fs { (void)fs; return NO; }
 - (BOOL)supportsTextureSampleCount:(NSUInteger)count { return count == 1; }
@@ -734,6 +1176,66 @@ static int run_op(const PolarisOp *op) {
     const uint64_t ns = (uint64_t)(host_seconds() * 1e9);
     if (cpu) *cpu = ns;
     if (gpu) *gpu = ns;
+}
+/* Libraries come from _MTLDevice (Apple's front end makes AIR); pipelines
+ * compile that AIR with paco_compile. */
+- (NSUInteger)featureProfile { return 10001; /* not an Apple GPU (see graphics/metal/device.m) */ }
+- (void)initFeatureQueries { }
+- (id)architecture {
+    static PectinPolarisArchitecture *sArch;
+    if (!sArch) {
+        PectinPolarisArchitecture *a = [[PectinPolarisArchitecture alloc] init];
+        if (!__sync_bool_compare_and_swap(&sArch, nil, a)) [a release];
+    }
+    return sArch;
+}
+- (id)compiler {
+    static PectinPolarisCompiler *sCompiler;
+    if (!sCompiler) {
+        PectinPolarisCompiler *c = [[PectinPolarisCompiler alloc] init];
+        c->_device = self;
+        if (!__sync_bool_compare_and_swap(&sCompiler, nil, c)) [c release];
+    }
+    return sCompiler;
+}
+- (id)newComputePipelineStateWithFunction:(id)fn error:(NSError **)err {
+    return new_compute_pipeline(self, fn, nil, 0, err);
+}
+- (id)newComputePipelineStateWithFunction:(id)fn options:(MTLPipelineOption)opts reflection:(id *)refl
+                                    error:(NSError **)err {
+    (void)opts;
+    if (refl) *refl = nil;
+    return new_compute_pipeline(self, fn, nil, 0, err);
+}
+- (id)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)desc options:(MTLPipelineOption)opts
+                                 reflection:(id *)refl error:(NSError **)err {
+    (void)opts;
+    if (refl) *refl = nil;
+    return new_compute_pipeline(self, [desc computeFunction], [desc label], [desc maxTotalThreadsPerThreadgroup], err);
+}
+- (id)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)desc error:(NSError **)err {
+    return [self newComputePipelineStateWithDescriptor:desc options:0 reflection:NULL error:err];
+}
+- (void)newComputePipelineStateWithFunction:(id)fn completionHandler:(void (^)(id, NSError *))handler {
+    NSError *err = nil;
+    id p = new_compute_pipeline(self, fn, nil, 0, &err);
+    if (handler) handler(p, err);
+    [p release];
+}
+- (void)newComputePipelineStateWithFunction:(id)fn options:(MTLPipelineOption)opts
+                          completionHandler:(void (^)(id, id, NSError *))handler {
+    (void)opts;
+    NSError *err = nil;
+    id p = new_compute_pipeline(self, fn, nil, 0, &err);
+    if (handler) handler(p, nil, err);
+    [p release];
+}
+- (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)desc options:(MTLPipelineOption)opts
+                            completionHandler:(void (^)(id, id, NSError *))handler {
+    NSError *err = nil;
+    id p = [self newComputePipelineStateWithDescriptor:desc options:opts reflection:NULL error:&err];
+    if (handler) handler(p, nil, err);
+    [p release];
 }
 - (id)newCommandQueue {
     PectinPolarisCommandQueue *q = [[PectinPolarisCommandQueue alloc] init];
