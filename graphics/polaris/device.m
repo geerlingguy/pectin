@@ -42,6 +42,7 @@
 #include <unistd.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/mach_vm.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
 #include <pthread.h>
@@ -534,6 +535,7 @@ static int polaris_open(io_service_t service) {
     uint64_t _hostBytes; /* bytes of _host: _allocLength, or _length for a client's memory */
     id _deallocator;     /* newBufferWithBytesNoCopy: _host is the client's; this block (or nil) frees it */
     BOOL _clientHost;    /* newBufferWithBytesNoCopy: _host is the client's, never freed here */
+    BOOL _readOnlyHost;  /* ...and mapped read-only (a mmap'd file): it can't change, so no rehashing */
     uint64_t _length, _allocLength, _offset; /* aperture offset */
     NSUInteger _options;
     uint64_t _syncedHash; /* hash of the host copy when it last matched VRAM */
@@ -589,6 +591,7 @@ static int polaris_open(io_service_t service) {
 - (void)prepareForGPU {
     if (!_host || _preparedGen == gPol.commitGen) return;
     _preparedGen = gPol.commitGen;
+    if (_synced && _readOnlyHost) return;
     const uint64_t h = hash_bytes(_host, _hostBytes);
     if (_synced && h == _syncedHash) return;
     vram_write_any(_offset, _host, _hostBytes);
@@ -628,6 +631,27 @@ static int polaris_open(io_service_t service) {
 }
 POLARIS_FORWARDING("MTLBuffer", "MTLResource")
 @end
+
+/* Whether any page of [p, p + n) is mapped writable in this process (llama.cpp
+ * wraps its read-only mmap of the model file with newBufferWithBytesNoCopy:;
+ * hashing 100+ MiB of it before every commit cost most of the time). */
+static BOOL host_range_writable(const void *p, uint64_t n) {
+    mach_vm_address_t a = (mach_vm_address_t)(uintptr_t)p;
+    const mach_vm_address_t end = a + n;
+    while (a < end) {
+        mach_vm_address_t r = a;
+        mach_vm_size_t size = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        if (mach_vm_region(mach_task_self(), &r, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count,
+                           &obj) != KERN_SUCCESS || r > a)
+            return YES; /* unknown: assume it can change */
+        if (info.protection & VM_PROT_WRITE) return YES;
+        a = r + size;
+    }
+    return NO;
+}
 
 static PectinPolarisBuffer *new_buffer(id device, NSUInteger length, NSUInteger options) {
     if (!length || !gPol.ready) return nil;
@@ -1523,6 +1547,7 @@ POLARIS_FORWARDING("MTLCompiler")
     b->_host = ptr;
     b->_hostBytes = length;
     b->_clientHost = YES;
+    b->_readOnlyHost = !host_range_writable(ptr, length);
     b->_deallocator = [deallocator copy];
     return b;
 }

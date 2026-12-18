@@ -1097,6 +1097,15 @@ void gfx_status(const Bus &bus) {
     dump_cp(g);
     printf("SMC (PCI %04x rev %02x):\n", bus.deviceId, bus.revision);
     dump_smc(g);
+    // smu7_ppsmc.h PPSMC_MSG_API_GetSclkFrequency / GetMclkFrequency: the
+    // running clocks, answered in SMC_MSG_ARG_0 in 10 kHz units
+    // (smu7_get_current_activity_clock); only with the SMC running.
+    if (smc_rd(g, ixFIRMWARE_FLAGS) & 1) {
+        uint32_t clk[2] = {0, 0};
+        for (int i = 0; i < 2; ++i)
+            if (smc_msg(g, uint16_t(0x200 + i), 0, false)) clk[i] = g.rd(mmSMC_MSG_ARG_0);
+        printf("  Running clocks: engine %u MHz, memory %u MHz\n", clk[0] / 100, clk[1] / 100);
+    }
 }
 
 int gfx_ring_test(const Bus &bus, const char *fwDir, const char *chip, bool direct) {
