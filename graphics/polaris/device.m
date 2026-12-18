@@ -766,9 +766,11 @@ static int run_dispatch(const PolarisOp *op) {
     vram_barrier();
     const uint32_t *partial = d->partial[0] | d->partial[1] | d->partial[2] ? d->partial : kNone;
     if (!gpu_dispatch(d->variant->codeOffset, &d->variant->h, table, d->groups, partial)) return 0;
-    /* The kernel may have written any buffer that isn't constant. */
+    /* The kernel may have written any buffer it was given: paco_header's
+     * buffer_mask has every buffer slot the kernel declares, device and
+     * constant alike, so nothing tells read-only ones apart yet. */
     for (uint32_t s = 0; s < kSlots; ++s)
-        if (d->buf[s] && !(d->variant->h.buffer_mask & 1u << s)) [d->buf[s] gpuWroteFrom:d->off[s] to:d->buf[s]->_length];
+        if (d->buf[s]) [d->buf[s] gpuWroteFrom:d->off[s] to:d->buf[s]->_length];
     return 1;
 }
 
