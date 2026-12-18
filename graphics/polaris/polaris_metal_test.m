@@ -200,6 +200,10 @@ static int gScanHold;
 /* --bursts: during the hold, a short GPU job every 250 ms (the memory clock
  * then switches up and down, as between llama.cpp's command buffers). */
 static int gScanBursts;
+/* --staged: the aliasing pass uploads every buffer from the CPU (the staged
+ * path a mmap'd model takes: 8 MiB chunks with the GPU idle in between)
+ * instead of filling it on the GPU, and checks only after all are written. */
+static int gScanStaged;
 
 /* --vram-find HEX: looks for 16 bytes (32 hex digits, 4-byte aligned) in
  * every 256 MiB private buffer the device gives, without writing them: what
@@ -280,7 +284,7 @@ static int vram_scan(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     id<MTLBuffer> bad = [dev newBufferWithLength:32 * 4 options:MTLResourceStorageModeShared];
     uint32_t *host = malloc(size);
     unsigned long totalBad = 0;
-    for (int pass = 0; pass < 2 && !gScanHold; ++pass) { /* --hold: only the aliasing pass */
+    for (int pass = 0; pass < 2 && !gScanHold && !gScanStaged; ++pass) { /* --hold, --staged: only the aliasing pass */
         printf("%s:\n", pass ? "Uploaded from the CPU (staged)" : "Written by the GPU");
         for (NSUInteger k = 0; k < bufs.count; ++k) {
             id<MTLBuffer> b = bufs[k];
@@ -341,10 +345,24 @@ static int vram_scan(id<MTLDevice> dev, id<MTLCommandQueue> q) {
         printf("alias kernels did not compile: %s\n", err.localizedDescription.UTF8String);
         return 1;
     }
-    printf("Aliasing (every buffer filled with its own word addresses, then every buffer checked):\n");
+    printf("Aliasing (every buffer %s with its own word addresses, then every buffer checked):\n",
+           gScanStaged ? "uploaded from the CPU" : "filled");
+    uint32_t *ahost = gScanStaged ? malloc(size) : NULL;
     for (NSUInteger k = 0; k < bufs.count; ++k) {
         id<MTLBuffer> b = bufs[k];
         struct { uint32_t seed, base; } params = {0, (uint32_t)b.gpuAddress / 4};
+        if (ahost) {
+            for (uint32_t i = 0; i < words; ++i) ahost[i] = params.base + i;
+            @autoreleasepool {
+                id<MTLBuffer> src = [dev newBufferWithBytesNoCopy:ahost length:size
+                                                          options:MTLResourceStorageModeShared deallocator:nil];
+                totalBad += !(src && run(q, ^(id<MTLBlitCommandEncoder> e) {
+                    [e copyFromBuffer:src sourceOffset:0 toBuffer:b destinationOffset:0 size:size];
+                }));
+                src = nil;
+            }
+            continue;
+        }
         totalBad += !run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
             [e setComputePipelineState:afill];
             [e setBuffer:b offset:0 atIndex:0];
@@ -457,6 +475,7 @@ int main(int argc, char **argv) {
         for (int i = 1; i < argc; ++i)
             if (!strcmp(argv[i], "--hold") && i + 1 < argc) gScanHold = atoi(argv[i + 1]);
             else if (!strcmp(argv[i], "--bursts")) gScanBursts = 1;
+            else if (!strcmp(argv[i], "--staged")) gScanStaged = 1;
         for (int i = 1; i < argc; ++i)
             if (!strcmp(argv[i], "--vram-scan")) return vram_scan(dev, q);
         for (int i = 1; i + 1 < argc; ++i)
