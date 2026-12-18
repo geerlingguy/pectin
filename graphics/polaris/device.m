@@ -1146,7 +1146,9 @@ POLARIS_FORWARDING("MTLArchitecture")
 POLARIS_FORWARDING("MTLCompiler")
 @end
 
-@interface PectinPolarisDevice : _MTLDevice
+@interface PectinPolarisDevice : _MTLDevice {
+    id _polarisService;
+}
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
 - (instancetype)initWithAcceleratorPort:(io_service_t)port options:(uint64_t)opts;
 @end
@@ -1171,6 +1173,13 @@ POLARIS_FORWARDING("MTLCompiler")
     return [super conformsToProtocol:p];
 }
 - (io_service_t)acceleratorPort { return gPol.service; }
+/* MTLIOAccelService hands the device its service object after init. */
+- (void)_setAcceleratorService:(id)svc {
+    [svc retain];
+    [_polarisService release];
+    _polarisService = svc;
+}
+- (id)_acceleratorService { return _polarisService; }
 - (void)_purgeDevice { }
 - (NSString *)name { return [NSString stringWithUTF8String:gPol.model]; }
 - (NSString *)vendorName { return @"AMD"; }
@@ -1296,4 +1305,8 @@ POLARIS_FORWARDING("MTLCompiler")
     }
     return b;
 }
+/* Metal enumerates this device in every process that lists devices: a
+ * selector it lacks is answered with zeros and named on stderr rather than
+ * raising. */
+POLARIS_FORWARDING("MTLDevice", "MTLDeviceSPI")
 @end
