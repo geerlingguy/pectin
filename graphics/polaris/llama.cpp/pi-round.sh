@@ -13,6 +13,7 @@
 # MODEL defaults to the Llama 3.2 1B Q8_0 file in ~/llama.cpp. Any argument of
 # the form NAME=VALUE is exported first (e.g. GGML_METAL_SIMDGROUP_MM=1).
 cd ~/llama.cpp || exit 1
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"   # cmake, for a non-login ssh shell
 export GGML_METAL_DEVICE_NAME="RX 460" GGML_METAL_SIMDGROUP_REDUCTION=1 GGML_METAL_NO_RESIDENCY=1
 model=llama-3.2-1b-q8_0.gguf
 step=$1
