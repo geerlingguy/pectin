@@ -2,13 +2,18 @@
 
 llama.cpp's Metal backend opens the system default GPU (V3D on Pectin) and
 enables its SIMD-group kernels only for Apple7 or Metal 3 family devices.
-`ggml-metal-device.patch` (against llama.cpp master, December 2026) adds two
+`ggml-metal-device.patch` (against llama.cpp master, December 2026) adds three
 environment variables:
 
 - `GGML_METAL_DEVICE_NAME=<text>`: use the first Metal device whose name
   contains the text, for example `RX 460`.
 - `GGML_METAL_SIMDGROUP_REDUCTION=1`: use the kernels that need 32-wide
   `simd_*` operations, which PectinPolaris provides.
+- `GGML_METAL_SIMDGROUP_MM=1`: use the matrix-matrix kernels (`kernel_mul_mm_*`,
+  flash attention) that need 8x8 `simdgroup_matrix` operations. PectinPolaris
+  spreads each matrix over a 32-lane SIMD-group as Apple GPUs do and multiplies
+  through subgroup shuffles. Without it, prompts run through matrix-vector
+  kernels one row at a time.
 
 ```
 cd ~/llama.cpp && git apply ~/ggml-metal-device.patch && \
@@ -18,8 +23,9 @@ GGML_METAL_DEVICE_NAME="RX 460" GGML_METAL_SIMDGROUP_REDUCTION=1 GGML_METAL_NO_R
   ./build/bin/llama-bench -m model.gguf -ngl 99
 ```
 
-The model, its KV cache and llama.cpp's work buffers must fit in the VRAM
-the CPU can reach (about 187 MiB) for now.
+`pi-round.sh` (copied to the Pi as `~/pectin-round.sh`) runs the usual test
+steps there; its `llama-mm` step adds the `GGML_METAL_SIMDGROUP_MM` change to
+an already patched checkout and rebuilds it.
 
 ## Finding kernels the compiler can't translate yet
 

@@ -248,6 +248,7 @@ md_find(LLVMValueRef *ops, unsigned n, const char *key)
  * 64-bit values and lower_int64() splits them at the end. Per thread: shaders compile in parallel. */
 static _Thread_local bool t_int64;
 static bool g_keep_int64; /* see mf_air_keep_int64 */
+static bool g_keep_subgroup_ops; /* see mf_air_keep_subgroup_ops */
 
 static bool
 type_shape(LLVMTypeRef t, unsigned *ncomp, unsigned *bits, bool *is_float)
@@ -255,6 +256,9 @@ type_shape(LLVMTypeRef t, unsigned *ncomp, unsigned *bits, bool *is_float)
    *ncomp = 1;
    if (LLVMGetTypeKind(t) == LLVMVectorTypeKind) {
       *ncomp = LLVMGetVectorSize(t);
+      /* a simdgroup_matrix<T, 8, 8>: the thread's own two elements (see emit_sgmat_call) */
+      if (*ncomp == 64 && g_keep_subgroup_ops)
+         *ncomp = 2;
       t = LLVMGetElementType(t);
    }
    switch (LLVMGetTypeKind(t)) {
@@ -3737,6 +3741,259 @@ hyperbolic(nir_builder *b, nir_def *v, char which)
    return v->bit_size == 16 ? nir_f2f16(b, d) : d;
 }
 
+/* ---- simdgroup_matrix (8x8, 32-lane SIMD-groups) -----------------------------
+ *
+ * AIR models a simdgroup_matrix<T, 8, 8> as one <64 x T> per thread, of which
+ * the thread's own part is elements 0 and 1 (thread_elements() reinterprets the
+ * storage as vec<T, 2>). Only the air.simdgroup_matrix_8x8_* intrinsics see the
+ * whole matrix, so a <64 x T> is translated as that vec2 (type_shape) and the
+ * intrinsics spread it over the SIMD-group as Apple GPUs do (the layout
+ * thread_elements() code assumes; as documented by metal-flash-attention's
+ * morton_order): lane l holds row ((l >> 4) & 1) * 4 + ((l >> 1) & 3), columns
+ * c and c + 1 from c = ((l >> 3) & 1) * 4 + (l & 1) * 2.
+ *
+ * A multiply gathers each lane's row of A and columns of B with subgroup
+ * shuffles (needs real 32-lane SIMD-groups: kept subgroup ops, as PectinPolaris
+ * compiles them). Shuffled rows and columns are reused while the same block
+ * multiplies the same matrix again (ggml's mul_mm multiplies each A by two Bs). */
+#define SGMAT_CACHE 16
+struct sgmat_cached {
+   nir_def *src;
+   nir_block *blk;
+   bool col;         /* B's columns (else A's row) */
+   nir_def *v[8];    /* f32 vec2 per k: A: A[r][2k], A[r][2k+1] (k < 4); B: B[k][c], B[k][c+1] */
+};
+static _Thread_local struct sgmat_cached t_sgmat[SGMAT_CACHE];
+static _Thread_local unsigned t_sgmat_next;
+
+static nir_def *
+sgmat_lane(nir_builder *b)
+{
+   return nir_load_subgroup_invocation(b);
+}
+
+static nir_def *
+sgmat_row(nir_builder *b, nir_def *l)
+{
+   return nir_iadd(b, nir_imul_imm(b, nir_iand_imm(b, nir_ushr_imm(b, l, 4), 1), 4),
+                   nir_iand_imm(b, nir_ushr_imm(b, l, 1), 3));
+}
+
+static nir_def *
+sgmat_col(nir_builder *b, nir_def *l)
+{
+   return nir_iadd(b, nir_imul_imm(b, nir_iand_imm(b, nir_ushr_imm(b, l, 3), 1), 4),
+                   nir_imul_imm(b, nir_iand_imm(b, l, 1), 2));
+}
+
+/* the lane holding element (row, col) (col even) */
+static nir_def *
+sgmat_lane_of(nir_builder *b, nir_def *row, nir_def *col)
+{
+   nir_def *l = nir_ishl_imm(b, nir_iand_imm(b, nir_ushr_imm(b, row, 2), 1), 4);
+   l = nir_ior(b, l, nir_ishl_imm(b, nir_iand_imm(b, row, 3), 1));
+   l = nir_ior(b, l, nir_ishl_imm(b, nir_iand_imm(b, nir_ushr_imm(b, col, 2), 1), 3));
+   return nir_ior(b, l, nir_iand_imm(b, nir_ushr_imm(b, col, 1), 1));
+}
+
+/* lane 'lane's two elements of 'm' (16- or 32-bit vec2), as f32 vec2 */
+static nir_def *
+sgmat_fetch(struct ctx *c, nir_def *m, nir_def *lane)
+{
+   nir_builder *b = &c->b;
+   c->has_subgroups = true;
+   if (m->bit_size == 16) {
+      nir_def *w = nir_shuffle(b, nir_pack_32_2x16(b, m), lane);
+      return nir_f2f32(b, nir_unpack_32_2x16(b, w));
+   }
+   return nir_vec2(b, nir_shuffle(b, nir_channel(b, m, 0), lane), nir_shuffle(b, nir_channel(b, m, 1), lane));
+}
+
+static struct sgmat_cached *
+sgmat_gather(struct ctx *c, nir_def *m, bool col)
+{
+   nir_builder *b = &c->b;
+   nir_block *blk = nir_cursor_current_block(b->cursor);
+   for (unsigned i = 0; i < SGMAT_CACHE; i++)
+      if (t_sgmat[i].src == m && t_sgmat[i].blk == blk && t_sgmat[i].col == col)
+         return &t_sgmat[i];
+   struct sgmat_cached *e = &t_sgmat[t_sgmat_next++ % SGMAT_CACHE];
+   e->src = m;
+   e->blk = blk;
+   e->col = col;
+   nir_def *l = sgmat_lane(b);
+   if (!col) {
+      nir_def *r = sgmat_row(b, l);
+      for (unsigned k = 0; k < 4; k++)
+         e->v[k] = sgmat_fetch(c, m, sgmat_lane_of(b, r, nir_imm_int(b, 2 * k)));
+   } else {
+      nir_def *cc = sgmat_col(b, l);
+      for (unsigned k = 0; k < 8; k++)
+         e->v[k] = sgmat_fetch(c, m, sgmat_lane_of(b, nir_imm_int(b, k), cc));
+   }
+   return e;
+}
+
+/* "<..>.p<as><type>" in an intrinsic name: the memory's element bits (16 or 32), 0 if unknown */
+static unsigned
+sgmat_mem_bits(const char *name)
+{
+   for (const char *p = strstr(name, ".p"); p; p = strstr(p + 1, ".p")) {
+      const char *q = p + 2;
+      while (*q >= '0' && *q <= '9')
+         q++;
+      if (q == p + 2)
+         continue;
+      if (starts(q, "f32") || starts(q, "i32"))
+         return 32;
+      if (starts(q, "f16") || starts(q, "bf16") || starts(q, "i16"))
+         return 16;
+   }
+   return 0;
+}
+
+static nir_def *
+sgmat_index(struct ctx *c, LLVMValueRef v, unsigned comp)
+{
+   nir_def *d = getd(c, v);
+   if (c->failed)
+      return nir_imm_int(&c->b, 0);
+   if (comp >= d->num_components)
+      comp = d->num_components - 1;
+   return nir_u2u32(&c->b, nir_channel(&c->b, d, comp));
+}
+
+static bool
+sgmat_const_bool(LLVMValueRef v)
+{
+   return LLVMIsAConstantInt(v) && LLVMConstIntGetZExtValue(v) != 0;
+}
+
+/* element offsets (in elements) of this lane's two elements; elements_per_row 'epr',
+ * origin (x = column, y = row) */
+static void
+sgmat_offsets(struct ctx *c, LLVMValueRef epr_v, LLVMValueRef org_v, bool transpose, nir_def *off[2])
+{
+   nir_builder *b = &c->b;
+   nir_def *epr = sgmat_index(c, epr_v, 0);
+   nir_def *ox = sgmat_index(c, org_v, 0), *oy = sgmat_index(c, org_v, 1);
+   nir_def *l = sgmat_lane(b), *r = sgmat_row(b, l), *col = sgmat_col(b, l);
+   for (unsigned j = 0; j < 2; j++) {
+      nir_def *cj = nir_iadd_imm(b, col, j);
+      /* transposed: element (r, c) is the stored matrix's (c, r) */
+      nir_def *mr = transpose ? cj : r, *mc = transpose ? r : cj;
+      off[j] = nir_iadd(b, nir_imul(b, nir_iadd(b, oy, mr), epr), nir_iadd(b, ox, mc));
+   }
+}
+
+static nir_def *
+sgmat_to(nir_builder *b, nir_def *v, unsigned bits)
+{
+   if (v->bit_size == bits)
+      return v;
+   return bits == 16 ? nir_f2f16(b, v) : nir_f2f32(b, v);
+}
+
+static void
+emit_sgmat_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigned nargs)
+{
+   nir_builder *b = &c->b;
+   const char *op = name + strlen("air.simdgroup_matrix_8x8_");
+   if (!starts(name, "air.simdgroup_matrix_8x8_")) {
+      fail(c, "%s: only 8x8 SIMD-group matrices are supported", name);
+      return;
+   }
+   if (!g_keep_subgroup_ops) {
+      fail(c, "%s: SIMD-group matrices need 32-lane SIMD-groups", name);
+      return;
+   }
+   LLVMTypeRef rt = LLVMTypeOf(inst);
+   const unsigned rbits = LLVMGetTypeKind(rt) == LLVMVoidTypeKind ? 0 : result_bits(rt);
+   if (starts(op, "init_filled.") && nargs >= 1) {
+      nir_def *v = sgmat_to(b, getd(c, LLVMGetOperand(inst, 0)), rbits);
+      if (!c->failed)
+         set_def(c, inst, nir_vec2(b, v, v));
+      return;
+   }
+   if (starts(op, "init_diagonal.") && nargs >= 1) {
+      nir_def *v = sgmat_to(b, getd(c, LLVMGetOperand(inst, 0)), rbits);
+      if (c->failed)
+         return;
+      nir_def *l = sgmat_lane(b), *r = sgmat_row(b, l), *col = sgmat_col(b, l);
+      nir_def *z = nir_imm_zero(b, 1, rbits);
+      set_def(c, inst, nir_vec2(b, nir_bcsel(b, nir_ieq(b, r, col), v, z),
+                                nir_bcsel(b, nir_ieq(b, r, nir_iadd_imm(b, col, 1)), v, z)));
+      return;
+   }
+   const bool is_load = starts(op, "load."), is_store = starts(op, "store.");
+   if ((is_load && nargs >= 4) || (is_store && nargs >= 5)) {
+      const unsigned pi = is_store ? 1 : 0;
+      struct aval *p = get(c, LLVMGetOperand(inst, pi));
+      if (c->failed)
+         return;
+      if (!is_mem_ptr(p)) {
+         fail(c, "%s through a %s", name, aval_kind_name(p));
+         return;
+      }
+      unsigned mbits = sgmat_mem_bits(name);
+      const bool transpose = sgmat_const_bool(LLVMGetOperand(inst, pi + 3));
+      if (!LLVMIsAConstantInt(LLVMGetOperand(inst, pi + 3))) {
+         fail(c, "%s with a run-time transpose flag", name);
+         return;
+      }
+      nir_def *off[2];
+      sgmat_offsets(c, LLVMGetOperand(inst, pi + 1), LLVMGetOperand(inst, pi + 2), transpose, off);
+      nir_def *m = is_store ? getd(c, LLVMGetOperand(inst, 0)) : NULL;
+      if (c->failed)
+         return;
+      const unsigned vbits = is_store ? m->bit_size : rbits;
+      if (!mbits)
+         mbits = vbits;
+      const unsigned esz = mbits / 8;
+      struct aval q = *p;
+      if (!transpose) {
+         /* the two elements are next to each other */
+         q.offset = nir_iadd(b, p->offset, nir_imul_imm(b, off[0], esz));
+         if (is_store)
+            store_ptr(c, &q, sgmat_to(b, m, mbits), esz);
+         else
+            set_def(c, inst, sgmat_to(b, load_ptr(c, &q, 2, mbits, esz), rbits));
+         return;
+      }
+      nir_def *e[2];
+      for (unsigned j = 0; j < 2; j++) {
+         q.offset = nir_iadd(b, p->offset, nir_imul_imm(b, off[j], esz));
+         if (is_store)
+            store_ptr(c, &q, sgmat_to(b, nir_channel(b, m, j), mbits), esz);
+         else
+            e[j] = load_ptr(c, &q, 1, mbits, esz);
+      }
+      if (is_load)
+         set_def(c, inst, sgmat_to(b, nir_vec2(b, e[0], e[1]), rbits));
+      return;
+   }
+   const bool mac = starts(op, "multiply_accumulate.");
+   if ((mac && nargs >= 3) || (starts(op, "multiply.") && nargs >= 2)) {
+      /* D = A * B (+ C) */
+      nir_def *A = getd(c, LLVMGetOperand(inst, 0)), *B = getd(c, LLVMGetOperand(inst, 1));
+      nir_def *C = mac ? getd(c, LLVMGetOperand(inst, 2)) : NULL;
+      if (c->failed)
+         return;
+      struct sgmat_cached *ra = sgmat_gather(c, A, false);
+      nir_def *arow[4];
+      memcpy(arow, ra->v, sizeof(arow));   /* the B gather may reuse ra's cache slot */
+      struct sgmat_cached *cb = sgmat_gather(c, B, true);
+      nir_def *acc = C ? nir_f2f32(b, C) : nir_imm_zero(b, 2, 32);
+      for (unsigned k = 0; k < 8; k++) {
+         nir_def *a = nir_channel(b, arow[k / 2], k % 2);
+         acc = nir_ffma(b, nir_vec2(b, a, a), cb->v[k], acc);
+      }
+      set_def(c, inst, sgmat_to(b, acc, rbits));
+      return;
+   }
+   fail(c, "%s is not supported", name);
+}
+
 static void
 emit_call(struct ctx *c, LLVMValueRef inst)
 {
@@ -3792,6 +4049,10 @@ emit_call(struct ctx *c, LLVMValueRef inst)
          write_tex(c, inst, name, dim);
          return;
       }
+   }
+   if (starts(name, "air.simdgroup_matrix_")) {
+      emit_sgmat_call(c, inst, name, nargs);
+      return;
    }
    if (starts(name, "air.get_width_")) {
       int dim = parse_tex_dim_suffix(name + 14);
@@ -5560,7 +5821,6 @@ unresolved_calls(struct ctx *c)
 /* ---- entry ----------------------------------------------------------------- */
 
 /* see air2nir.h */
-static bool g_keep_subgroup_ops;
 void
 mf_air_keep_subgroup_ops(bool keep)
 {
@@ -5688,6 +5948,7 @@ mf_air_to_nir_linked(struct mf_device *dev, const void *bitcode, size_t size, co
    struct ctx c;
    memset(&c, 0, sizeof(c));
    memset(info, 0, sizeof(*info));
+   memset(t_sgmat, 0, sizeof(t_sgmat));   /* nir_defs of an earlier shader */
    c.vary = varyings;
    c.info = info;
    c.err = err;

@@ -165,6 +165,30 @@ static NSString *const kComputeSource = @
     "    o[4] = as_type<uint>(bc); o[5] = pf; o[6] = uint(bal); o[7] = as_type<uint>(tot); o[8] = w;\n"
     "    o[9] = uint(nsg) | uint(sg) << 8 | uint(lane) << 16;\n"
     "}\n"
+    "kernel void simd_matrix(device const float *a [[buffer(0)]], device const half *bh [[buffer(1)]],\n"
+    "                        device float *out [[buffer(2)]], threadgroup half *tb [[threadgroup(0)]],\n"
+    "                        ushort l [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],\n"
+    "                        ushort lane [[thread_index_in_simdgroup]]) {\n"
+    "    tb[l] = bh[l];\n"
+    "    tb[l + 64] = bh[l + 64];\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    device const float *as = a + sg * 128;\n"
+    "    simdgroup_float8x8 ma, mt, md, me, mc = make_filled_simdgroup_matrix<float, 8>(0.5f);\n"
+    "    simdgroup_half8x8 mb;\n"
+    "    simdgroup_load(ma, as, 16, ulong2(8, 0), false);\n"
+    "    simdgroup_load(mt, as, 16, 0, true);\n"
+    "    simdgroup_load(mb, tb + sg * 64, 8);\n"
+    "    simdgroup_multiply_accumulate(mc, ma, mb, mc);\n"
+    "    simdgroup_multiply(md, mt, mc);\n"
+    "    simdgroup_multiply(me, mc, simdgroup_float8x8(2.0f));\n"
+    "    device float *o = out + sg * 512;\n"
+    "    simdgroup_store(mc, o, 8);\n"
+    "    simdgroup_store(md, o + 64, 8);\n"
+    "    simdgroup_store(md, o + 128, 16, 0, true);\n"
+    "    simdgroup_store(me, o + 256, 8);\n"
+    "    o[320 + lane * 2] = mc.thread_elements()[0];\n"
+    "    o[321 + lane * 2] = mc.thread_elements()[1];\n"
+    "}\n"
     "kernel void uses_texture(texture2d<float, access::write> t [[texture(0)]], uint2 p [[thread_position_in_grid]]) {\n"
     "    t.write(float4(1), p);\n"
     "}\n";
@@ -557,7 +581,7 @@ int main(int argc, char **argv) {
             check(lib != nil, [NSString stringWithFormat:@"compile Metal source to AIR (%.0f ms)%s%s", libS * 1e3,
                                                          lib ? "" : ": ", lib ? "" : err.description.UTF8String]);
             NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pso = [NSMutableDictionary dictionary];
-            for (NSString *name in @[ @"vadd", @"saxpy", @"grid2d", @"group_sum", @"count_odd", @"simd_ops" ]) {
+            for (NSString *name in @[ @"vadd", @"saxpy", @"grid2d", @"group_sum", @"count_odd", @"simd_ops", @"simd_matrix" ]) {
                 id<MTLFunction> fn = [lib newFunctionWithName:name];
                 NSError *perr = nil;
                 t = now_s();
@@ -765,6 +789,63 @@ int main(int argc, char **argv) {
                     check(ran && !wrong[k], [NSString stringWithFormat:@"%s, 32-wide SIMD-groups in a 128-thread "
                                                                        @"threadgroup (%lu of %u wrong)", kWhat[k],
                                                                        (unsigned long)wrong[k], total]);
+            }
+            if (pso[@"simd_matrix"]) {
+                /* two SIMD-groups, each with its own matrices; small integers, so every result is exact */
+                id<MTLBuffer> ab = [dev newBufferWithLength:256 * 4 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bb = [dev newBufferWithLength:128 * 2 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> ob = [dev newBufferWithLength:1024 * 4 options:MTLResourceStorageModeShared];
+                float *av = ab.contents, *ov = ob.contents;
+                __fp16 *bv = bb.contents;
+                for (uint32_t i = 0; i < 256; ++i) av[i] = (float)((int)(arc4random() % 7) - 3);
+                for (uint32_t i = 0; i < 128; ++i) bv[i] = (__fp16)((int)(arc4random() % 5) - 2);
+                for (uint32_t i = 0; i < 1024; ++i) ov[i] = -1234.0f;
+                const BOOL ran = run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+                    [e setComputePipelineState:pso[@"simd_matrix"]];
+                    [e setBuffer:ab offset:0 atIndex:0];
+                    [e setBuffer:bb offset:0 atIndex:1];
+                    [e setBuffer:ob offset:0 atIndex:2];
+                    [e setThreadgroupMemoryLength:256 atIndex:0];
+                    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                });
+                static const char *const kWhat[5] = {
+                    "load (device, origin, rows of 16) x half load (threadgroup) + filled, store",
+                    "transposed load, multiply", "transposed store into rows of 16 (other columns untouched)",
+                    "multiply by a diagonal matrix", "thread_elements() layout (Apple's)"};
+                NSUInteger wrong[5] = {0};
+                for (uint32_t sg = 0; sg < 2; ++sg) {
+                    const float *A = av + sg * 128;   /* 8 rows x 16 columns */
+                    const __fp16 *B = bv + sg * 64;
+                    const float *o = ov + sg * 512;
+                    float mc[64], md[64];
+                    for (int r = 0; r < 8; ++r)
+                        for (int c = 0; c < 8; ++c) {
+                            float s = 0.5f;
+                            for (int k = 0; k < 8; ++k) s += A[r * 16 + 8 + k] * (float)B[k * 8 + c];
+                            mc[r * 8 + c] = s;
+                        }
+                    for (int r = 0; r < 8; ++r)
+                        for (int c = 0; c < 8; ++c) {
+                            float s = 0;
+                            for (int k = 0; k < 8; ++k) s += A[k * 16 + r] * mc[k * 8 + c];
+                            md[r * 8 + c] = s;
+                        }
+                    for (int i = 0; i < 64; ++i) {
+                        const int r = i / 8, c = i % 8;
+                        wrong[0] += o[i] != mc[i];
+                        wrong[1] += o[64 + i] != md[i];
+                        wrong[2] += o[128 + r * 16 + c] != md[c * 8 + r] || o[128 + r * 16 + 8 + c] != -1234.0f;
+                        wrong[3] += o[256 + i] != 2.0f * mc[i];
+                    }
+                    for (int lane = 0; lane < 32; ++lane) {
+                        const int r = ((lane >> 4) & 1) * 4 + ((lane >> 1) & 3);
+                        const int c = ((lane >> 3) & 1) * 4 + (lane & 1) * 2;
+                        wrong[4] += o[320 + lane * 2] != mc[r * 8 + c] || o[321 + lane * 2] != mc[r * 8 + c + 1];
+                    }
+                }
+                for (int k = 0; k < 5; ++k)
+                    check(ran && !wrong[k], [NSString stringWithFormat:@"simdgroup_matrix 8x8: %s (%lu wrong)",
+                                                                       kWhat[k], (unsigned long)wrong[k]]);
             }
             {
                 /* newBufferWithBytesNoCopy: odd lengths and an odd address, as llama.cpp's staging buffers */

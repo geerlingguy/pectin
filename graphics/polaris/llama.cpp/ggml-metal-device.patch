@@ -23,7 +23,7 @@
              if (dev->mtl_device) {
                  dev->mtl_queue = [dev->mtl_device newCommandQueue];
                  if (dev->mtl_queue == nil) {
-@@ -1169,6 +1185,12 @@
+@@ -1169,6 +1185,17 @@
                  dev->props.has_simdgroup_reduction |= [dev->mtl_device supportsFamily:MTLGPUFamilyMetal3_GGML];
  
                  dev->props.has_simdgroup_mm = [dev->mtl_device supportsFamily:MTLGPUFamilyApple7];
@@ -32,6 +32,11 @@
 +                // although it is not in the Apple7 or Metal3 family
 +                if (getenv("GGML_METAL_SIMDGROUP_REDUCTION") != NULL) {
 +                    dev->props.has_simdgroup_reduction = atoi(getenv("GGML_METAL_SIMDGROUP_REDUCTION")) != 0;
++                }
++
++                // GGML_METAL_SIMDGROUP_MM=1: the device has 8x8 simdgroup_matrix operations
++                if (getenv("GGML_METAL_SIMDGROUP_MM") != NULL) {
++                    dev->props.has_simdgroup_mm = atoi(getenv("GGML_METAL_SIMDGROUP_MM")) != 0;
 +                }
                  dev->props.has_unified_memory = dev->mtl_device.hasUnifiedMemory;
  

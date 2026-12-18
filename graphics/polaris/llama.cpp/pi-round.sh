@@ -7,12 +7,23 @@
 #   simple [ENV=VAL ...] llama-simple on the GPU with those variables; text and driver lines
 #   bench [MODEL]       llama-bench pp128/tg64 on the GPU
 #   pp [ENV=VAL ...]    llama-bench pp128 only, one repetition, with PECTIN_POLARIS_STATS=1
-# MODEL defaults to the Llama 3.2 1B Q8_0 file in ~/llama.cpp.
+#   ops OP [ENV=VAL ...] test-backend-ops -b MTL0 -o OP: failures and the summary
+#   llama-mm            patch ~/llama.cpp for GGML_METAL_SIMDGROUP_MM (once) and rebuild it
+# MODEL defaults to the Llama 3.2 1B Q8_0 file in ~/llama.cpp. Any argument of
+# the form NAME=VALUE is exported first (e.g. GGML_METAL_SIMDGROUP_MM=1).
 cd ~/llama.cpp || exit 1
 export GGML_METAL_DEVICE_NAME="RX 460" GGML_METAL_SIMDGROUP_REDUCTION=1 GGML_METAL_NO_RESIDENCY=1
 model=llama-3.2-1b-q8_0.gguf
 step=$1
 shift
+args=()
+for a in "$@"; do
+    case $a in
+    [A-Z]*=*) export "$a" ;;
+    *) args+=("$a") ;;
+    esac
+done
+set -- "${args[@]}"
 case $step in
 watch)
     PECTIN_POLARIS_WATCH=$1 ./build/bin/llama-eval-callback -m $model -ngl 99 -p "The capital" -n 1 > /tmp/round-watch.log 2>&1
@@ -46,6 +57,24 @@ pp)
     for kv in "$@"; do export "$kv"; done
     PECTIN_POLARIS_STATS=1 ./build/bin/llama-bench -m $model -ngl 99 -lm none -p 128 -n 0 -r 1 > /tmp/round-pp.log 2>&1
     grep -aE "^\||error|failed|PectinPolaris\]" /tmp/round-pp.log | cut -c1-300
+    ;;
+ops)
+    ./build/bin/test-backend-ops -b MTL0 -o $1 > /tmp/round-ops.log 2>&1
+    echo "exit $?"
+    grep -a "FAIL" /tmp/round-ops.log | head -20 | cut -c1-250
+    grep -aE "tests passed|Backend MTL0|OK$" /tmp/round-ops.log | tail -3 | cut -c1-200
+    echo "OK lines: $(grep -ac 'OK' /tmp/round-ops.log), FAIL lines: $(grep -ac 'FAIL' /tmp/round-ops.log)"
+    grep -a "PectinPolaris\] \|error\|Assertion" /tmp/round-ops.log | head -10 | cut -c1-300
+    ;;
+llama-mm)
+    f=ggml/src/ggml-metal/ggml-metal-device.m
+    if ! grep -q GGML_METAL_SIMDGROUP_MM $f; then
+        perl -0pi -e 's/(\n(\s*)dev->props\.has_unified_memory = )/\n$2\/\/ GGML_METAL_SIMDGROUP_MM=1: the device has 8x8 simdgroup_matrix operations\n$2if (getenv("GGML_METAL_SIMDGROUP_MM") != NULL) {\n$2    dev->props.has_simdgroup_mm = atoi(getenv("GGML_METAL_SIMDGROUP_MM")) != 0;\n$2}$1/' $f
+    fi
+    grep -c GGML_METAL_SIMDGROUP_MM $f
+    cmake --build build -j4 --target llama-simple llama-bench llama-eval-callback test-backend-ops > /tmp/round-build.log 2>&1
+    echo "build exit $?"
+    tail -3 /tmp/round-build.log
     ;;
 bench)
     [ -n "$1" ] && model=$1
