@@ -300,6 +300,44 @@ int main(int argc, char **argv) {
                 check(ran && !wrong, [NSString stringWithFormat:@"saxpy with setBytes parameters, dispatchThreadgroups "
                                                                 @"(%lu wrong)", (unsigned long)wrong]);
             }
+            if (pso[@"vadd"] && pso[@"saxpy"]) {
+                for (uint32_t i = 0; i < n; ++i) cf[i] = -1.0f;
+                struct { float alpha; uint32_t n; } p1 = {3.0f, n}, p2 = {-0.5f, n};
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+                [e setComputePipelineState:pso[@"vadd"]];
+                [e setBuffer:a offset:0 atIndex:0];
+                [e setBuffer:b offset:0 atIndex:1];
+                [e setBuffer:c offset:0 atIndex:2];
+                [e setBytes:&n length:4 atIndex:3];
+                [e dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [e setComputePipelineState:pso[@"saxpy"]];
+                [e setBuffer:a offset:0 atIndex:0];
+                [e setBuffer:c offset:0 atIndex:1];
+                [e setBytes:&p1 length:sizeof p1 atIndex:2];
+                [e dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [e setBytes:&p2 length:sizeof p2 atIndex:2];
+                [e dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [e endEncoding];
+                id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                [bl fillBuffer:b range:NSMakeRange(0, 4096) value:0];
+                [bl endEncoding];
+                const double t0 = now_s();
+                [cb commit];
+                [cb waitUntilCompleted];
+                const double dt = now_s() - t0;
+                NSUInteger wrong = 0;
+                for (uint32_t i = 0; i < n; ++i) {
+                    const float bi = (float)(n - i);
+                    const float want = -0.5f * af[i] + (3.0f * af[i] + (af[i] + bi));
+                    wrong += cf[i] != want;
+                }
+                for (uint32_t i = 0; i < 1024; ++i) wrong += bf[i] != 0.0f;
+                for (uint32_t i = 0; i < 1024; ++i) bf[i] = (float)(n - i);
+                check(cb.status == MTLCommandBufferStatusCompleted && !wrong,
+                      [NSString stringWithFormat:@"one command buffer: vadd, saxpy twice with different setBytes, then a "
+                                                 @"fill (%lu wrong, %.1f ms)", (unsigned long)wrong, dt * 1e3]);
+            }
             if (pso[@"grid2d"]) {
                 const uint32_t w = 100, h = 37;
                 id<MTLBuffer> g = [dev newBufferWithLength:128 * 48 * 4 options:MTLResourceStorageModeShared];

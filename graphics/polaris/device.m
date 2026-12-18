@@ -131,6 +131,7 @@ enum {
     PM4_NOP = 0x10,
     PM4_DISPATCH_DIRECT = 0x15,
     PM4_SURFACE_SYNC = 0x43,
+    PM4_EVENT_WRITE = 0x46,
     PM4_SET_SH_REG = 0x76,
     PM4_SET_SH_REG_START = 0x2c00,
     mmCOMPUTE_START_X = 0x2e04,
@@ -147,19 +148,18 @@ enum {
 /* Device state: one GPU per process                                         */
 /* ------------------------------------------------------------------------- */
 enum {
-    kIbOffset = 0,                /* within the client area */
+    /* Each process's own block of the client area (selector 4 ALLOC):
+     * indirect buffer, the built-in kernels, then the scratch arena that
+     * binding tables and setBytes: data of a batch are placed in. */
+    kIbOffset = 0,
     kIbBytes = 64u << 10,
     kCodeOffset = 64u << 10,
-    kScratchOffset = 128u << 10,  /* binding table, then 4 KiB of setBytes: data per slot */
-    kInlineOffset = kScratchOffset + 4096,
-    kInlineBytes = 4096,          /* Metal's limit for setBytes:length:atIndex: */
-    kHeapOffset = 256u << 10,
+    kArenaOffset = 128u << 10,
+    kArenaBytes = 1u << 20,
+    kPrivateBytes = kArenaOffset + kArenaBytes,
+    kInlineBytes = 4096, /* Metal's limit for setBytes:length:atIndex: */
     kAlign = 4096,
 };
-
-typedef struct {
-    uint64_t offset, size; /* free range, aperture offsets */
-} PolarisRange;
 
 typedef struct {
     struct paco_header h;
@@ -173,13 +173,13 @@ static struct {
     volatile uint8_t *vram;   /* aperture mapping */
     uint64_t apertureBytes;
     uint64_t vramBytes, fbMc, clientOffset, clientBytes;
+    uint64_t priv;            /* this process's block: IB, code, arena */
     char model[64];           /* the accelerator's model property */
-    os_unfair_lock heapLock;  /* free list */
-    PolarisRange *freeList;
-    uint32_t freeCount, freeCap;
+    os_unfair_lock heapLock;  /* allocated */
     uint64_t allocated;
-    os_unfair_lock gpuLock;   /* IB, scratch and submissions */
+    os_unfair_lock gpuLock;   /* the batch and submissions */
     PolarisKernel fill, copy;
+    uint64_t commitGen;       /* counts commits, for once-per-commit upload and readback */
     int ready;
 } gPol = {.heapLock = OS_UNFAIR_LOCK_INIT, .gpuLock = OS_UNFAIR_LOCK_INIT};
 
@@ -222,58 +222,29 @@ static uint64_t hash_bytes(const void *p, uint64_t n) { /* n a multiple of 8 */
     return h;
 }
 
-/* --- VRAM heap: first fit over the client area above the reserved part --- */
-static void heap_insert(uint64_t offset, uint64_t size) {
-    if (gPol.freeCount == gPol.freeCap) {
-        gPol.freeCap = gPol.freeCap ? gPol.freeCap * 2 : 64;
-        gPol.freeList = realloc(gPol.freeList, gPol.freeCap * sizeof(PolarisRange));
-    }
-    uint32_t i = 0;
-    while (i < gPol.freeCount && gPol.freeList[i].offset < offset) ++i;
-    memmove(&gPol.freeList[i + 1], &gPol.freeList[i], (gPol.freeCount - i) * sizeof(PolarisRange));
-    gPol.freeList[i] = (PolarisRange){offset, size};
-    ++gPol.freeCount;
-    /* merge with the neighbours */
-    if (i + 1 < gPol.freeCount && gPol.freeList[i].offset + gPol.freeList[i].size == gPol.freeList[i + 1].offset) {
-        gPol.freeList[i].size += gPol.freeList[i + 1].size;
-        memmove(&gPol.freeList[i + 1], &gPol.freeList[i + 2], (gPol.freeCount - i - 2) * sizeof(PolarisRange));
-        --gPol.freeCount;
-    }
-    if (i > 0 && gPol.freeList[i - 1].offset + gPol.freeList[i - 1].size == gPol.freeList[i].offset) {
-        gPol.freeList[i - 1].size += gPol.freeList[i].size;
-        memmove(&gPol.freeList[i], &gPol.freeList[i + 1], (gPol.freeCount - i - 1) * sizeof(PolarisRange));
-        --gPol.freeCount;
-    }
-}
+/* --- VRAM: the kernel allocates (PectinPolarisAccelerator ALLOC/FREE), so
+ * processes using the GPU at once get separate ranges; a process's blocks
+ * are freed when it exits. --- */
 static int heap_alloc(uint64_t size, uint64_t *offset) {
+    uint64_t out = 0;
+    uint32_t n = 1;
+    if (IOConnectCallScalarMethod(gPol.conn, 4, &size, 1, &out, &n) != KERN_SUCCESS) return 0;
+    *offset = out;
     os_unfair_lock_lock(&gPol.heapLock);
-    int ok = 0;
-    for (uint32_t i = 0; i < gPol.freeCount; ++i) {
-        if (gPol.freeList[i].size < size) continue;
-        *offset = gPol.freeList[i].offset;
-        gPol.freeList[i].offset += size;
-        gPol.freeList[i].size -= size;
-        if (!gPol.freeList[i].size) {
-            memmove(&gPol.freeList[i], &gPol.freeList[i + 1], (gPol.freeCount - i - 1) * sizeof(PolarisRange));
-            --gPol.freeCount;
-        }
-        gPol.allocated += size;
-        ok = 1;
-        break;
-    }
+    gPol.allocated += size;
     os_unfair_lock_unlock(&gPol.heapLock);
-    return ok;
+    return 1;
 }
 static void heap_free(uint64_t offset, uint64_t size) {
+    IOConnectCallScalarMethod(gPol.conn, 5, &offset, 1, NULL, NULL);
     os_unfair_lock_lock(&gPol.heapLock);
-    heap_insert(offset, size);
     gPol.allocated -= size;
     os_unfair_lock_unlock(&gPol.heapLock);
 }
 
 /* --- submission --- */
 static int gpu_submit_and_wait(const uint32_t *ib, uint32_t dwords) {
-    const uint64_t ibOffset = gPol.clientOffset + kIbOffset;
+    const uint64_t ibOffset = gPol.priv + kIbOffset;
     for (uint32_t i = 0; i < dwords; ++i) *vram32(ibOffset + 4u * i) = ib[i];
     vram_barrier();
     const uint64_t in[2] = {vram_mc(ibOffset), dwords};
@@ -295,16 +266,51 @@ static int gpu_submit_and_wait(const uint32_t *ib, uint32_t dwords) {
     return 1;
 }
 
-typedef struct {
-    uint32_t dw[256];
-    uint32_t n;
-} PolarisIb;
-static inline void ib_emit(PolarisIb *ib, uint32_t v) { ib->dw[ib->n++] = v; }
-static void ib_sh_regs(PolarisIb *ib, uint32_t reg, const uint32_t *v, uint32_t count) {
-    ib_emit(ib, pm4_compute(PM4_SET_SH_REG, count));
-    ib_emit(ib, reg - PM4_SET_SH_REG_START);
-    for (uint32_t i = 0; i < count; ++i) ib_emit(ib, v[i]);
+/* --- batches: the operations of a command buffer go into one indirect
+ * buffer, submitted when it or the arena fills up and at the end of the
+ * command buffer. Holds gpuLock. --- */
+static struct {
+    uint32_t dw[kIbBytes / 4];
+    uint32_t n, dispatches;
+    uint64_t arena; /* bytes of the arena in use */
+} gBatch;
+
+static inline void ib_emit(uint32_t v) { gBatch.dw[gBatch.n++] = v; }
+static void ib_sh_regs(uint32_t reg, const uint32_t *v, uint32_t count) {
+    ib_emit(pm4_compute(PM4_SET_SH_REG, count));
+    ib_emit(reg - PM4_SET_SH_REG_START);
+    for (uint32_t i = 0; i < count; ++i) ib_emit(v[i]);
 }
+static int batch_flush(void) {
+    int ok = 1;
+    if (gBatch.n) {
+        while (gBatch.n & 7) ib_emit(pm4_type3(PM4_NOP, 0x3fff));
+        ok = gpu_submit_and_wait(gBatch.dw, gBatch.n);
+    }
+    gBatch.n = gBatch.dispatches = 0;
+    gBatch.arena = 0;
+    return ok;
+}
+/* Room for one dispatch with arenaBytes of tables and data (each piece
+ * rounded to 256 bytes). */
+static int batch_reserve(uint64_t arenaBytes) {
+    if (gBatch.n + 64 <= kIbBytes / 4 && gBatch.arena + arenaBytes <= kArenaBytes) return 1;
+    return batch_flush();
+}
+/* Places data in the arena; returns its MC address. */
+static uint64_t arena_put(const void *data, uint32_t length) {
+    const uint64_t at = gPol.priv + kArenaOffset + gBatch.arena;
+    const uint32_t *w = (const uint32_t *)data;
+    for (uint32_t i = 0; i < length / 4; ++i) *vram32(at + 4u * i) = w[i];
+    if (length & 3) {
+        uint32_t last = 0;
+        memcpy(&last, (const uint8_t *)data + (length & ~3u), length & 3);
+        *vram32(at + (length & ~3u)) = last;
+    }
+    gBatch.arena += (length + 255u) & ~255u;
+    return vram_mc(at);
+}
+static uint64_t arena_need(uint32_t length) { return (length + 255u) & ~255u; }
 
 /* A binding table entry: VRAM (MC) address and size of the buffer at a
  * Metal [[buffer(n)]] slot. */
@@ -313,38 +319,34 @@ typedef struct {
     uint32_t size;
 } PolarisBinding;
 
-/* setBytes: data for a slot goes to that slot's place in the scratch area. */
-static PolarisBinding scratch_bytes(uint32_t slot, const void *data, uint32_t length) {
-    const uint64_t at = gPol.clientOffset + kInlineOffset + (uint64_t)slot * kInlineBytes;
-    uint32_t words[kInlineBytes / 4];
-    memset(words, 0, sizeof words);
-    memcpy(words, data, length < kInlineBytes ? length : kInlineBytes);
-    for (uint32_t i = 0; i < (length + 3) / 4; ++i) *vram32(at + 4u * i) = words[i];
-    return (PolarisBinding){vram_mc(at), length};
-}
-
-/* Dispatches groups[0..2] threadgroups of the code at codeOffset with the
- * given binding table. partial[i], if not 0, is the size of the last
- * threadgroup in dimension i (dispatchThreads: with a grid that isn't a
- * multiple of the threadgroup size). Holds gpuLock. */
-static int gpu_dispatch(uint64_t codeOffset, const struct paco_header *h, const PolarisBinding table[PACO_TABLE_SLOTS],
-                        const uint32_t groups[3], const uint32_t partial[3]) {
-    const uint64_t tableOffset = gPol.clientOffset + kScratchOffset;
+/* Adds a dispatch of groups[0..2] threadgroups of the code at codeOffset with
+ * the given binding table (batch_reserve first, with room for the table).
+ * partial[i], if not 0, is the size of the last threadgroup in dimension i
+ * (dispatchThreads: with a grid that isn't a multiple of the threadgroup
+ * size). */
+static void batch_dispatch(uint64_t codeOffset, const struct paco_header *h, const PolarisBinding table[PACO_TABLE_SLOTS],
+                           const uint32_t groups[3], const uint32_t partial[3]) {
+    uint32_t entries[PACO_TABLE_SLOTS * 4];
     for (uint32_t s = 0; s < PACO_TABLE_SLOTS; ++s) {
-        volatile uint32_t *e = vram32(tableOffset + s * PACO_TABLE_ENTRY_BYTES);
-        e[0] = (uint32_t)table[s].addr;
-        e[1] = (uint32_t)(table[s].addr >> 32);
-        e[2] = table[s].size;
-        e[3] = 0;
+        entries[4 * s] = (uint32_t)table[s].addr;
+        entries[4 * s + 1] = (uint32_t)(table[s].addr >> 32);
+        entries[4 * s + 2] = table[s].size;
+        entries[4 * s + 3] = 0;
     }
-
-    PolarisIb ib = {.n = 0};
-    ib_emit(&ib, pm4_type3(PM4_SURFACE_SYNC, 3));
-    ib_emit(&ib, COHER_ALL);
-    ib_emit(&ib, 0xffffffff);
-    ib_emit(&ib, 0);
-    ib_emit(&ib, 0x0a);
-    const uint64_t pgm = vram_mc(codeOffset), tableMc = vram_mc(tableOffset);
+    const uint64_t tableMc = arena_put(entries, sizeof entries);
+    vram_barrier();
+    if (gBatch.dispatches++) {
+        /* the previous dispatch finishes before this one starts (Metal's
+         * serial dispatch type): EVENT_WRITE CS_PARTIAL_FLUSH */
+        ib_emit(pm4_type3(PM4_EVENT_WRITE, 0));
+        ib_emit(7u | 4u << 8);
+    }
+    ib_emit(pm4_type3(PM4_SURFACE_SYNC, 3));
+    ib_emit(COHER_ALL);
+    ib_emit(0xffffffff);
+    ib_emit(0);
+    ib_emit(0x0a);
+    const uint64_t pgm = vram_mc(codeOffset);
     /* COMPUTE_NUM_THREAD_*: NUM_THREAD_FULL, NUM_THREAD_PARTIAL << 16 */
     const uint32_t start[6] = {0, 0, 0, h->local[0] | partial[0] << 16, h->local[1] | partial[1] << 16,
                                h->local[2] | partial[2] << 16};
@@ -352,19 +354,17 @@ static int gpu_dispatch(uint64_t codeOffset, const struct paco_header *h, const 
     const uint32_t rsrc[2] = {h->rsrc1, h->rsrc2};
     const uint32_t limits[6] = {0, 0xffffffff, 0xffffffff, 0, 0xffffffff, 0xffffffff};
     const uint32_t user[5] = {(uint32_t)tableMc, (uint32_t)(tableMc >> 32), groups[0], groups[1], groups[2]};
-    ib_sh_regs(&ib, mmCOMPUTE_START_X, start, 6);
-    ib_sh_regs(&ib, mmCOMPUTE_PGM_LO, pgmLo, 2);
-    ib_sh_regs(&ib, mmCOMPUTE_PGM_RSRC1, rsrc, 2);
-    ib_sh_regs(&ib, mmCOMPUTE_RESOURCE_LIMITS, limits, 6);
-    ib_sh_regs(&ib, mmCOMPUTE_USER_DATA_0, user, 5);
-    ib_emit(&ib, pm4_compute(PM4_DISPATCH_DIRECT, 3));
-    ib_emit(&ib, groups[0]);
-    ib_emit(&ib, groups[1]);
-    ib_emit(&ib, groups[2]);
+    ib_sh_regs(mmCOMPUTE_START_X, start, 6);
+    ib_sh_regs(mmCOMPUTE_PGM_LO, pgmLo, 2);
+    ib_sh_regs(mmCOMPUTE_PGM_RSRC1, rsrc, 2);
+    ib_sh_regs(mmCOMPUTE_RESOURCE_LIMITS, limits, 6);
+    ib_sh_regs(mmCOMPUTE_USER_DATA_0, user, 5);
+    ib_emit(pm4_compute(PM4_DISPATCH_DIRECT, 3));
+    ib_emit(groups[0]);
+    ib_emit(groups[1]);
+    ib_emit(groups[2]);
     /* COMPUTE_SHADER_EN, PARTIAL_TG_EN, FORCE_START_AT_000 */
-    ib_emit(&ib, 1u << 0 | (partial[0] | partial[1] | partial[2] ? 1u << 1 : 0) | 1u << 2);
-    while (ib.n & 7) ib_emit(&ib, pm4_type3(PM4_NOP, 0x3fff));
-    return gpu_submit_and_wait(ib.dw, ib.n);
+    ib_emit(1u << 0 | (partial[0] | partial[1] | partial[2] ? 1u << 1 : 0) | 1u << 2);
 }
 
 static int load_kernel(PolarisKernel *k, const uint32_t *file, size_t words, uint64_t *codeOffset) {
@@ -394,7 +394,7 @@ static int polaris_open(io_service_t service) {
     mach_vm_address_t addr = 0;
     mach_vm_size_t size = 0;
     if (IOConnectMapMemory64(gPol.conn, 0, mach_task_self(), &addr, &size, kIOMapAnywhere) != KERN_SUCCESS ||
-        info[4] + info[5] > size || info[5] < kHeapOffset + kAlign) {
+        info[4] + info[5] > size) {
         IOServiceClose(gPol.conn);
         gPol.conn = 0;
         return 0;
@@ -405,14 +405,19 @@ static int polaris_open(io_service_t service) {
     gPol.fbMc = info[3];
     gPol.clientOffset = info[4];
     gPol.clientBytes = info[5];
-    uint64_t code = gPol.clientOffset + kCodeOffset;
+    if (!heap_alloc(kPrivateBytes, &gPol.priv)) {
+        fprintf(stderr, "PectinPolaris: no VRAM for the command area (a kernel without ALLOC, or VRAM is full)\n");
+        IOServiceClose(gPol.conn);
+        gPol.conn = 0;
+        return 0;
+    }
+    uint64_t code = gPol.priv + kCodeOffset;
     if (!load_kernel(&gPol.fill, kPolarisFillPaco, sizeof kPolarisFillPaco / 4, &code) ||
         !load_kernel(&gPol.copy, kPolarisCopyPaco, sizeof kPolarisCopyPaco / 4, &code)) {
         fprintf(stderr, "PectinPolaris: built-in kernels are damaged\n");
         return 0;
     }
     vram_barrier();
-    heap_insert(gPol.clientOffset + kHeapOffset, (gPol.clientBytes - kHeapOffset) & ~(uint64_t)(kAlign - 1));
     gPol.service = service;
     IOObjectRetain(service);
     snprintf(gPol.model, sizeof gPol.model, "AMD Radeon Graphics");
@@ -442,6 +447,8 @@ static int polaris_open(io_service_t service) {
     NSUInteger _options;
     uint64_t _syncedHash; /* hash of the host copy when it last matched VRAM */
     BOOL _synced;
+    uint64_t _preparedGen, _writtenGen; /* commits that uploaded it / that the GPU wrote it in */
+    uint64_t _writtenStart, _writtenEnd;
 }
 @end
 
@@ -481,16 +488,35 @@ static int polaris_open(io_service_t service) {
 - (void)addDebugMarker:(NSString *)marker range:(NSRange)range { (void)marker; (void)range; }
 - (void)removeAllDebugMarkers { }
 
-/* Before the GPU reads or writes the buffer: VRAM gets the host copy if it
- * changed since they last matched. */
+/* Before the GPU reads or writes the buffer, once per commit: VRAM gets the
+ * host copy if it changed since they last matched. */
 - (void)prepareForGPU {
-    if (!_host) return;
+    if (!_host || _preparedGen == gPol.commitGen) return;
+    _preparedGen = gPol.commitGen;
     const uint64_t h = hash_bytes(_host, _allocLength);
     if (_synced && h == _syncedHash) return;
     vram_write(_offset, _host, _allocLength);
     vram_barrier();
     _syncedHash = h;
     _synced = YES;
+}
+/* An operation of this commit writes [start, end). */
+- (void)willWriteFrom:(uint64_t)start to:(uint64_t)end {
+    if (!_host || end <= start) return;
+    if (_writtenGen != gPol.commitGen) {
+        _writtenGen = gPol.commitGen;
+        _writtenStart = start;
+        _writtenEnd = end;
+    }
+    if (start < _writtenStart) _writtenStart = start;
+    if (end > _writtenEnd) _writtenEnd = end;
+}
+/* After the commit's last submission: the host copy reads back what it wrote. */
+- (void)finishCommit {
+    if (_writtenGen != gPol.commitGen || _writtenEnd <= _writtenStart) return;
+    const uint64_t start = _writtenStart, end = _writtenEnd;
+    _writtenEnd = _writtenStart = 0;
+    [self gpuWroteFrom:start to:end];
 }
 /* After the GPU wrote [start, end): the host copy reads it back. */
 - (void)gpuWroteFrom:(uint64_t)start to:(uint64_t)end {
@@ -777,28 +803,33 @@ static void free_dispatch(struct PolarisDispatch *d) {
     free(d);
 }
 
-/* Holds gpuLock. */
-static int run_dispatch(const PolarisOp *op) {
+/* Uploads what a dispatch reads; holds gpuLock. */
+static void prepare_dispatch(const PolarisOp *op) {
+    for (uint32_t s = 0; s < kSlots; ++s) [op->dispatch->buf[s] prepareForGPU];
+}
+/* Adds the dispatch to the batch; holds gpuLock. */
+static int record_dispatch(const PolarisOp *op) {
     static const uint32_t kNone[3] = {0, 0, 0};
     const struct PolarisDispatch *d = op->dispatch;
+    uint64_t need = arena_need(PACO_TABLE_SLOTS * PACO_TABLE_ENTRY_BYTES);
+    for (uint32_t s = 0; s < kSlots; ++s)
+        if (!d->buf[s] && d->bytes[s]) need += arena_need(d->len[s]);
+    if (!batch_reserve(need)) return 0;
     PolarisBinding table[PACO_TABLE_SLOTS];
     memset(table, 0, sizeof table);
     for (uint32_t s = 0; s < kSlots; ++s) {
         if (d->buf[s]) {
-            [d->buf[s] prepareForGPU];
             table[s] = (PolarisBinding){vram_mc(d->buf[s]->_offset + d->off[s]), (uint32_t)(d->buf[s]->_length - d->off[s])};
+            /* The kernel may write any buffer it was given: paco_header's
+             * buffer_mask has every buffer slot the kernel declares, device
+             * and constant alike. */
+            [d->buf[s] willWriteFrom:d->off[s] to:d->buf[s]->_length];
         } else if (d->bytes[s]) {
-            table[s] = scratch_bytes(s, d->bytes[s], d->len[s]);
+            table[s] = (PolarisBinding){arena_put(d->bytes[s], d->len[s]), d->len[s]};
         }
     }
-    vram_barrier();
     const uint32_t *partial = d->partial[0] | d->partial[1] | d->partial[2] ? d->partial : kNone;
-    if (!gpu_dispatch(d->variant->codeOffset, &d->variant->h, table, d->groups, partial)) return 0;
-    /* The kernel may have written any buffer it was given: paco_header's
-     * buffer_mask has every buffer slot the kernel declares, device and
-     * constant alike, so nothing tells read-only ones apart yet. */
-    for (uint32_t s = 0; s < kSlots; ++s)
-        if (d->buf[s]) [d->buf[s] gpuWroteFrom:d->off[s] to:d->buf[s]->_length];
+    batch_dispatch(d->variant->codeOffset, &d->variant->h, table, d->groups, partial);
     return 1;
 }
 
@@ -951,38 +982,54 @@ POLARIS_FORWARDING("MTLComputeCommandEncoder", "MTLCommandEncoder")
 @end
 
 
-/* Runs one operation on the GPU. Holds gpuLock. */
-static int run_op(const PolarisOp *op) {
+/* Uploads what an operation reads or writes in part. Holds gpuLock. */
+static void prepare_op(const PolarisOp *op) {
+    if (op->kind == OpDispatch) {
+        prepare_dispatch(op);
+        return;
+    }
+    [op->src prepareForGPU];
+    [op->dst prepareForGPU];
+}
+
+/* Adds one operation to the batch. Holds gpuLock. */
+static int record_op(const PolarisOp *op) {
     static const uint32_t kFull[3] = {0, 0, 0};
+    if (op->kind == OpDispatch) return record_dispatch(op);
     PolarisBinding table[PACO_TABLE_SLOTS];
     memset(table, 0, sizeof table);
-    if (op->kind == OpDispatch) return run_dispatch(op);
+    if (!batch_reserve(arena_need(PACO_TABLE_SLOTS * PACO_TABLE_ENTRY_BYTES) + arena_need(32))) return 0;
     if (op->kind == OpFill) {
-        [op->dst prepareForGPU];
         const uint64_t start = op->dst->_offset + op->dstOffset, word = start & ~3ull;
         const uint32_t first = (uint32_t)(start & 3);
         const uint64_t threads = (first + op->length + 3) / 4, local = gPol.fill.h.local[0];
         const uint32_t params[4] = {first, (uint32_t)op->length, op->value * 0x01010101u, 0};
         table[0] = (PolarisBinding){vram_mc(word), (uint32_t)(op->dst->_allocLength - (word - op->dst->_offset))};
-        table[1] = scratch_bytes(1, params, sizeof params);
+        table[1] = (PolarisBinding){arena_put(params, sizeof params), sizeof params};
         const uint32_t groups[3] = {(uint32_t)((threads + local - 1) / local), 1, 1};
-        if (!gpu_dispatch(gPol.fill.codeOffset, &gPol.fill.h, table, groups, kFull)) return 0;
-        [op->dst gpuWroteFrom:op->dstOffset to:op->dstOffset + op->length];
-        return 1;
+        batch_dispatch(gPol.fill.codeOffset, &gPol.fill.h, table, groups, kFull);
+    } else {
+        const uint64_t d = op->dst->_offset + op->dstOffset, s = op->src->_offset + op->srcOffset;
+        const uint64_t dw = d & ~3ull, sw = s & ~3ull;
+        const uint32_t threadsPerRow = (uint32_t)(((d & 3) + op->length + 3) / 4), local = gPol.copy.h.local[0];
+        const uint32_t params[8] = {(uint32_t)(d & 3), (uint32_t)(s & 3), (uint32_t)op->length, 1, 0, 0, threadsPerRow, 0};
+        table[0] = (PolarisBinding){vram_mc(dw), (uint32_t)(op->dst->_allocLength - (dw - op->dst->_offset))};
+        table[1] = (PolarisBinding){vram_mc(sw), (uint32_t)(op->src->_allocLength - (sw - op->src->_offset))};
+        table[2] = (PolarisBinding){arena_put(params, sizeof params), sizeof params};
+        const uint32_t groups[3] = {(threadsPerRow + local - 1) / local, 1, 1};
+        batch_dispatch(gPol.copy.codeOffset, &gPol.copy.h, table, groups, kFull);
     }
-    [op->src prepareForGPU];
-    [op->dst prepareForGPU];
-    const uint64_t d = op->dst->_offset + op->dstOffset, s = op->src->_offset + op->srcOffset;
-    const uint64_t dw = d & ~3ull, sw = s & ~3ull;
-    const uint32_t threadsPerRow = (uint32_t)(((d & 3) + op->length + 3) / 4), local = gPol.copy.h.local[0];
-    const uint32_t params[8] = {(uint32_t)(d & 3), (uint32_t)(s & 3), (uint32_t)op->length, 1, 0, 0, threadsPerRow, 0};
-    table[0] = (PolarisBinding){vram_mc(dw), (uint32_t)(op->dst->_allocLength - (dw - op->dst->_offset))};
-    table[1] = (PolarisBinding){vram_mc(sw), (uint32_t)(op->src->_allocLength - (sw - op->src->_offset))};
-    table[2] = scratch_bytes(2, params, sizeof params);
-    const uint32_t groups[3] = {(threadsPerRow + local - 1) / local, 1, 1};
-    if (!gpu_dispatch(gPol.copy.codeOffset, &gPol.copy.h, table, groups, kFull)) return 0;
-    [op->dst gpuWroteFrom:op->dstOffset to:op->dstOffset + op->length];
+    [op->dst willWriteFrom:op->dstOffset to:op->dstOffset + op->length];
     return 1;
+}
+
+/* Reads back what the commit wrote. Holds gpuLock. */
+static void finish_op(const PolarisOp *op) {
+    if (op->kind == OpDispatch) {
+        for (uint32_t s = 0; s < kSlots; ++s) [op->dispatch->buf[s] finishCommit];
+        return;
+    }
+    [op->dst finishCommit];
 }
 
 @implementation PectinPolarisCommandBuffer
@@ -1074,8 +1121,20 @@ static int run_op(const PolarisOp *op) {
     _status = MTLCommandBufferStatusScheduled;
     for (id h in _scheduledHandlers) call_block1(h, self);
     _gpuStart = host_seconds();
+    /* Upload once, record every operation (one submission, or more when the
+     * indirect buffer or the arena fills), wait, then read back once. */
+    ++gPol.commitGen;
     int ok = !_encodeFailed;
-    for (uint32_t i = 0; i < _opCount && ok; ++i) ok = run_op(&_ops[i]);
+    for (uint32_t i = 0; i < _opCount && ok; ++i) prepare_op(&_ops[i]);
+    vram_barrier();
+    for (uint32_t i = 0; i < _opCount && ok; ++i) ok = record_op(&_ops[i]);
+    if (ok) {
+        ok = batch_flush();
+    } else {
+        gBatch.n = gBatch.dispatches = 0;
+        gBatch.arena = 0;
+    }
+    for (uint32_t i = 0; i < _opCount && ok; ++i) finish_op(&_ops[i]);
     _gpuEnd = host_seconds();
     os_unfair_lock_unlock(&gPol.gpuLock);
     if (!ok) {
@@ -1196,10 +1255,10 @@ POLARIS_FORWARDING("MTLCompiler")
 - (uint64_t)peerGroupID { return 0; }
 - (uint32_t)peerCount { return 0; }
 - (uint32_t)peerIndex { return 0; }
-- (uint64_t)recommendedMaxWorkingSetSize { return gPol.clientBytes - kHeapOffset; }
+- (uint64_t)recommendedMaxWorkingSetSize { return gPol.clientBytes - kPrivateBytes; }
 - (uint64_t)dedicatedMemorySize { return gPol.vramBytes; }
 - (NSUInteger)currentAllocatedSize { return (NSUInteger)gPol.allocated; }
-- (NSUInteger)maxBufferLength { return (NSUInteger)(gPol.clientBytes - kHeapOffset); }
+- (NSUInteger)maxBufferLength { return (NSUInteger)(gPol.clientBytes - kPrivateBytes); }
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 1024); }
 - (NSUInteger)maxThreadgroupMemoryLength { return kMaxLds; }
 - (BOOL)supportsFamily:(MTLGPUFamily)family { return family == MTLGPUFamilyCommon1; }

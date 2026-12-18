@@ -19,6 +19,13 @@ constexpr IOReturn kIOReturnTimeout = static_cast<IOReturn>(0xe00002d6U); // IOR
 constexpr unsigned kSvcBytes = 0x400, kClientBytes = 0x200;
 constexpr unsigned kClientRoot = 0x1f8; // after the IOUserClient fields
 
+// A VRAM range a client allocated (aperture offsets), kept sorted by offset.
+struct Block {
+    uint64_t offset, size;
+    const void *owner; // the user client
+};
+constexpr unsigned kMaxBlocks = 1024;
+
 struct Accel {
     CustomMetaClass svc, client;
     uint64_t *svcMethods, *clientMethods;
@@ -29,6 +36,8 @@ struct Accel {
     uint64_t ringOffset, fenceOffset;
     uint32_t vramMiB, ringMask, wptr, seq;
     bool ready;
+    uint32_t blockCount;
+    Block *blocks; // kMaxBlocks
 };
 // The kext's RW section is full: state lives on the heap, reached through
 // the cloned method tables' unused type slot.
@@ -54,7 +63,32 @@ void client_dtor_d0(void *self) {
     client_dtor_d1(self);
     kpi_IOFreeData(self, kClientBytes);
 }
+// First fit in the client area; 64 KiB granules.
+IOReturn alloc(Accel *a, const void *client, uint64_t bytes, uint64_t *offset) {
+    const uint64_t size = (bytes + 0xffff) & ~uint64_t(0xffff);
+    if (!bytes || size > a->clientBytes || a->blockCount == kMaxBlocks) return kIOReturnNoMemory;
+    uint64_t at = a->clientOffset;
+    unsigned i = 0;
+    for (; i < a->blockCount && a->blocks[i].offset - at < size; ++i) at = a->blocks[i].offset + a->blocks[i].size;
+    if (i == a->blockCount && a->clientOffset + a->clientBytes - at < size) return kIOReturnNoMemory;
+    for (unsigned j = a->blockCount++; j > i; --j) a->blocks[j] = a->blocks[j - 1];
+    a->blocks[i] = {at, size, client};
+    *offset = at;
+    return kIOReturnSuccess;
+}
+// Frees the client's block at offset, or with all, every block it holds.
+void release(Accel *a, const void *client, uint64_t offset, bool all) {
+    unsigned kept = 0;
+    for (unsigned i = 0; i < a->blockCount; ++i)
+        if (a->blocks[i].owner != client || (!all && a->blocks[i].offset != offset)) a->blocks[kept++] = a->blocks[i];
+    a->blockCount = kept;
+}
+
 IOReturn client_close(void *self) {
+    Accel *a = owner(self);
+    kpi_IOLockLock(a->lock);
+    release(a, self, 0, true);
+    kpi_IOLockUnlock(a->lock);
     kpi_IOService_terminate(static_cast<IOService *>(self), 0);
     return kIOReturnSuccess;
 }
@@ -88,6 +122,7 @@ IOReturn handoff(Accel *a, const uint64_t *in) {
     a->fbMc = in[5];
     a->clientOffset = in[6];
     a->clientBytes = in[7];
+    a->blockCount = 0; // a new GPU start: earlier allocations are gone
     a->ready = true;
     return kIOReturnSuccess;
 }
@@ -133,8 +168,8 @@ IOReturn wait(Accel *a, uint32_t seq, uint64_t timeoutUs, uint64_t *last) {
 IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *,
                        OSObject *, void *) {
     Accel *a = owner(self);
-    static constexpr uint8_t kIn[] = {0, 2, 2, 8}, kOut[] = {7, 1, 1, 0};
-    if (!args || selector > 3 || args->scalarInputCount < kIn[selector] ||
+    static constexpr uint8_t kIn[] = {0, 2, 2, 8, 1, 1}, kOut[] = {7, 1, 1, 0, 1, 0};
+    if (!args || selector > 5 || args->scalarInputCount < kIn[selector] ||
         (kOut[selector] && (!args->scalarOutput || args->scalarOutputCount < kOut[selector])))
         return kIOReturnBadArgument;
     const uint64_t *in = args->scalarInput;
@@ -151,6 +186,10 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
         for (unsigned i = 0; i < 7; ++i) out[i] = info[i];
     } else if (selector == 1) {
         r = submit(a, in[0], in[1], out);
+    } else if (selector == 4) {
+        r = alloc(a, self, in[0], out);
+    } else if (selector == 5) {
+        release(a, self, in[0], false);
     } else {
         r = handoff(a, in);
     }
@@ -240,10 +279,11 @@ void publish(IOService *nub, uint64_t vramCpu, uint64_t vramBytes, uint64_t regs
     const bool gpu = !kpi_OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily") &&
                      *reinterpret_cast<const volatile uint64_t *>(&kpi_gMetaClass_IOGPU);
     a->lock = kpi_IOLockAlloc();
+    a->blocks = static_cast<Block *>(kpi_IOMallocData(kMaxBlocks * sizeof(Block)));
     a->vramCpu = vramCpu;
     a->vramBytes = vramBytes;
     a->vramMiB = vramMiB;
-    if (!a->lock || !a->regs.map(regsCpu, regsBytes) || !prepare(a, gpu)) {
+    if (!a->lock || !a->blocks || !a->regs.map(regsCpu, regsBytes) || !prepare(a, gpu)) {
         klog("[pectin:pci] PectinPolarisAccelerator not published\n");
         return;
     }
