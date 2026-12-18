@@ -970,6 +970,7 @@ void usage() {
             "       sudo pectin-amdgpu play FILE|- [--size WxH] [--fps N] [--gray]\n"
             "       sudo pectin-amdgpu desktop [--fps N] [--left]   (macOS: extend the desktop onto the card)\n"
             "       sudo pectin-amdgpu gfx-status | gfx-test [--fw DIR] [--chip NAME]\n"
+            "       sudo pectin-amdgpu run-kernel FILE.paco [--check fill-buffer] [--fw DIR] [--chip NAME]\n"
             "       pectin-amdgpu --rom FILE info\n"
             "options:\n"
             "  --connector N   connector index from 'info' (default: first with a monitor, else 0)\n"
@@ -980,6 +981,7 @@ void usage() {
             "  --fw DIR        linux-firmware amdgpu files for gfx-test (default ./firmware)\n"
             "  --chip NAME     firmware name prefix (default polaris11)\n"
             "  --direct        gfx-test: write microcode through the CP ports instead of the SMU\n"
+            "  --check NAME    run-kernel: which kernel's results to check (default fill-buffer)\n"
             "play (after modeset) shows raw frames, 1 bit per pixel MSB first by default:\n"
             "  ffmpeg -i in.mp4 -vf scale=480:360 -pix_fmt monob -f rawvideo out.raw\n"
             "  --size WxH      frame size (default 480x360)\n"
@@ -992,7 +994,7 @@ void usage() {
 
 int main(int argc, char **argv) {
     const char *romPath = nullptr, *modeName = "edid", *command = nullptr;
-    const char *fwDir = "firmware", *chip = "polaris11";
+    const char *fwDir = "firmware", *chip = "polaris11", *check = "fill-buffer";
     bool directLoad = false;
     int connectorIndex = -1;
     bool hdmi = false, left = false;
@@ -1006,6 +1008,7 @@ int main(int argc, char **argv) {
         else if (a == "--fw" && i + 1 < argc) fwDir = argv[++i];
         else if (a == "--chip" && i + 1 < argc) chip = argv[++i];
         else if (a == "--direct") directLoad = true;
+        else if (a == "--check" && i + 1 < argc) check = argv[++i];
         else if (a == "--left") left = true;
         else if (a == "-v") verbose = g_atom_trace = true;
         else if (a == "--size" && i + 1 < argc) {
@@ -1021,9 +1024,9 @@ int main(int argc, char **argv) {
     if (!command) usage();
     const std::string cmd = command;
     if (cmd != "info" && cmd != "modeset" && cmd != "pattern" && cmd != "off" && cmd != "play" &&
-        cmd != "desktop" && cmd != "gfx-status" && cmd != "gfx-test")
+        cmd != "desktop" && cmd != "gfx-status" && cmd != "gfx-test" && cmd != "run-kernel")
         usage();
-    if ((cmd == "play") != (video.path != nullptr)) usage();
+    if ((cmd == "play" || cmd == "run-kernel") != (video.path != nullptr)) usage();
 
     Device dev;
     if (romPath) {
@@ -1042,11 +1045,12 @@ int main(int argc, char **argv) {
         if (!memsize || memsize == 0xffffffffu) die("the GPU is not posted; boot a kernel with AtomBIOS post support");
     }
 
-    if (cmd == "gfx-status" || cmd == "gfx-test") {
+    if (cmd == "gfx-status" || cmd == "gfx-test" || cmd == "run-kernel") {
         const pectin::amdgpu::Bus bus{&dev, card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId, dev.revision};
         int r = 0;
         if (cmd == "gfx-status") pectin::amdgpu::gfx_status(bus);
-        else r = pectin::amdgpu::gfx_ring_test(bus, fwDir, chip, directLoad);
+        else if (cmd == "gfx-test") r = pectin::amdgpu::gfx_ring_test(bus, fwDir, chip, directLoad);
+        else r = pectin::amdgpu::gfx_run_kernel(bus, fwDir, chip, directLoad, video.path, check);
         atom::destroy(ctx);
         return r;
     }

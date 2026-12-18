@@ -31,6 +31,7 @@
  *  - Completion is polled; no interrupts.
  */
 #include "gfx8.hpp"
+#include "paco.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -950,29 +951,18 @@ bool init_layout(Gpu &g) {
 }
 
 
-} // namespace
-
-void gfx_status(const Bus &bus) {
-    Gpu g{bus};
-    if (!init_layout(g)) return;
-    printf("Memory controller:\n");
-    dump_mc(g);
-    printf("Graphics engine:\n");
-    dump_cp(g);
-    printf("SMC (PCI %04x rev %02x):\n", bus.deviceId, bus.revision);
-    dump_smc(g);
-}
-
-int gfx_ring_test(const Bus &bus, const char *fwDir, const char *chip, bool direct) {
-    Gpu g{bus};
-    if (!init_layout(g)) return 1;
+// Loads the microcode (through the SMU unless `direct`) and starts the GFX
+// ring in VRAM; shared by gfx-test and run-kernel.
+bool bring_up(Gpu &g, Ring &ring, const char *fwDir, const char *chip, bool direct) {
+    const Bus &bus = g.bus;
+    if (!init_layout(g)) return false;
 
     printf("Firmware from %s:\n", fwDir);
     Firmware rlc, pfp, ce, me, mec;
     if (!load_firmware(fwDir, chip, "rlc", rlc) || !load_firmware(fwDir, chip, "pfp", pfp) ||
         !load_firmware(fwDir, chip, "ce", ce) || !load_firmware(fwDir, chip, "me", me))
-        return 1;
-    if (!direct && !load_firmware(fwDir, chip, "mec", mec)) return 1;
+        return false;
+    if (!direct && !load_firmware(fwDir, chip, "mec", mec)) return false;
 
     printf("Before:\n");
     dump_mc(g);
@@ -988,7 +978,7 @@ int gfx_ring_test(const Bus &bus, const char *fwDir, const char *chip, bool dire
     g.invalidate();
     if (*g.cpu(kWritebackOffset + kFenceSlot) != 0x12345678) {
         fprintf(stderr, "VRAM read-back through the BAR failed\n");
-        return 1;
+        return false;
     }
 
     printf("Programming the memory controller (VMID 0, no page table)\n");
@@ -1014,13 +1004,13 @@ int gfx_ring_test(const Bus &bus, const char *fwDir, const char *chip, bool dire
         printf("Starting the SMC\n");
         if (!start_smc(g, fwDir, chip)) {
             dump_smc(g);
-            return 1;
+            return false;
         }
         printf("Asking the SMU to load RLC, CE, PFP, ME and MEC microcode from VRAM\n");
         if (!smu_load_ucode(g, rlc, ce, pfp, me, mec)) {
             dump_smc(g);
             dump_cp(g);
-            return 1;
+            return false;
         }
         printf("Restarting the RLC on the loaded microcode\n");
         rlc_resume(g, nullptr);
@@ -1032,7 +1022,6 @@ int gfx_ring_test(const Bus &bus, const char *fwDir, const char *chip, bool dire
     dump_cus(g);
 
     printf("Starting the GFX ring\n");
-    Ring ring{g};
     cp_gfx_resume(g, ring);
     uint32_t got = 0;
     const bool started = poll([&] { return g.rd(mmCP_RB0_RPTR); }, ring.wptr & Ring::kMask, got);
@@ -1040,8 +1029,30 @@ int gfx_ring_test(const Bus &bus, const char *fwDir, const char *chip, bool dire
            ring.wptr & Ring::kMask);
     if (!started) {
         dump_cp(g);
-        return 1;
+        return false;
     }
+
+    return true;
+}
+
+} // namespace
+
+void gfx_status(const Bus &bus) {
+    Gpu g{bus};
+    if (!init_layout(g)) return;
+    printf("Memory controller:\n");
+    dump_mc(g);
+    printf("Graphics engine:\n");
+    dump_cp(g);
+    printf("SMC (PCI %04x rev %02x):\n", bus.deviceId, bus.revision);
+    dump_smc(g);
+}
+
+int gfx_ring_test(const Bus &bus, const char *fwDir, const char *chip, bool direct) {
+    Gpu g{bus};
+    Ring ring{g};
+    if (!bring_up(g, ring, fwDir, chip, direct)) return 1;
+    uint32_t got = 0;
 
     int failures = 0;
 
@@ -1202,6 +1213,173 @@ int gfx_ring_test(const Bus &bus, const char *fwDir, const char *chip, bool dire
            grbm & (GRBM_STATUS__GUI_ACTIVE | GRBM_STATUS__CP_BUSY) ? "still busy" : "idle");
     printf(failures ? "%d test(s) failed\n" : "All tests passed: the command processor runs packets and shaders.\n",
            failures);
+    return failures ? 1 : 0;
+}
+
+// ---------------------------------------------------------------------------
+// run-kernel: a kernel compiled by pectin-aco (paco.h), dispatched on the GFX
+// ring with a binding table and buffers in the work area.
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr uint64_t kTableOffset = 192u << 10;   // binding table (PACO_TABLE_SLOTS x 16 bytes)
+constexpr uint64_t kParamOffset = kTableOffset + 4096; // small constant buffers
+constexpr uint64_t kBufferOffset = kOutputOffset;      // kernel buffers, up to the TOC
+constexpr uint64_t kBufferSpace = kTocOffset - kBufferOffset;
+
+struct Kernel {
+    paco_header h{};
+    std::vector<uint32_t> code;
+};
+
+bool load_paco(const char *path, Kernel &k) {
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "%s: %s\n", path, strerror(errno));
+        return false;
+    }
+    bool ok = fread(&k.h, sizeof k.h, 1, f) == 1 && k.h.magic == PACO_MAGIC && k.h.version == PACO_VERSION &&
+              k.h.code_dw > 0 && k.h.code_dw <= (kOutputOffset - kShaderOffset) / 4;
+    if (ok) {
+        k.code.resize(k.h.code_dw);
+        ok = fread(k.code.data(), 4, k.code.size(), f) == k.code.size();
+    }
+    fclose(f);
+    if (!ok) fprintf(stderr, "%s: not a pectin-aco kernel (version %u)\n", path, PACO_VERSION);
+    else if (k.h.user_sgprs != PACO_USER_SGPRS || k.h.scratch_bytes_per_wave || k.h.lds_bytes > 32768) {
+        fprintf(stderr, "%s: needs scratch, more threadgroup memory or another ABI than run-kernel provides\n", path);
+        ok = false;
+    }
+    return ok;
+}
+
+struct Runner {
+    Gpu &g;
+    Ring &ring;
+    const Kernel &k;
+    uint32_t seq = 0x7E570000;
+
+    void bind(uint32_t slot, uint64_t offset, uint32_t size) const {
+        const uint64_t a = g.mc(offset);
+        volatile uint32_t *e = g.cpu(kTableOffset + slot * PACO_TABLE_ENTRY_BYTES);
+        e[0] = uint32_t(a);
+        e[1] = uint32_t(a >> 32);
+        e[2] = size;
+        e[3] = 0;
+    }
+
+    // Dispatches `threads` threads in x (rounded up to whole threadgroups) and
+    // waits for the end-of-pipe fence.
+    bool dispatch(uint32_t threads) {
+        const uint32_t groups = (threads + k.h.local[0] - 1) / k.h.local[0];
+        g.publish();
+        const uint64_t pgm = g.mc(kShaderOffset), table = g.mc(kTableOffset);
+        ring.emit(packet3(PACKET3_ACQUIRE_MEM, 5));
+        ring.emit(COHER_SH_ICACHE_ACTION_ENA | COHER_SH_KCACHE_ACTION_ENA | COHER_TC_ACTION_ENA | COHER_TCL1_ACTION_ENA);
+        ring.emit(0xffffffff);
+        ring.emit(0xff);
+        ring.emit(0);
+        ring.emit(0);
+        ring.emit(0x0a);
+        set_sh_regs(ring, mmCOMPUTE_START_X, {0, 0, 0, k.h.local[0], k.h.local[1], k.h.local[2]});
+        set_sh_regs(ring, mmCOMPUTE_PGM_LO, {uint32_t(pgm >> 8), uint32_t(pgm >> 40) & 0xff});
+        set_sh_regs(ring, mmCOMPUTE_PGM_RSRC1, {k.h.rsrc1, k.h.rsrc2});
+        set_sh_regs(ring, mmCOMPUTE_RESOURCE_LIMITS, {0, 0xffffffff, 0xffffffff, 0, 0xffffffff, 0xffffffff});
+        set_sh_regs(ring, mmCOMPUTE_USER_DATA_0, {uint32_t(table), uint32_t(table >> 32), groups, 1, 1});
+        ring.emit(packet3_compute(PACKET3_DISPATCH_DIRECT, 3));
+        ring.emit(groups);
+        ring.emit(1);
+        ring.emit(1);
+        ring.emit(1u << 0 | 1u << 2); // COMPUTE_SHADER_EN, FORCE_START_AT_000
+        const uint64_t fence = g.mc(kWritebackOffset + kFenceSlot);
+        emit_fence(ring, fence, ++seq);
+        ring.commit();
+        uint32_t got = 0;
+        const bool ok = poll(
+            [&] {
+                g.invalidate();
+                return *g.cpu(kWritebackOffset + kFenceSlot);
+            },
+            seq, got, 1000000);
+        if (!ok) printf("  fence timed out (0x%08x); GRBM_STATUS 0x%08x\n", got, g.rd(mmGRBM_STATUS));
+        g.invalidate();
+        return ok;
+    }
+};
+
+uint8_t vram_byte(const Gpu &g, uint64_t off) { return uint8_t(*g.cpu(off & ~3ull) >> (8 * (off & 3))); }
+
+// pectin_fill_buffer (graphics/compiler/mfcs_fill_buffer.metal): buffer 0 is
+// bound at the word holding the range's first byte, buffer 1 = uint4 {byte
+// offset in that word, length, value in all four bytes}. One thread per word.
+int check_fill_buffer(Runner &r) {
+    struct Case {
+        uint32_t word, first, length;
+        uint8_t value;
+    };
+    static const Case cases[] = {
+        {0, 0, 4096, 0xa5}, {1, 1, 13, 0x3c}, {10, 3, 1, 0xe7}, {3, 2, 1000, 0x81},
+        {0, 0, 2, 0x42},    {7, 1, 2, 0x99},  {0, 0, 65536, 0x5e}, {100, 3, 40000, 0x17},
+    };
+    constexpr uint32_t kSpan = 128u << 10; // bytes checked around each range
+    int failures = 0;
+    for (const Case &c : cases) {
+        for (uint32_t i = 0; i < kSpan; i += 4) {
+            uint32_t w = 0;
+            for (uint32_t b = 0; b < 4; ++b) w |= uint32_t(uint8_t((i + b) * 7 + 3)) << (8 * b);
+            *r.g.cpu(kBufferOffset + i) = w;
+        }
+        volatile uint32_t *p = r.g.cpu(kParamOffset);
+        p[0] = c.first;
+        p[1] = c.length;
+        p[2] = c.value * 0x01010101u;
+        p[3] = 0;
+        r.bind(0, kBufferOffset + 4u * c.word, kSpan - 4u * c.word);
+        r.bind(1, kParamOffset, 16);
+        const uint32_t threads = (c.first + c.length + 3) / 4;
+        const bool ran = r.dispatch(threads);
+        const uint64_t lo = 4ull * c.word + c.first, hi = lo + c.length;
+        uint32_t wrong = 0;
+        uint64_t firstBad = 0;
+        for (uint64_t i = 0; i < kSpan; ++i) {
+            const uint8_t want = i >= lo && i < hi ? c.value : uint8_t(i * 7 + 3);
+            if (vram_byte(r.g, kBufferOffset + i) != want && !wrong++) firstBad = i;
+        }
+        const bool pass = ran && !wrong;
+        printf("  fill bytes [%llu, %llu) with 0x%02x: %u threads, %s", (unsigned long long)lo,
+               (unsigned long long)hi, c.value, threads, pass ? "PASS" : "FAIL");
+        if (wrong)
+            printf(" (%u wrong bytes, first at %llu = 0x%02x)", wrong, (unsigned long long)firstBad,
+                   vram_byte(r.g, kBufferOffset + firstBad));
+        printf("\n");
+        failures += !pass;
+    }
+    return failures;
+}
+
+} // namespace
+
+int gfx_run_kernel(const Bus &bus, const char *fwDir, const char *chip, bool direct, const char *path,
+                   const char *check) {
+    if (strcmp(check, "fill-buffer") != 0) {
+        fprintf(stderr, "unknown check %s (have: fill-buffer)\n", check);
+        return 2;
+    }
+    Kernel k;
+    if (!load_paco(path, k)) return 1;
+    static_assert(kBufferOffset + (128u << 10) <= kTocOffset, "buffers overlap the SMU table");
+    static_assert(kBufferSpace >= (128u << 10));
+    printf("%s: %u dwords, threadgroup %ux%ux%u, buffers 0x%x, RSRC1 0x%08x RSRC2 0x%08x\n", path, k.h.code_dw,
+           k.h.local[0], k.h.local[1], k.h.local[2], k.h.buffer_mask, k.h.rsrc1, k.h.rsrc2);
+    Gpu g{bus};
+    Ring ring{g};
+    if (!bring_up(g, ring, fwDir, chip, direct)) return 1;
+    for (uint32_t i = 0; i < k.h.code_dw; ++i) *g.cpu(kShaderOffset + 4u * i) = k.code[i];
+    for (uint32_t i = 0; i < PACO_TABLE_SLOTS * PACO_TABLE_ENTRY_BYTES / 4; ++i) *g.cpu(kTableOffset + 4u * i) = 0;
+    Runner r{g, ring, k};
+    printf("Running %s checks:\n", check);
+    const int failures = check_fill_buffer(r);
+    printf(failures ? "%d check(s) failed\n" : "All checks passed: the Metal kernel ran on the GPU.\n", failures);
     return failures ? 1 : 0;
 }
 

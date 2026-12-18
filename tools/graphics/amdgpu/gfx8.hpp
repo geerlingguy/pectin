@@ -27,4 +27,11 @@ void gfx_status(const Bus &bus);
 // fw_load_type=0). Returns 0 when every test passes.
 int gfx_ring_test(const Bus &bus, const char *fwDir, const char *chip, bool direct);
 
+// Brings the GFX ring up as gfx_ring_test does, then runs a kernel compiled by
+// pectin-aco (`path`, a PACO file) and checks its results. `check` names the
+// kernel's checks; "fill-buffer" runs Pectin's pectin_fill_buffer kernel over
+// several byte ranges and compares every byte. Returns 0 when all pass.
+int gfx_run_kernel(const Bus &bus, const char *fwDir, const char *chip, bool direct, const char *path,
+                   const char *check);
+
 } // namespace pectin::amdgpu
