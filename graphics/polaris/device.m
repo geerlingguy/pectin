@@ -389,12 +389,23 @@ static int gpu_submit_and_wait(const uint32_t *ib, uint32_t dwords) {
         polaris_log("SUBMIT failed: 0x%x", kr);
         return 0;
     }
-    const uint64_t w[2] = {fence, 2000000};
+    /* One submission can hold a whole command buffer: a 3B model's 512-token
+     * prompt batch runs for several seconds, so the default wait is 60 s
+     * (PECTIN_POLARIS_WAIT_S overrides it). */
+    static uint64_t waitUs;
+    if (!waitUs) {
+        const char *e = getenv("PECTIN_POLARIS_WAIT_S");
+        const long s = e ? strtol(e, NULL, 10) : 0;
+        waitUs = (s > 0 ? (uint64_t)s : 60) * 1000000ull;
+    }
+    const uint64_t w[2] = {fence, waitUs};
     uint64_t last = 0;
     n = 1;
+    const CFTimeInterval t0 = CFAbsoluteTimeGetCurrent();
     kr = IOConnectCallScalarMethod(gPol.conn, 2, w, 2, &last, &n);
     if (kr != KERN_SUCCESS) {
-        polaris_log("WAIT for fence %llu failed: 0x%x", (unsigned long long)fence, kr);
+        fprintf(stderr, "[PectinPolaris] WAIT for fence %llu failed after %.1f s: 0x%x (%u dwords)\n",
+                (unsigned long long)fence, CFAbsoluteTimeGetCurrent() - t0, kr, dwords);
         return 0;
     }
     return 1;
