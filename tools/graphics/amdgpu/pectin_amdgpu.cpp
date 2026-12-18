@@ -22,6 +22,7 @@
 #include "atom_bios.hpp"
 #include "desktop_mac.hpp"
 #include "gfx8.hpp"
+#include "pm/pectin_pm.h"
 
 #include <cerrno>
 #include <csignal>
@@ -183,7 +184,7 @@ struct Device {
     volatile uint8_t *vram = nullptr;
     uint64_t vramSize = 0;
     std::vector<uint8_t> rom;
-    uint16_t deviceId = 0;
+    uint16_t deviceId = 0, subsystemVendor = 0, subsystemId = 0;
     uint8_t revision = 0;
     bool offline = false; // --rom: no hardware, registers read as zero
 
@@ -261,6 +262,8 @@ void open_hardware(Device &dev) {
     };
     dev.deviceId = uint16_t(pci_id(CFSTR("device-id")));
     dev.revision = uint8_t(pci_id(CFSTR("revision-id")));
+    dev.subsystemVendor = uint16_t(pci_id(CFSTR("subsystem-vendor-id")));
+    dev.subsystemId = uint16_t(pci_id(CFSTR("subsystem-id")));
 
     int regsBar = -1, vramBar = -1;
     uint64_t vramSize = 0;
@@ -1056,6 +1059,11 @@ int set_clocks(atom::Context *ctx, const pectin::amdgpu::Bus &bus, uint32_t sclk
     show_clocks(ctx, bus, "Before");
     int r = 0;
     if (fanPct >= 0) r |= pectin::amdgpu::set_fan_percent(bus, uint32_t(fanPct));
+    if ((sclkMHz || mclkMHz) && pectin::amdgpu::dpm_running(bus)) {
+        printf("Not changing clocks: power management is running and picks the clocks itself\n");
+        printf("\n===== Results =====\nRESULT: refused, DPM is on\n");
+        return 1;
+    }
     const int temp = pectin::amdgpu::gpu_temperature(bus);
     if ((sclkMHz || mclkMHz) && (temp < 0 || temp >= kMaxTempForRaise)) {
         printf("Not changing clocks: GPU temperature %d C (need a valid reading below %d C)\n", temp, kMaxTempForRaise);
@@ -1079,6 +1087,18 @@ int set_clocks(atom::Context *ctx, const pectin::amdgpu::Bus &bus, uint32_t sclk
     return r ? 1 : 0;
 }
 
+// Bridges for pm/pectin_pm.c (Linux SMU7 powerplay): register access and the
+// AtomBIOS interpreter, as amdgpu's CGS and atom.c give them to powerplay.
+int pm_atom_exec(void *a, int index, uint32_t *p, int n) {
+    return atom::execute_table(static_cast<atom::Context *>(a), index, p, n);
+}
+int pm_atom_data(void *a, int index, uint16_t *o, uint16_t *sz, uint8_t *f, uint8_t *c) {
+    return atom::data_table(static_cast<atom::Context *>(a), index, o, sz, f, c) ? 1 : 0;
+}
+int pm_atom_cmd(void *a, int index, uint8_t *f, uint8_t *c) {
+    return atom::command_revision(static_cast<atom::Context *>(a), index, f, c) ? 1 : 0;
+}
+
 void usage() {
     fprintf(stderr,
             "usage: sudo pectin-amdgpu [options] info|modeset|pattern|off\n"
@@ -1086,7 +1106,8 @@ void usage() {
             "       sudo pectin-amdgpu desktop [--fps N] [--left]   (macOS: extend the desktop onto the card)\n"
             "       sudo pectin-amdgpu gfx-status | gfx-test [--fw DIR] [--chip NAME]\n"
             "       sudo pectin-amdgpu run-kernel FILE.paco [--check fill-buffer] [--fw DIR] [--chip NAME]\n"
-            "       sudo pectin-amdgpu gfx-init [--fw DIR] [--chip NAME]   (start the GPU, give the ring to the kernel)\n"
+            "       sudo pectin-amdgpu gfx-init [--fw DIR] [--chip NAME] [--no-pm]   (start the GPU with power management,\n"
+            "                                          give the ring to the kernel)\n"
             "       pectin-amdgpu client-run FILE.paco [--check fill-buffer]   (no sudo; after gfx-init)\n"
             "       sudo pectin-amdgpu clocks [--sclk MHZ] [--mclk MHZ] [--fan PCT]   (show clocks/temp/fan, or set)\n"
             "       pectin-amdgpu --rom FILE info\n"
@@ -1118,6 +1139,7 @@ int main(int argc, char **argv) {
     bool hdmi = false, left = false;
     uint32_t sclkMHz = 0, mclkMHz = 0;
     int fanPct = -1;
+    bool noPm = false;
     Video video;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -1132,6 +1154,7 @@ int main(int argc, char **argv) {
         else if (a == "--left") left = true;
         else if (a == "--sclk" && i + 1 < argc) sclkMHz = uint32_t(strtoul(argv[++i], nullptr, 10));
         else if (a == "--mclk" && i + 1 < argc) mclkMHz = uint32_t(strtoul(argv[++i], nullptr, 10));
+        else if (a == "--no-pm") noPm = true;
         else if (a == "--fan" && i + 1 < argc) fanPct = int(strtol(argv[++i], nullptr, 10));
         else if (a == "-v") verbose = g_atom_trace = true;
         else if (a == "--size" && i + 1 < argc) {
@@ -1171,7 +1194,22 @@ int main(int argc, char **argv) {
     }
 
     if (cmd == "gfx-init") {
-        const pectin::amdgpu::Bus bus{&dev, card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId, dev.revision};
+        pectin::amdgpu::Bus bus{&dev, card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId, dev.revision};
+        pectin_pm_host pm{};
+        pm.cookie = &dev;
+        pm.rd = card_rd;
+        pm.wr = card_wr;
+        pm.atom = ctx;
+        pm.atom_exec = pm_atom_exec;
+        pm.atom_data = pm_atom_data;
+        pm.atom_cmd_rev = pm_atom_cmd;
+        pm.bios = dev.rom.data();
+        pm.device = dev.deviceId;
+        pm.revision = dev.revision;
+        pm.subsystem_vendor = dev.subsystemVendor;
+        pm.subsystem_device = dev.subsystemId;
+        pm.vram_width = 128; // Polaris 11
+        if (!noPm && !directLoad) bus.pm = &pm;
         pectin::amdgpu::Handoff h{};
         const int r = pectin::amdgpu::gfx_init(bus, fwDir, chip, directLoad, h);
         atom::destroy(ctx);

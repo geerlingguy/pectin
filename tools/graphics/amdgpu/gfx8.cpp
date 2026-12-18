@@ -31,6 +31,7 @@
  *  - Completion is polled; no interrupts.
  */
 #include "gfx8.hpp"
+#include "pm/pectin_pm.h"
 #include "paco.h"
 
 #include <cerrno>
@@ -1057,6 +1058,13 @@ bool bring_up(Gpu &g, Ring &ring, const char *fwDir, const char *chip, bool dire
             dump_cp(g);
             return false;
         }
+        if (bus.pm) {
+            // amdgpu enables DPM (powerplay hw_init) after the SMU has loaded
+            // the microcode and before GFX hw_init starts the RLC and CP.
+            printf("Enabling power management (clock/voltage levels, fan curve, thermal limits)\n");
+            if (pectin_pm_enable(bus.pm, 1))
+                printf("  Power management setup failed; the GPU keeps its boot clocks\n");
+        }
         printf("Restarting the RLC on the loaded microcode\n");
         rlc_resume(g, nullptr);
     }
@@ -1109,6 +1117,13 @@ constexpr uint32_t ixCG_THERMAL_STATUS = 0xc0300008, ixCG_MULT_THERMAL_STATUS = 
 constexpr uint32_t kFdoModeMask = 0x3800, kFdoModeShift = 11, kFdoModeStatic = 1;
 constexpr uint16_t kPpsmcStopFanControl = 0x5C; // smu7_ppsmc.h
 constexpr uint32_t kXclk10kHz = 2700;           // Polaris reference clock, 27 MHz
+constexpr uint32_t kFeatureStatus = 0x3f010, kFeatureVoltageControllerOn = 0x2000; // smu_7_1_3: SMC soft register
+constexpr uint32_t kTargetAndCurrentProfileIndex = 0xc0200014;
+
+bool dpm_running(const Bus &bus) {
+    Gpu g{bus};
+    return (smc_rd(g, ixFIRMWARE_FLAGS) & 1) && (smc_rd(g, kFeatureStatus) & kFeatureVoltageControllerOn);
+}
 
 int gpu_temperature(const Bus &bus) {
     Gpu g{bus};
@@ -1130,6 +1145,20 @@ void print_thermal(const Bus &bus) {
            ((ctrl2 & kFdoModeMask) >> kFdoModeShift) == kFdoModeStatic ? " (static)" : "");
     if (tach) printf("about %u RPM\n", 60u * kXclk10kHz * 10000u / tach);
     else printf("no tachometer reading\n");
+    // With DPM running (gfx-init sets it up), the SMC answers the running
+    // clocks (PPSMC_MSG_API_GetSclkFrequency/GetMclkFrequency, 10 kHz units).
+    const uint32_t features = (smc_rd(g, ixFIRMWARE_FLAGS) & 1) ? smc_rd(g, kFeatureStatus) : 0;
+    if (!(features & kFeatureVoltageControllerOn)) {
+        printf("  Power management: off (boot clocks)\n");
+        return;
+    }
+    uint32_t clk[2] = {0, 0};
+    for (int i = 0; i < 2; ++i)
+        if (smc_msg(g, uint16_t(0x200 + i), 0, false)) clk[i] = g.rd(mmSMC_MSG_ARG_0);
+    const uint32_t idx = smc_rd(g, kTargetAndCurrentProfileIndex);
+    printf("  Power management: on, engine %u MHz (level %u%s), memory %u MHz (level %u%s)\n", clk[0] / 100,
+           (idx >> 16) & 0x1f, (features & 1) ? "" : ", DPM off", clk[1] / 100, (idx >> 8) & 0xf,
+           (features & 2) ? "" : ", DPM off");
 }
 
 // smu7_fan_ctrl_set_fan_speed_percent: static PWM duty, fan no longer follows

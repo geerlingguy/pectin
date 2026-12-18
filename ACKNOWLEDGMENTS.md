@@ -15,6 +15,8 @@ Thank you to the ravynOS community and the developers of the open-source project
 
 The [AtomBIOS interpreter](drivers/pci/atom_bios.cpp) that initializes AMD graphics cards on the external PCIe port is adapted from Linux’s [amdgpu `atom.c`](https://github.com/torvalds/linux/blob/v6.18/drivers/gpu/drm/amd/amdgpu/atom.c), copyright 2008 Advanced Micro Devices, Inc., written by Stanislaw Skowronek, under the MIT license reproduced in that file.
 
+`pectin-amdgpu` builds Linux’s [SMU7 powerplay](https://github.com/torvalds/linux/tree/v6.18/drivers/gpu/drm/amd/pm/powerplay) (v6.18, copyright Advanced Micro Devices, Inc., MIT license, fetched unmodified by [tools/graphics/amdgpu/pm/fetch.sh](tools/graphics/amdgpu/pm/fetch.sh)) to run power management on Polaris cards. The small type definitions in [tools/graphics/amdgpu/pm/shim/dm_services_types.h](tools/graphics/amdgpu/pm/shim/dm_services_types.h) are copied from the same tree.
+
 ## Raspberry Pi hardware
 
 The [Raspberry Pi Linux drivers](https://github.com/raspberrypi/linux) served as hardware references for the RP1 camera interface, Ethernet, cooling fan, SD card reader and [PCIe controller setup](drivers/storage/nvme/nvme_bcm2712.cpp). The [CPU frequency policy](drivers/power/cpu_dvfs_governor.hpp) draws on Linux’s ondemand governor and Raspberry Pi OS settings.

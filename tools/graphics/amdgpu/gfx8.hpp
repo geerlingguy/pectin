@@ -4,6 +4,8 @@
 // VRAM aperture, so none of this needs bus mastering, a GART or interrupts.
 #include <cstdint>
 
+struct pectin_pm_host;
+
 namespace pectin::amdgpu {
 
 struct Bus {
@@ -20,6 +22,9 @@ struct Bus {
     bool (*wait)(void *cookie, uint32_t fence) = nullptr;
     uint64_t fbMc = 0; // MC address of aperture offset 0
     uint64_t area = 0; // aperture offset of the 4 MiB client area
+    // gfx_init: when set, power management (Linux SMU7 powerplay, pm/) is
+    // enabled right after the SMU loads the microcode, as amdgpu orders it.
+    const pectin_pm_host *pm = nullptr;
 };
 
 // What gfx_init hands to PectinPolarisAccelerator (its HANDOFF selector).
@@ -31,6 +36,7 @@ struct Handoff {
 void gfx_status(const Bus &bus);
 void print_thermal(const Bus &bus);
 int gpu_temperature(const Bus &bus); // degrees C, -1 if no valid reading
+bool dpm_running(const Bus &bus);    // the SMC runs power management (gfx-init set it up)
 int set_fan_percent(const Bus &bus, uint32_t pct);
 
 // Loads the graphics microcode from `fwDir` (linux-firmware's amdgpu files:
