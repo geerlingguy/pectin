@@ -3955,7 +3955,8 @@ struct sgmat_lazy {
 #define SGMAT_LAZY 64
 static _Thread_local struct sgmat_lazy t_lazy[SGMAT_LAZY];
 static _Thread_local unsigned t_lazy_n;
-static _Thread_local struct { nir_variable *var; uint32_t off; int lazy; } t_lazy_priv[SGMAT_LAZY];
+struct sgmat_lazy_priv { nir_variable *var; uint32_t off; int lazy; };
+static _Thread_local struct sgmat_lazy_priv t_lazy_priv[SGMAT_LAZY];
 static _Thread_local unsigned t_lazy_priv_n;
 
 static int
@@ -4024,7 +4025,7 @@ sgmat_lazy_priv_store(const struct aval *p, nir_def *val)
    }
    const int l = val->num_components == 2 ? sgmat_lazy_find(val) : -1;
    if (k && l >= 0 && t_lazy_priv_n < SGMAT_LAZY)
-      t_lazy_priv[t_lazy_priv_n++] = (typeof(t_lazy_priv[0])){p->priv, off, l};
+      t_lazy_priv[t_lazy_priv_n++] = (struct sgmat_lazy_priv){p->priv, off, l};
 }
 
 static void
