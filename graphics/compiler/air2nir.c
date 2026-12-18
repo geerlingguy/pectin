@@ -3938,7 +3938,9 @@ emit_sgmat_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigned nar
       unsigned mbits = sgmat_mem_bits(name);
       const bool transpose = sgmat_const_bool(LLVMGetOperand(inst, pi + 3));
       if (!LLVMIsAConstantInt(LLVMGetOperand(inst, pi + 3))) {
-         fail(c, "%s with a run-time transpose flag", name);
+         char *is = LLVMPrintValueToString(inst);
+         fail(c, "%s with a run-time transpose flag: %.400s", name, is);
+         LLVMDisposeMessage(is);
          return;
       }
       nir_def *off[2];
@@ -3991,7 +3993,9 @@ emit_sgmat_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigned nar
       set_def(c, inst, sgmat_to(b, acc, rbits));
       return;
    }
-   fail(c, "%s is not supported", name);
+   char *is = LLVMPrintValueToString(inst);
+   fail(c, "%s is not supported: %.400s", name, is);
+   LLVMDisposeMessage(is);
 }
 
 static void
@@ -5961,6 +5965,15 @@ mf_air_to_nir_linked(struct mf_device *dev, const void *bitcode, size_t size, co
       snprintf(err, err_size, "bitcode does not parse");
       LLVMContextDispose(lctx);
       return NULL;
+   }
+   if (getenv("MFCS_DUMP_AIR")) {
+      /* MFCS_DUMP_AIR=DIR: the module as LLVM text, DIR/NAME.ll (for reading what Metal emits) */
+      char path[1024], *msg = NULL;
+      snprintf(path, sizeof path, "%s/%s.ll", getenv("MFCS_DUMP_AIR"), name);
+      if (LLVMPrintModuleToFile(c.mod, path, &msg))
+         fprintf(stderr, "MFCS_DUMP_AIR: %s: %s\n", path, msg ? msg : "?");
+      if (msg)
+         LLVMDisposeMessage(msg);
    }
    LLVMValueRef fn = LLVMGetNamedFunction(c.mod, name);
    if (!fn) {

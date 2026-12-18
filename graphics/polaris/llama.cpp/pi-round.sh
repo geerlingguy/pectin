@@ -8,6 +8,7 @@
 #   bench [MODEL]       llama-bench pp128/tg64 on the GPU
 #   pp [ENV=VAL ...]    llama-bench pp128 only, one repetition, with PECTIN_POLARIS_STATS=1
 #   ops OP [ENV=VAL ...] test-backend-ops -b MTL0 -o OP: failures and the summary
+#   air                 polaris-metal-test --system with MFCS_DUMP_AIR: simdgroup lines of its kernels' AIR
 #   llama-mm            patch ~/llama.cpp for GGML_METAL_SIMDGROUP_MM (once) and rebuild it
 # MODEL defaults to the Llama 3.2 1B Q8_0 file in ~/llama.cpp. Any argument of
 # the form NAME=VALUE is exported first (e.g. GGML_METAL_SIMDGROUP_MM=1).
@@ -65,6 +66,14 @@ ops)
     grep -aE "tests passed|Backend MTL0|OK$" /tmp/round-ops.log | tail -3 | cut -c1-200
     echo "OK lines: $(grep -ac 'OK' /tmp/round-ops.log), FAIL lines: $(grep -ac 'FAIL' /tmp/round-ops.log)"
     grep -a "PectinPolaris\] \|error\|Assertion" /tmp/round-ops.log | head -10 | cut -c1-300
+    ;;
+air)
+    rm -rf /tmp/pectin-air && mkdir -p /tmp/pectin-air
+    MFCS_DUMP_AIR=/tmp/pectin-air ~/polaris-metal-test --system > /tmp/round-air.log 2>&1
+    echo "exit $?, files: $(ls /tmp/pectin-air | wc -l)"
+    grep -h "simdgroup_matrix" /tmp/pectin-air/simd_matrix.ll | cut -c1-400
+    echo "===== simd_matrix body ====="
+    sed -n '/^define.*@simd_matrix/,/^}/p' /tmp/pectin-air/simd_matrix.ll | head -120 | cut -c1-300
     ;;
 llama-mm)
     f=ggml/src/ggml-metal/ggml-metal-device.m
