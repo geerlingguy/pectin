@@ -693,8 +693,22 @@ static int polaris_open(io_service_t service) {
 }
 @end
 
+/* Read-only client memory above the aperture (a mmap'd model), for
+ * PECTIN_POLARIS_VERIFY. Holds gpuLock or is set up before any commit. */
+enum { kVerifyMax = 64 };
+static PectinPolarisBuffer *gVerifyBufs[kVerifyMax];
+static void verify_forget(PectinPolarisBuffer *b) {
+    for (int i = 0; i < kVerifyMax; ++i)
+        if (gVerifyBufs[i] == b) gVerifyBufs[i] = nil;
+}
+
 @implementation PectinPolarisBuffer
 - (void)dealloc {
+    if (_readOnlyHost && _high) { /* only those are in gVerifyBufs */
+        os_unfair_lock_lock(&gPol.gpuLock);
+        verify_forget(self);
+        os_unfair_lock_unlock(&gPol.gpuLock);
+    }
     heap_free(_offset, _allocLength);
     if (_deallocator) {
         ((void (*)(id, void *, NSUInteger))block_invoke(_deallocator))(_deallocator, _host, (NSUInteger)_length);
@@ -1440,6 +1454,57 @@ static void watch_check(const PolarisOp *ops, uint32_t count) {
     if (any) ++gWatchReports;
 }
 
+/* PECTIN_POLARIS_VERIFY=N (debug): every N command buffers, reads back all
+ * read-only client memory above the aperture (llama.cpp's mmap'd model) and
+ * compares it with the client's bytes; nothing on the GPU should ever write
+ * it. Reports the ranges that differ. Slow (~70 MB/s). Holds gpuLock. */
+static void verify_check(void) {
+    static int every = -1;
+    if (every < 0) {
+        const char *e = getenv("PECTIN_POLARIS_VERIFY");
+        every = e ? atoi(e) : 0;
+    }
+    if (every <= 0 || gPol.commitGen % (uint64_t)every) return;
+    static uint8_t *tmp;
+    if (!tmp) tmp = malloc(kStageBytes);
+    if (!tmp) return;
+    const double t0 = now_s();
+    uint64_t checked = 0, bad = 0;
+    int reports = 0;
+    for (int i = 0; i < kVerifyMax; ++i) {
+        PectinPolarisBuffer *b = gVerifyBufs[i];
+        if (!b || !b->_synced) continue;
+        const uint64_t n = b->_hostBytes & ~7ull;
+        for (uint64_t at = 0; at < n; at += kStageBytes) {
+            const uint64_t len = n - at < kStageBytes ? n - at : kStageBytes;
+            if (!stage_download(tmp, b->_offset + at, len)) return;
+            checked += len;
+            if (!memcmp(tmp, b->_host + at, len)) continue;
+            for (uint64_t j = 0; j < len; j += 64) {
+                const uint64_t m = len - j < 64 ? len - j : 64;
+                if (!memcmp(tmp + j, b->_host + at + j, m)) continue;
+                uint64_t k = j;
+                while (k + 64 <= len && memcmp(tmp + k, b->_host + at + k, 64)) k += 64;
+                bad += k - j;
+                if (reports++ < 8) {
+                    fprintf(stderr, "[PectinPolaris] VERIFY commit %llu: VRAM 0x%llx-0x%llx differs (buffer +0x%llx)\n",
+                            (unsigned long long)gPol.commitGen, (unsigned long long)(b->_offset + at + j),
+                            (unsigned long long)(b->_offset + at + k), (unsigned long long)(at + j));
+                    fprintf(stderr, "[PectinPolaris]   vram:");
+                    for (uint64_t x = j; x < j + 16; ++x) fprintf(stderr, " %02x", tmp[x]);
+                    fprintf(stderr, "\n[PectinPolaris]   host:");
+                    for (uint64_t x = j; x < j + 16; ++x) fprintf(stderr, " %02x", b->_host[at + x]);
+                    fprintf(stderr, "\n");
+                }
+                j = k;
+            }
+        }
+    }
+    fprintf(stderr, "[PectinPolaris] VERIFY commit %llu: %llu MiB checked, %llu bytes differ (%.1f s)\n",
+            (unsigned long long)gPol.commitGen, (unsigned long long)(checked >> 20), (unsigned long long)bad,
+            now_s() - t0);
+}
+
 /* PECTIN_POLARIS_NANCHECK=1: after each command buffer, scans the first MiB
  * each dispatch stored to for NaN/Inf floats and names the first few
  * dispatches that made any (kernel, grid, setBytes arguments). Slow; for
@@ -1628,6 +1693,7 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
     for (uint32_t i = 0; i < _opCount && ok; ++i) finish_op(&_ops[i]);
     for (uint32_t i = 0; i < _opCount && ok; ++i) nan_check_op(&_ops[i]);
     if (ok) watch_check(_ops, _opCount);
+    if (ok) verify_check();
     gStats.prepare += t1 - t0;
     gStats.record += (t2 - t1) - (gStats.gpu - gpu0);
     gStats.finish += now_s() - t2;
@@ -1873,6 +1939,15 @@ static int is_private(NSUInteger options) {
     b->_clientHost = YES;
     b->_readOnlyHost = readOnly;
     b->_deallocator = [deallocator copy];
+    if (readOnly && b->_high) {
+        os_unfair_lock_lock(&gPol.gpuLock);
+        for (int i = 0; i < kVerifyMax; ++i)
+            if (!gVerifyBufs[i]) {
+                gVerifyBufs[i] = b; /* not retained: dealloc takes it out */
+                break;
+            }
+        os_unfair_lock_unlock(&gPol.gpuLock);
+    }
     return b;
 }
 - (id)newBufferWithBytes:(const void *)ptr length:(NSUInteger)length options:(MTLResourceOptions)options {
