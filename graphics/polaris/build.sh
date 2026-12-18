@@ -5,9 +5,14 @@
 # The bundle's blit kernels come from pectin-aco (tools/graphics/amdgpu/aco),
 # which must be built first; its libpaco.a (the same compiler as a library)
 # is linked in for compute pipelines, with the Mesa archives it lists and a
-# static LLVM, as graphics/metal does for PectinMetal. Both outputs are arm64 and ad hoc signed: the
-# test tool dlopens the bundle, so neither needs the kernel's trust cache yet.
-# Platform processes (arm64e, trust cache) come with the MetalPluginName step.
+# static LLVM, as graphics/metal does for PectinMetal.
+#
+# Like PectinMetal, the bundle is linked by ld64.lld and gets an arm64e slice
+# from graphics/metal/packaging (the arm64 code relabelled, no pointer
+# authentication), so arm64e processes can load it. Ad hoc signed: platform
+# processes need its CDHashes in the kernel's trust cache, which kernel/build.py
+# adds when this bundle exists (rebuild the kernel after rebuilding it).
+# Metal loads it from /Library/GPUBundles/PectinPolaris.bundle.
 set -euo pipefail
 PROJECT="$(cd "$(dirname "$0")/../.." && pwd)"
 HERE="$PROJECT/graphics/polaris"
@@ -63,18 +68,35 @@ cat > "$BUNDLE/Contents/Info.plist" <<EOF
 EOF
 
 COMMON=(-arch arm64 -mmacosx-version-min=15.0 -O2 -g -Wall -Wextra -Wno-unused-parameter)
-# _MTLDevice is Metal's private device base class: not in the SDK's stubs,
-# so it is looked up when the bundle loads into a process that has Metal.
+LD64_LLD="${PECTIN_LD64_LLD:-/opt/homebrew/opt/lld/bin/ld64.lld}"
+test -x "$LD64_LLD" || { echo "Missing $LD64_LLD (brew install lld)" >&2; exit 1; }
+SDK="$(xcrun --sdk macosx --show-sdk-path)"
+RT="$(xcrun clang -print-resource-dir)/lib/darwin/libclang_rt.osx.a"
+# Plain objc_msgSend calls: lld can't synthesize objc_msgSendClass stubs.
+OBJC_FLAGS=(-fno-objc-msgsend-selector-stubs)
+if xcrun clang -fno-objc-msgsend-class-selector-stubs -x objective-c -c /dev/null -o /dev/null 2>/dev/null; then
+    OBJC_FLAGS+=(-fno-objc-msgsend-class-selector-stubs)
+fi
 xcrun clang "${COMMON[@]}" -c "$PROJECT/graphics/compiler/mfcs_zstd_stubs.c" -o "$OUT/zstd_stubs.o"
+xcrun clang "${COMMON[@]}" -fno-objc-arc "${OBJC_FLAGS[@]}" -I"$OUT" -I"$PROJECT/tools/graphics/amdgpu" \
+    -c "$HERE/device.m" -o "$OUT/device.o"
 # One path per line, and Pectin checkouts have no spaces (bash 3.2: no mapfile).
 MESA_LIBS=($(cat "$PROJECT/build/pectin-aco/mesa.libs"))
 LLVM_LIBS=($("$LLVM_CONFIG" --link-static --libs core bitreader ipo instcombine scalaropts transformutils analysis target))
-xcrun clang "${COMMON[@]}" -fno-objc-arc -I"$OUT" -I"$PROJECT/tools/graphics/amdgpu" -bundle "$HERE/device.m" \
-    "$PACO" "${MESA_LIBS[@]}" "$OUT/zstd_stubs.o" -L"$("$LLVM_CONFIG" --libdir)" "${LLVM_LIBS[@]}" \
-    -lc++ -lz -lexpat -framework Foundation -framework Metal -framework IOKit \
-    -Wl,-U,'_OBJC_CLASS_$__MTLDevice' -Wl,-U,'_OBJC_METACLASS_$__MTLDevice' \
-    -o "$BUNDLE/Contents/MacOS/PectinPolaris"
-codesign --force --sign - "$BUNDLE"
+# _MTLDevice is Metal's private device base class: not in the SDK's stubs,
+# so it is looked up when the bundle loads into a process that has Metal.
+"$LD64_LLD" -arch arm64 -platform_version macos 15.0 15.0 -fixup_chains -bundle -syslibroot "$SDK" \
+    "$OUT/device.o" "$PACO" "${MESA_LIBS[@]}" "$OUT/zstd_stubs.o" -L"$("$LLVM_CONFIG" --libdir)" "${LLVM_LIBS[@]}" \
+    -framework Foundation -framework Metal -framework IOKit -framework CoreFoundation \
+    -lc++ -lz -lexpat -lSystem "$RT" \
+    -U '_OBJC_CLASS_$__MTLDevice' -U '_OBJC_METACLASS_$__MTLDevice' \
+    -o "$OUT/PectinPolaris.arm64"
+xcrun clang++ -std=c++20 -Wall -Wextra -Werror "$PROJECT/graphics/metal/packaging/slice.cpp" -o "$OUT/prepare-slice"
+"$OUT/prepare-slice" "$OUT/PectinPolaris.arm64" "$OUT/PectinPolaris.arm64e"
+rm -f "$BUNDLE/Contents/MacOS/PectinPolaris"
+xcrun lipo -create "$OUT/PectinPolaris.arm64" "$OUT/PectinPolaris.arm64e" -output "$BUNDLE/Contents/MacOS/PectinPolaris"
+codesign --force --sign - --timestamp=none "$BUNDLE"
+codesign --verify --strict --all-architectures "$BUNDLE"
 
 xcrun clang "${COMMON[@]}" -fobjc-arc "$HERE/polaris_metal_test.m" \
     -framework Foundation -framework Metal -framework IOKit -o "$OUT/polaris-metal-test"

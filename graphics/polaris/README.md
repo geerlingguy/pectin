@@ -50,10 +50,17 @@ threadgroup count times the threadgroup size, also for `dispatchThreads:`.
 - **One process at a time.** VRAM is allocated inside the process. Two
   processes using the device would overlap. Kernel-side allocation is part of
   stage 4d.
-- **Not yet found by Metal.** `MTLCreateSystemDefaultDevice` and
-  `MTLCopyAllDevices` don't list the device until the kernel publishes
-  `MetalPluginName` and the bundle is in the trust cache. `polaris-metal-test`
-  loads the bundle directly.
+- **Found by Metal.** The accelerator names `PectinPolaris` in
+  `MetalPluginName`, so `MTLCopyAllDevices` loads
+  `/Library/GPUBundles/PectinPolaris.bundle` and lists the device once
+  `gfx-init` has run. It is headless and removable, so it's never the system
+  default, and WindowServer gets no device. The bundle is universal (arm64,
+  and an arm64e slice made as PectinMetal's), and `kernel/build.py` puts its
+  CDHashes in the trust cache when `build/polaris-metal` has it, so platform
+  processes may load it. Rebuild the kernel after rebuilding the bundle.
+- **Model name from the PCI IDs.** The kernel sets `model` (from libdrm's
+  `amdgpu.ids` for Polaris 11) and `VRAM,totalMB` on the GPU's PCI nub and the
+  accelerator. System Information and the Metal device's `name` show it.
 
 ## Build and run
 
@@ -67,4 +74,11 @@ On the Pi, after `sudo ./pectin-amdgpu gfx-init --fw polaris-fw`:
 
 ```
 ./polaris-metal-test PectinPolaris.bundle
+```
+
+or, with the bundle installed in `/Library/GPUBundles` and a kernel built
+after it, through Metal's own device list:
+
+```
+./polaris-metal-test --system
 ```

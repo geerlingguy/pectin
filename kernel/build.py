@@ -23,6 +23,8 @@ OUTPUT = Path(os.environ["PECTIN_OUTPUT"]).resolve()
 BOOT = OUTPUT / "BOOT"
 WORK = OUTPUT / "work"
 BUNDLE = OUTPUT / "Library/GPUBundles/PectinMetal.bundle"
+# The RX 460 Metal device (graphics/polaris/build.sh), trusted when it was built.
+POLARIS = ROOT / "build/polaris-metal/PectinPolaris.bundle/Contents/MacOS/PectinPolaris"
 CACHES = ("022-22150-178.dmg.aea", "141-12228-174.dmg.aea",
           "141-12293-176.dmg.aea", "141-12233-179.dmg")
 
@@ -117,7 +119,7 @@ def main():
     root = [] if installer else ["--root-dev", "disk0s3"]
     run("pack.py", *common, *root,
         "--trustcaches", ",".join(map(str, caches)),
-        "--extra-bins", BUNDLE / "Contents/MacOS/PectinMetal",
+        "--extra-bins", ",".join([str(BUNDLE / "Contents/MacOS/PectinMetal")] + ([str(POLARIS)] if POLARIS.is_file() else [])),
         "--extra-cdhashes", ",".join(records), "--out", BOOT / "kernel_2712.img")
     shutil.copyfile(ROOT / "config" / (board + ".txt"), BOOT / "config.txt")
     if not installer:

@@ -58,6 +58,28 @@
 - (id)bitcodeData; /* -[_MTLFunction bitcodeData]: the function's AIR module */
 @end
 
+/* Blocks from the app. The bundle's arm64e slice is this arm64 code
+ * relabelled (graphics/metal/packaging), with no pointer authentication: in
+ * an arm64e process a block's invoke pointer is signed, so it is stripped
+ * (user addresses are below 2^47) before the call, as PectinMetal does. */
+struct polaris_block {
+    void *isa;
+    int flags, reserved;
+    void *invoke;
+};
+static void *block_invoke(id block) {
+    return (void *)((uintptr_t)((struct polaris_block *)(void *)block)->invoke & 0x00007fffffffffffull);
+}
+static void call_block1(id block, id a) {
+    if (block) ((void (*)(id, id))block_invoke(block))(block, a);
+}
+static void call_block2(id block, id a, id b) {
+    if (block) ((void (*)(id, id, id))block_invoke(block))(block, a, b);
+}
+static void call_block3(id block, id a, id b, id c) {
+    if (block) ((void (*)(id, id, id, id))block_invoke(block))(block, a, b, c);
+}
+
 /* Selectors these classes don't implement: answered with zeros and named on
  * stderr (once each), instead of an unrecognized-selector exception, so a
  * test run shows what Metal or an app expected. The signature comes from the
@@ -151,6 +173,7 @@ static struct {
     volatile uint8_t *vram;   /* aperture mapping */
     uint64_t apertureBytes;
     uint64_t vramBytes, fbMc, clientOffset, clientBytes;
+    char model[64];           /* the accelerator's model property */
     os_unfair_lock heapLock;  /* free list */
     PolarisRange *freeList;
     uint32_t freeCount, freeCap;
@@ -363,7 +386,7 @@ static int polaris_open(io_service_t service) {
     uint64_t info[7] = {0};
     uint32_t n = 7;
     if (IOConnectCallScalarMethod(gPol.conn, 0, NULL, 0, info, &n) != KERN_SUCCESS || !info[0]) {
-        fprintf(stderr, "PectinPolaris: the GPU is not running; run 'sudo pectin-amdgpu gfx-init' first\n");
+        polaris_log("the GPU is not running; run 'sudo pectin-amdgpu gfx-init' first");
         IOServiceClose(gPol.conn);
         gPol.conn = 0;
         return 0;
@@ -392,6 +415,11 @@ static int polaris_open(io_service_t service) {
     heap_insert(gPol.clientOffset + kHeapOffset, (gPol.clientBytes - kHeapOffset) & ~(uint64_t)(kAlign - 1));
     gPol.service = service;
     IOObjectRetain(service);
+    snprintf(gPol.model, sizeof gPol.model, "AMD Radeon Graphics");
+    CFTypeRef model = IORegistryEntryCreateCFProperty(service, CFSTR("model"), kCFAllocatorDefault, 0);
+    if (model && CFGetTypeID(model) == CFStringGetTypeID())
+        CFStringGetCString(model, gPol.model, sizeof gPol.model, kCFStringEncodingUTF8);
+    if (model) CFRelease(model);
     IORegistryEntryGetRegistryEntryID(service, &gPol.registryID);
     gPol.ready = 1;
     polaris_log("opened: VRAM %llu MiB, client area %llu MiB at aperture offset 0x%llx",
@@ -1044,7 +1072,7 @@ static int run_op(const PolarisOp *op) {
     [self retain];
     os_unfair_lock_lock(&gPol.gpuLock);
     _status = MTLCommandBufferStatusScheduled;
-    for (MTLCommandBufferHandler h in _scheduledHandlers) h((id<MTLCommandBuffer>)self);
+    for (id h in _scheduledHandlers) call_block1(h, self);
     _gpuStart = host_seconds();
     int ok = !_encodeFailed;
     for (uint32_t i = 0; i < _opCount && ok; ++i) ok = run_op(&_ops[i]);
@@ -1059,7 +1087,7 @@ static int run_op(const PolarisOp *op) {
     } else {
         _status = MTLCommandBufferStatusCompleted;
     }
-    for (MTLCommandBufferHandler h in _completedHandlers) h((id<MTLCommandBuffer>)self);
+    for (id h in _completedHandlers) call_block1(h, self);
     [self release];
 }
 - (void)waitUntilScheduled { }
@@ -1130,7 +1158,8 @@ POLARIS_FORWARDING("MTLCompiler")
     /* Not before [super init]: -[_MTLDevice dealloc] expects its ivars set up. */
     self = [super init];
     if (!self) return nil;
-    if (!polaris_open(port)) {
+    /* WindowServer composites with PectinMetal; it gets no device here. */
+    if (!strcmp(getprogname(), "WindowServer") || !polaris_open(port)) {
         [self release];
         return nil;
     }
@@ -1143,7 +1172,7 @@ POLARIS_FORWARDING("MTLCompiler")
 }
 - (io_service_t)acceleratorPort { return gPol.service; }
 - (void)_purgeDevice { }
-- (NSString *)name { return @"AMD Radeon RX 460 (Polaris 11)"; }
+- (NSString *)name { return [NSString stringWithUTF8String:gPol.model]; }
 - (NSString *)vendorName { return @"AMD"; }
 - (NSString *)familyName { return @"Polaris"; }
 - (NSString *)productName { return [self name]; }
@@ -1221,7 +1250,7 @@ POLARIS_FORWARDING("MTLCompiler")
 - (void)newComputePipelineStateWithFunction:(id)fn completionHandler:(void (^)(id, NSError *))handler {
     NSError *err = nil;
     id p = new_compute_pipeline(self, fn, nil, 0, &err);
-    if (handler) handler(p, err);
+    call_block2((id)handler, p, err);
     [p release];
 }
 - (void)newComputePipelineStateWithFunction:(id)fn options:(MTLPipelineOption)opts
@@ -1229,14 +1258,14 @@ POLARIS_FORWARDING("MTLCompiler")
     (void)opts;
     NSError *err = nil;
     id p = new_compute_pipeline(self, fn, nil, 0, &err);
-    if (handler) handler(p, nil, err);
+    call_block3((id)handler, p, nil, err);
     [p release];
 }
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)desc options:(MTLPipelineOption)opts
                             completionHandler:(void (^)(id, id, NSError *))handler {
     NSError *err = nil;
     id p = [self newComputePipelineStateWithDescriptor:desc options:opts reflection:NULL error:&err];
-    if (handler) handler(p, nil, err);
+    call_block3((id)handler, p, nil, err);
     [p release];
 }
 - (id)newCommandQueue {

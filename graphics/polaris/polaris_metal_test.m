@@ -5,12 +5,14 @@
  * `sudo pectin-amdgpu gfx-init` has started the GPU.
  *
  *   polaris-metal-test [path/to/PectinPolaris.bundle]
+ *   polaris-metal-test --system    (the device Metal itself lists)
  */
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
 #import <Metal/Metal.h>
 #include <mach/mach_time.h>
 #include <objc/message.h>
+#include <objc/runtime.h>
 
 static int failures = 0;
 
@@ -90,25 +92,44 @@ static NSString *const kComputeSource = @
 
 int main(int argc, char **argv) {
     @autoreleasepool {
-        NSString *path = argc > 1 ? @(argv[1]) : @"PectinPolaris.bundle";
-        NSBundle *bundle = [NSBundle bundleWithPath:path];
+        id<MTLDevice> dev = nil;
+        if (argc > 1 && !strcmp(argv[1], "--system")) {
+            /* The way an app finds it: Metal loads /Library/GPUBundles/
+             * PectinPolaris.bundle because the accelerator names it. */
+            NSArray<id<MTLDevice>> *all = MTLCopyAllDevices();
+            printf("MTLCopyAllDevices: %lu device(s)\n", (unsigned long)all.count);
+            for (id<MTLDevice> d in all) {
+                printf("  %s (%s)%s\n", d.name.UTF8String, object_getClassName(d),
+                       d == MTLCreateSystemDefaultDevice() ? ", the system default" : "");
+                if (!strcmp(object_getClassName(d), "PectinPolarisDevice")) dev = d;
+            }
+            if (!dev) {
+                fprintf(stderr, "Metal lists no PectinPolarisDevice (is the bundle in /Library/GPUBundles, the "
+                                "kernel the one built after it, and the GPU running?)\n");
+                return 1;
+            }
+        } else {
+            NSString *path = argc > 1 ? @(argv[1]) : @"PectinPolaris.bundle";
+            NSBundle *bundle = [NSBundle bundleWithPath:path];
+            NSError *err = nil;
+            if (!bundle || ![bundle loadAndReturnError:&err]) {
+                fprintf(stderr, "could not load %s: %s\n", path.UTF8String, err.description.UTF8String);
+                return 1;
+            }
+            Class cls = NSClassFromString(@"PectinPolarisDevice");
+            io_service_t svc =
+                IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PectinPolarisAccelerator"));
+            if (!cls || !svc) {
+                fprintf(stderr, "no %s\n", cls ? "PectinPolarisAccelerator" : "PectinPolarisDevice class in the bundle");
+                return 1;
+            }
+            dev = ((id (*)(id, SEL, io_service_t))objc_msgSend)([cls alloc], @selector(initWithAcceleratorPort:), svc);
+            if (!dev) {
+                fprintf(stderr, "the device did not start (is the GPU running? sudo pectin-amdgpu gfx-init)\n");
+                return 1;
+            }
+        }
         NSError *err = nil;
-        if (!bundle || ![bundle loadAndReturnError:&err]) {
-            fprintf(stderr, "could not load %s: %s\n", path.UTF8String, err.description.UTF8String);
-            return 1;
-        }
-        Class cls = NSClassFromString(@"PectinPolarisDevice");
-        io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PectinPolarisAccelerator"));
-        if (!cls || !svc) {
-            fprintf(stderr, "no %s\n", cls ? "PectinPolarisAccelerator" : "PectinPolarisDevice class in the bundle");
-            return 1;
-        }
-        id<MTLDevice> dev = ((id (*)(id, SEL, io_service_t))objc_msgSend)([cls alloc],
-                                                                         @selector(initWithAcceleratorPort:), svc);
-        if (!dev) {
-            fprintf(stderr, "the device did not start (is the GPU running? sudo pectin-amdgpu gfx-init)\n");
-            return 1;
-        }
         printf("Device: %s, working set %llu MiB, max buffer %lu MiB, removable %d, headless %d\n",
                dev.name.UTF8String, (unsigned long long)(dev.recommendedMaxWorkingSetSize >> 20),
                (unsigned long)(dev.maxBufferLength >> 20), dev.isRemovable, dev.isHeadless);

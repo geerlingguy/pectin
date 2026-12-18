@@ -182,6 +182,24 @@ IOReturn new_client4(void *self, task_t task, void *security, uint32_t type, IOU
     return new_client5(self, task, security, type, nullptr, handler);
 }
 
+// Marketing name by PCI device and revision, from libdrm's amdgpu.ids (MIT),
+// for Polaris 11 (0x67ef, 0x67ff): the parts this driver brings up. Others
+// get amdgpu's default name.
+constexpr const char *kSuffix[] = {"RX Graphics",      "RX 460 Graphics", "Pro Series",  "RX Series",     "RX 560 Series",
+                                   "RX 560X",          "550 Series",      "Pro 465",     "RX 550 Series", "Graphics"};
+constexpr uint8_t kName[][2] = { // revision, suffix index (+0x80: device 0x67ff)
+    {0xc0, 0}, {0xc1, 1}, {0xc2, 2}, {0xc3, 3}, {0xc5, 1}, {0xc7, 0}, {0xcf, 1}, {0xe0, 4}, {0xe1, 3}, {0xe2, 5},
+    {0xe3, 3}, {0xe5, 4}, {0xe7, 4}, {0xef, 6}, {0xff, 1}, {0xc0, 0x87}, {0xc1, 0x84}, {0xcf, 0x84}, {0xef, 0x84},
+    {0xff, 0x88}};
+void model_name(char *out, uint16_t device, uint8_t revision) {
+    const char *suffix = kSuffix[9];
+    for (const auto &n : kName)
+        if (n[0] == revision && device == ((n[1] & 0x80) ? 0x67ffu : 0x67efu)) suffix = kSuffix[n[1] & 0x7f];
+    const char *prefix = "AMD Radeon ";
+    while (*prefix) *out++ = *prefix++;
+    while ((*out++ = *suffix++)) {}
+}
+
 bool prepare(Accel *a, bool gpu) {
     auto *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
     if (!mod) return false;
@@ -214,7 +232,7 @@ bool prepare(Accel *a, bool gpu) {
 } // namespace
 
 void publish(IOService *nub, uint64_t vramCpu, uint64_t vramBytes, uint64_t regsCpu, uint32_t regsBytes,
-             uint32_t vramMiB) noexcept {
+             uint32_t vramMiB, uint16_t device, uint8_t revision) noexcept {
     auto *a = static_cast<Accel *>(kpi_IOMallocData(sizeof(Accel)));
     if (!a) return;
     mem_zero(a, sizeof(Accel));
@@ -239,8 +257,26 @@ void publish(IOService *nub, uint64_t vramCpu, uint64_t vramBytes, uint64_t regs
     kpi_IORegistryEntry_setName(svc, "PectinPolarisAccelerator", nullptr);
     kpi_IORegistryEntry_setPropStr(svc, "IOClass", "PectinPolarisAccelerator");
     kpi_IORegistryEntry_setPropStr(svc, "IOUserClientClass", "PectinPolarisUserClient");
-    // No MetalPluginName yet: Metal must not load a bundle for this device
-    // until PectinPolaris.bundle exists (stage 4b).
+    kpi_IORegistryEntry_setPropStr(svc, "IOMatchCategory", "IOAccelerator");
+    // Metal loads /Library/GPUBundles/PectinPolaris.bundle for this service.
+    // The device it makes is headless and removable, so it is never the
+    // system default, and it is nil until pectin-amdgpu gfx-init has run.
+    kpi_IORegistryEntry_setPropStr(svc, "MetalPluginName", "PectinPolaris");
+    kpi_IORegistryEntry_setPropStr(svc, "MetalPluginClassName", "PectinPolarisDevice");
+    // System Information: the PCI list shows the nub's model; VRAM,totalMB is
+    // what it reads for a discrete GPU's memory.
+    char model[40];
+    model_name(model, device, revision);
+    kpi_IORegistryEntry_setPropStr(svc, "model", model);
+    unsigned length = 0;
+    while (model[length++]) {}
+    auto *value = reinterpret_cast<OSObject *>(kpi_OSData_withBytes(model, length));
+    if (value) {
+        kpi_IORegistryEntry_setPropObj(nub, "model", value);
+        kpi_OSObject_release(value);
+    }
+    kpi_IORegistryEntry_setPropU64(nub, "VRAM,totalMB", vramMiB, 32);
+    kpi_IORegistryEntry_setPropU64(svc, "VRAM,totalMB", vramMiB, 32);
     if (!kpi_IOService_attach(svc, nub)) return;
     (void)kpi_IOService_start(svc, nub);
     kpi_IOService_registerService(svc, 0);

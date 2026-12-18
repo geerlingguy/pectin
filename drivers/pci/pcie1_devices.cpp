@@ -468,7 +468,8 @@ void probe_display(State *state, MmioRegion &rc, const Function &f, IOService *d
         }
         if (accel && vram && posted && posted != 0xffffffffu)
             polaris::publish(dev, kWinCpu + (vram->address - kWinPci), vram->size,
-                             kWinCpu + (bar5->address - kWinPci), regs.size, posted);
+                             kWinCpu + (bar5->address - kWinPci), regs.size, posted, uint16_t(f.id >> 16),
+                             uint8_t(f.classRevision));
     }
     if (rom) kpi_IOFreeData(rom, length);
 }

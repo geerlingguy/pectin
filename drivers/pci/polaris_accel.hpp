@@ -29,8 +29,9 @@
 namespace pectin::pci::polaris {
 
 // Publishes the accelerator under `nub` (the GPU's PCIe1 nub). `vramCpu` and
-// `regsCpu` are CPU physical addresses of the VRAM aperture and register BAR.
+// `regsCpu` are CPU physical addresses of the VRAM aperture and register BAR;
+// device and revision are the GPU's PCI IDs (they pick the model name).
 void publish(IOService *nub, uint64_t vramCpu, uint64_t vramBytes, uint64_t regsCpu, uint32_t regsBytes,
-             uint32_t vramMiB) noexcept;
+             uint32_t vramMiB, uint16_t device, uint8_t revision) noexcept;
 
 } // namespace pectin::pci::polaris
