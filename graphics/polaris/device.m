@@ -146,6 +146,11 @@ enum {
 /* TCL1, TC, TC write-back, scalar and instruction caches (emit_mem_sync in
  * tools/graphics/amdgpu/gfx8.cpp: SURFACE_SYNC on the GFX ring). */
 #define COHER_ALL (1u << 22 | 1u << 23 | 1u << 18 | 1u << 27 | 1u << 29)
+/* Between dispatches of one submission only the per-CU caches (vector L1,
+ * scalar K$) can be stale: L2 is shared by every CU, the CPU's writes for the
+ * whole submission land before it starts (the first dispatch invalidates L2
+ * for them), and the kernel's end-of-pipe fence writes L2 back for the CPU. */
+#define COHER_CU (1u << 22 | 1u << 27)
 
 /* ------------------------------------------------------------------------- */
 /* Device state: one GPU per process                                         */
@@ -338,12 +343,34 @@ static void ib_sh_regs(uint32_t reg, const uint32_t *v, uint32_t count) {
     ib_emit(reg - PM4_SET_SH_REG_START);
     for (uint32_t i = 0; i < count; ++i) ib_emit(v[i]);
 }
+/* PECTIN_POLARIS_STATS: where a process's GPU time went, printed at exit */
+static struct {
+    double prepare, record, gpu, finish;
+    uint64_t commits, submits, dispatches, uploaded;
+} gStats;
+static void print_stats(void) {
+    fprintf(stderr,
+            "[PectinPolaris] %llu commits, %llu submissions, %llu dispatches; upload %.1f ms (%.1f MiB), "
+            "record %.1f ms, GPU wait %.1f ms, readback %.1f ms\n",
+            (unsigned long long)gStats.commits, (unsigned long long)gStats.submits,
+            (unsigned long long)gStats.dispatches, gStats.prepare * 1e3, gStats.uploaded / 1048576.0,
+            gStats.record * 1e3, gStats.gpu * 1e3, gStats.finish * 1e3);
+}
+static double now_s(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
 static int batch_flush(void) {
     int ok = 1;
     if (gBatch.n) {
         while (gBatch.n & 7) ib_emit(pm4_type3(PM4_NOP, 0x3fff));
         polaris_log("submit: %u dwords, %u dispatches", gBatch.n, gBatch.dispatches);
+        const double t0 = now_s();
         ok = gpu_submit_and_wait(gBatch.dw, gBatch.n);
+        gStats.gpu += now_s() - t0;
+        gStats.submits++;
+        gStats.dispatches += gBatch.dispatches;
     }
     gBatch.n = gBatch.dispatches = 0;
     gBatch.arena = 0;
@@ -393,6 +420,7 @@ static void batch_dispatch(uint64_t codeOffset, const struct paco_header *h, con
     }
     const uint64_t tableMc = arena_put(entries, sizeof entries);
     vram_barrier();
+    const int first = !gBatch.dispatches;
     if (gBatch.dispatches++) {
         /* the previous dispatch finishes before this one starts (Metal's
          * serial dispatch type): EVENT_WRITE CS_PARTIAL_FLUSH */
@@ -400,7 +428,7 @@ static void batch_dispatch(uint64_t codeOffset, const struct paco_header *h, con
         ib_emit(7u | 4u << 8);
     }
     ib_emit(pm4_type3(PM4_SURFACE_SYNC, 3));
-    ib_emit(COHER_ALL);
+    ib_emit(first ? COHER_ALL : COHER_CU);
     ib_emit(0xffffffff);
     ib_emit(0);
     ib_emit(0x0a);
@@ -486,6 +514,7 @@ static int polaris_open(io_service_t service) {
     IORegistryEntryGetRegistryEntryID(service, &gPol.registryID);
     gPol.ready = 1;
     polaris_trace_crashes();
+    if (getenv("PECTIN_POLARIS_STATS")) atexit(print_stats);
     polaris_log("opened: VRAM %llu MiB, client area %llu MiB at aperture offset 0x%llx",
                 (unsigned long long)(gPol.vramBytes >> 20), (unsigned long long)(gPol.clientBytes >> 20),
                 (unsigned long long)gPol.clientOffset);
@@ -564,6 +593,7 @@ static int polaris_open(io_service_t service) {
     if (_synced && h == _syncedHash) return;
     vram_write_any(_offset, _host, _hostBytes);
     vram_barrier();
+    gStats.uploaded += _hostBytes;
     _syncedHash = h;
     _synced = YES;
 }
@@ -1243,8 +1273,11 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
      * indirect buffer or the arena fills), wait, then read back once. */
     ++gPol.commitGen;
     int ok = !_encodeFailed;
+    const double t0 = now_s();
     for (uint32_t i = 0; i < _opCount && ok; ++i) prepare_op(&_ops[i]);
     vram_barrier();
+    const double t1 = now_s();
+    const double gpu0 = gStats.gpu;
     for (uint32_t i = 0; i < _opCount && ok; ++i) ok = record_op(&_ops[i]);
     if (ok) {
         ok = batch_flush();
@@ -1252,7 +1285,12 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
         gBatch.n = gBatch.dispatches = 0;
         gBatch.arena = 0;
     }
+    const double t2 = now_s();
     for (uint32_t i = 0; i < _opCount && ok; ++i) finish_op(&_ops[i]);
+    gStats.prepare += t1 - t0;
+    gStats.record += (t2 - t1) - (gStats.gpu - gpu0);
+    gStats.finish += now_s() - t2;
+    gStats.commits++;
     _gpuEnd = host_seconds();
     os_unfair_lock_unlock(&gPol.gpuLock);
     queue_done_turn(self);
