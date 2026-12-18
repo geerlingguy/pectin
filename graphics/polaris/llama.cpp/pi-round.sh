@@ -15,6 +15,8 @@
 #   final NGL [ENV..]   Jeff's ai-benchmarks run on the 3B Q4_K_M (pp512, pp4096, pg4096+128, tg128, -r 2),
 #                       started in the background; log in /tmp/final-nglNGL.log (GPU when NGL > 0)
 #   finallog NGL        progress / result table of that run
+#   prof pp|tg [MODEL]  per-kernel GPU time (PECTIN_POLARIS_PROFILE=1) for pp512 or tg32, default the 3B Q4_K_M
+#   stats pp|tg [MODEL] normal batched run with PECTIN_POLARIS_STATS=1 (time split: upload, record, GPU wait)
 #   llama-mm            patch ~/llama.cpp for GGML_METAL_SIMDGROUP_MM (once) and rebuild it
 # MODEL defaults to the Llama 3.2 1B Q8_0 file in ~/llama.cpp. Any argument of
 # the form NAME=VALUE is exported first (e.g. GGML_METAL_SIMDGROUP_MM=1).
@@ -113,6 +115,14 @@ dump)
     last=$(grep -ac "\] DUMP" /tmp/round-dump.log)
     echo "code of DUMP #$last:"
     awk -v want=$last '/\] DUMP/{n++} n==want && /\] CODE/' /tmp/round-dump.log | sed 's/.*CODE //'
+    ;;
+prof|stats)
+    m=${2:-models/Llama-3.2-3B-Instruct-Q4_K_M.gguf}
+    if [ "$1" = tg ]; then t=(-p 0 -n 32); else t=(-p 512 -n 0); fi
+    if [ $step = prof ]; then export PECTIN_POLARIS_PROFILE=1; else export PECTIN_POLARIS_STATS=1; fi
+    ./build/bin/llama-bench -m $m -ngl 99 -lm none "${t[@]}" -r 1 > /tmp/round-$step.log 2>&1
+    echo "exit $?"
+    grep -aE "^\||error|failed|PectinPolaris\]" /tmp/round-$step.log | head -45 | cut -c1-260
     ;;
 llama-mm)
     f=ggml/src/ggml-metal/ggml-metal-device.m
