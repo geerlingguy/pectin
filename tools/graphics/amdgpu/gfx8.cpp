@@ -26,7 +26,7 @@
  * Differences from Linux, all to keep the GPU inside its own VRAM:
  *  - The ring, the read-pointer write-back and the fences live in the VRAM
  *    BAR, not in system memory, and VMID 0 runs without a page table.
- *  - No clear-state buffer, golden registers, power gating or SMU: enough for
+ *  - No clear-state buffer or power gating: enough for
  *    the CP to fetch and execute packets, not yet for draws.
  *  - Completion is polled; no interrupts.
  */
@@ -110,6 +110,35 @@ enum : uint32_t {
     mmSH_MEM_CONFIG = 0x230d,
     mmSH_STATIC_MEM_CONFIG = 0x2581,
     mmGB_ADDR_CONFIG = 0x263e,
+    mmGRBM_STATUS_SE0 = 0x2005,
+    mmGRBM_STATUS_SE1 = 0x2006,
+    mmGRBM_GFX_INDEX = 0xc200,
+    mmCC_GC_SHADER_ARRAY_CONFIG = 0x226f,
+    mmGC_USER_SHADER_ARRAY_CONFIG = 0x2270,
+    mmRLC_PG_ALWAYS_ON_CU_MASK = 0xec53,
+    mmSPI_ARB_PRIORITY = 0x31c0,
+    mmSQ_IND_INDEX = 0x2378,
+    mmSQ_IND_DATA = 0x2379,
+    mmSQ_CMD = 0x237b,
+    // golden_settings_polaris11_a11 / polaris11_golden_common_all
+    mmCB_HW_CONTROL = 0x2684,
+    mmCB_HW_CONTROL_2 = 0x2686,
+    mmCB_HW_CONTROL_3 = 0x2683,
+    mmDB_DEBUG2 = 0x260d,
+    mmPA_SC_ENHANCE = 0x22fc,
+    mmPA_SC_LINE_STIPPLE_STATE = 0xc281,
+    mmPA_SC_RASTER_CONFIG_1 = 0xa0d5,
+    mmSQ_CONFIG = 0x2300,
+    mmTA_CNTL_AUX = 0x2542,
+    mmTCC_CTRL = 0x2b80,
+    mmTCP_ADDR_CONFIG = 0x2b05,
+    mmTCP_CHAN_STEER_HI = 0x2b04,
+    mmTCP_CHAN_STEER_LO = 0x2b03,
+    mmVGT_RESET_DEBUG = 0x2232,
+    mmSPI_RESOURCE_RESERVE_CU_0 = 0x31dc,
+    mmSPI_RESOURCE_RESERVE_CU_1 = 0x31dd,
+    mmSPI_RESOURCE_RESERVE_EN_CU_0 = 0x31e6,
+    mmSPI_RESOURCE_RESERVE_EN_CU_1 = 0x31e7,
     mmCOMPUTE_START_X = 0x2e04,
     mmCOMPUTE_PGM_LO = 0x2e0c,
     mmCOMPUTE_PGM_RSRC1 = 0x2e12,
@@ -154,6 +183,12 @@ constexpr uint32_t L1_TLB__ENABLE = 1u << 0, L1_TLB__FRAGMENT = 1u << 1, L1_TLB_
                    L1_TLB__UNMAPPED_PASS_THRU = 1u << 5, L1_TLB__ADVANCED_DRIVER_MODEL = 1u << 6;
 constexpr uint32_t VM_CONTEXT__ENABLE = 1u << 0;
 constexpr uint32_t VM_L2_CNTL__ENABLE_L2_CACHE = 1u << 0;
+constexpr uint32_t GRBM_GFX_INDEX_BROADCAST = 0xe0000000; // SE, SH and instance broadcast
+constexpr uint32_t SQ_IND_INDEX__AUTO_INCR = 1u << 12, SQ_IND_INDEX__FORCE_READ = 1u << 13;
+constexpr uint32_t ixSQ_WAVE_STATUS = 0x12, ixSQ_WAVE_TRAPSTS = 0x13, ixSQ_WAVE_HW_ID = 0x14, ixSQ_WAVE_IB_STS = 0x17,
+                   ixSQ_WAVE_PC_LO = 0x18, ixSQ_WAVE_PC_HI = 0x19, ixSQ_WAVE_SGPRS = 0x200;
+constexpr uint32_t SQ_WAVE_STATUS__VALID = 1u << 16;
+constexpr uint32_t GRBM_STATUS_SE__SPI_BUSY = 1u << 27, GRBM_STATUS_SE__TA_BUSY = 1u << 25;
 
 // SMC indirect registers (smu_7_1_3_d.h) and fields
 enum : uint32_t {
@@ -240,9 +275,10 @@ constexpr uint32_t kSmuBufferSize = 200u * 4096u;
 constexpr uint32_t kPage = 4096;
 
 // Test 4's compute shader, GCN 3 (gfx803). Each lane stores 0xC0DE0000 | its
-// global id into the buffer whose address arrives in user SGPRs s[0:1]; s2 is
-// the workgroup id, v0 the lane's id within the group. Assembled with
-// `llvm-mc -arch=amdgcn -mcpu=gfx803 -show-encoding`:
+// global id into the buffer whose address arrives in user SGPRs s[0:1] with a
+// buffer instruction, and 0xF1A70000 | id 64 KiB further on with a FLAT store
+// (what ACO emits for global memory). s2 is the workgroup id, v0 the lane's id
+// within the group. Assembled with `llvm-mc -arch=amdgcn -mcpu=gfx803`:
 //   s_mov_b32 s4, s0                         ; buffer resource s[4:7]: base
 //   s_and_b32 s5, s1, 0xffff                 ;   base high bits, stride 0
 //   s_mov_b32 s6, -1                         ;   num_records
@@ -252,14 +288,29 @@ constexpr uint32_t kPage = 4096;
 //   v_lshlrev_b32 v1, 2, v3                  ; byte offset
 //   v_or_b32 v2, 0xc0de0000, v3
 //   buffer_store_dword v2, v1, s[4:7], 0 offen
-//   s_waitcnt vmcnt(0)
+//   s_add_u32 s10, s0, 0x10000               ; second buffer, 64 KiB on
+//   s_addc_u32 s11, s1, 0
+//   v_mov_b32 v5, s11
+//   v_add_u32 v4, vcc, s10, v1
+//   v_addc_u32 v5, vcc, v5, 0, vcc
+//   v_or_b32 v6, 0xf1a70000, v3
+//   flat_store_dword v[4:5], v6
+//   s_waitcnt vmcnt(0) lgkmcnt(0)
 //   s_endpgm
 constexpr uint8_t kStoreIdShader[] = {
     0x00, 0x00, 0x84, 0xbe, 0x01, 0xff, 0x05, 0x86, 0xff, 0xff, 0x00, 0x00, 0xc1, 0x00, 0x86, 0xbe,
     0xff, 0x00, 0x87, 0xbe, 0xac, 0x7f, 0x02, 0x00, 0x02, 0x86, 0x08, 0x8e, 0x08, 0x00, 0x06, 0x32,
     0x82, 0x06, 0x02, 0x24, 0xff, 0x06, 0x04, 0x28, 0x00, 0x00, 0xde, 0xc0, 0x00, 0x10, 0x70, 0xe0,
-    0x01, 0x02, 0x01, 0x80, 0x70, 0x0f, 0x8c, 0xbf, 0x00, 0x00, 0x81, 0xbf,
+    0x01, 0x02, 0x01, 0x80, 0x00, 0xff, 0x0a, 0x80, 0x00, 0x00, 0x01, 0x00, 0x01, 0x80, 0x0b, 0x82,
+    0x0b, 0x02, 0x0a, 0x7e, 0x0a, 0x02, 0x08, 0x32, 0x05, 0x6a, 0x1c, 0xd1, 0x05, 0x01, 0xa9, 0x01,
+    0xff, 0x06, 0x0c, 0x28, 0x00, 0x00, 0xa7, 0xf1, 0x00, 0x00, 0x70, 0xdc, 0x04, 0x06, 0x00, 0x00,
+    0x70, 0x00, 0x8c, 0xbf, 0x00, 0x00, 0x81, 0xbf,
 };
+constexpr uint32_t kBufferTag = 0xC0DE0000, kFlatTag = 0xF1A70000, kFlatOutputOffset = 64u << 10;
+// The wave probe's shader spins forever (s_branch -1; s_endpgm) so its waves
+// can be found with SQ_IND_INDEX and then killed with SQ_CMD.
+constexpr uint8_t kSpinShader[] = {0xff, 0xff, 0x82, 0xbf, 0x00, 0x00, 0x81, 0xbf};
+constexpr uint64_t kSpinShaderOffset = kShaderOffset + 4096;
 static_assert(sizeof kStoreIdShader % 4 == 0);
 
 struct Gpu {
@@ -741,6 +792,95 @@ void cp_gfx_resume(const Gpu &g, Ring &ring) {
 
 // gfx_v8_0_gpu_init's shader memory setup for VMID 0: uncached, unaligned
 // access allowed, no flat apertures in use.
+// gfx_v8_0_init_golden_registers (Polaris11/12) and the SPI part of
+// gfx_v8_0_constants_init. Each entry: register, mask, value; a full mask
+// writes the value as is (amdgpu_device_program_register_sequence).
+void apply_golden_registers(const Gpu &g) {
+    static const uint32_t seq[] = {
+        mmCB_HW_CONTROL, 0x0000f3cf, 0x00007208,
+        mmCB_HW_CONTROL_2, 0x0f000000, 0x0f000000,
+        mmCB_HW_CONTROL_3, 0x000001ff, 0x00000040,
+        mmDB_DEBUG2, 0xf00fffff, 0x00000400,
+        mmPA_SC_ENHANCE, 0xffffffff, 0x20000001,
+        mmPA_SC_LINE_STIPPLE_STATE, 0x0000ff0f, 0x00000000,
+        mmPA_SC_RASTER_CONFIG, 0x3f3fffff, 0x16000012,
+        mmPA_SC_RASTER_CONFIG_1, 0x0000003f, 0x00000000,
+        mmRLC_CGCG_CGLS_CTRL, 0x00000003, 0x0001003c,
+        mmRLC_CGCG_CGLS_CTRL_3D, 0xffffffff, 0x0001003c,
+        mmSQ_CONFIG, 0x07f80000, 0x01180000,
+        mmTA_CNTL_AUX, 0x000f000f, 0x000b0000,
+        mmTCC_CTRL, 0x00100000, 0xf31fff7f,
+        mmTCP_ADDR_CONFIG, 0x000003ff, 0x000000f3,
+        mmTCP_CHAN_STEER_HI, 0xffffffff, 0x00000000,
+        mmTCP_CHAN_STEER_LO, 0xffffffff, 0x00003210,
+        mmVGT_RESET_DEBUG, 0x00000004, 0x00000004,
+        mmGRBM_GFX_INDEX, 0xffffffff, GRBM_GFX_INDEX_BROADCAST,
+        mmGB_ADDR_CONFIG, 0xffffffff, 0x22011002,
+        mmSPI_RESOURCE_RESERVE_CU_0, 0xffffffff, 0x00000800,
+        mmSPI_RESOURCE_RESERVE_CU_1, 0xffffffff, 0x00000800,
+        mmSPI_RESOURCE_RESERVE_EN_CU_0, 0xffffffff, 0x00FF7FBF,
+        mmSPI_RESOURCE_RESERVE_EN_CU_1, 0xffffffff, 0x00FF7FAF,
+    };
+    for (size_t i = 0; i < sizeof seq / sizeof seq[0]; i += 3) {
+        const uint32_t reg = seq[i], andMask = seq[i + 1], orMask = seq[i + 2];
+        g.wr(reg, andMask == 0xffffffff ? orMask : (g.rd(reg) & ~andMask) | (orMask & andMask));
+    }
+    g.mask(mmSPI_ARB_PRIORITY, 0xfff, 2u << 0 | 2u << 3 | 2u << 6 | 2u << 9); // PIPE_ORDER_TS0..3
+}
+
+constexpr uint32_t kMaxSe = 2, kMaxCu = 16;
+
+void select_se(const Gpu &g, uint32_t se, uint32_t cu) { g.wr(mmGRBM_GFX_INDEX, se << 16 | cu); }
+
+// Which compute units exist and are enabled (gfx_v8_0_get_cu_active_bitmap).
+void dump_cus(const Gpu &g) {
+    for (uint32_t se = 0; se < kMaxSe; ++se) {
+        g.wr(mmGRBM_GFX_INDEX, se << 16 | 1u << 30); // this SE, SH 0, all instances
+        const uint32_t cc = g.rd(mmCC_GC_SHADER_ARRAY_CONFIG), user = g.rd(mmGC_USER_SHADER_ARRAY_CONFIG);
+        const uint32_t active = ~((cc | user) >> 16) & 0xff;
+        printf("  SE%u: CC_GC_SHADER_ARRAY_CONFIG 0x%08x GC_USER_SHADER_ARRAY_CONFIG 0x%08x active CUs 0x%02x\n", se,
+               cc, user, active);
+    }
+    g.wr(mmGRBM_GFX_INDEX, GRBM_GFX_INDEX_BROADCAST);
+    printf("  RLC_PG_ALWAYS_ON_CU_MASK 0x%08x SQ_CONFIG 0x%08x TCP_ADDR_CONFIG 0x%08x SPI_ARB_PRIORITY 0x%08x\n",
+           g.rd(mmRLC_PG_ALWAYS_ON_CU_MASK), g.rd(mmSQ_CONFIG), g.rd(mmTCP_ADDR_CONFIG), g.rd(mmSPI_ARB_PRIORITY));
+}
+
+uint32_t wave_read(const Gpu &g, uint32_t simd, uint32_t wave, uint32_t index) { // wave_read_ind
+    g.wr(mmSQ_IND_INDEX, wave | simd << 4 | index << 16 | SQ_IND_INDEX__FORCE_READ);
+    return g.rd(mmSQ_IND_DATA);
+}
+
+// Lists live waves on every CU (gfx_v8_0_read_wave_data); returns how many.
+unsigned dump_waves(const Gpu &g, unsigned maxShown) {
+    unsigned found = 0;
+    for (uint32_t se = 0; se < kMaxSe; ++se)
+        for (uint32_t cu = 0; cu < kMaxCu; ++cu) {
+            select_se(g, se, cu);
+            for (uint32_t simd = 0; simd < 4; ++simd)
+                for (uint32_t wave = 0; wave < 10; ++wave) {
+                    const uint32_t status = wave_read(g, simd, wave, ixSQ_WAVE_STATUS);
+                    if (!(status & SQ_WAVE_STATUS__VALID) || status == 0xffffffff) continue;
+                    if (found++ >= maxShown) continue;
+                    const uint32_t pcLo = wave_read(g, simd, wave, ixSQ_WAVE_PC_LO);
+                    const uint32_t pcHi = wave_read(g, simd, wave, ixSQ_WAVE_PC_HI);
+                    const uint32_t hwId = wave_read(g, simd, wave, ixSQ_WAVE_HW_ID);
+                    const uint32_t trap = wave_read(g, simd, wave, ixSQ_WAVE_TRAPSTS);
+                    const uint32_t ib = wave_read(g, simd, wave, ixSQ_WAVE_IB_STS);
+                    g.wr(mmSQ_IND_INDEX, wave | simd << 4 | ixSQ_WAVE_SGPRS << 16 | SQ_IND_INDEX__FORCE_READ |
+                                             SQ_IND_INDEX__AUTO_INCR);
+                    uint32_t sgpr[4];
+                    for (uint32_t &v : sgpr) v = g.rd(mmSQ_IND_DATA);
+                    printf("  wave SE%u CU%u SIMD%u W%u: STATUS 0x%08x PC 0x%04x%08x HW_ID 0x%08x TRAPSTS 0x%08x "
+                           "IB_STS 0x%08x s0-s3 %08x %08x %08x %08x\n",
+                           se, cu, simd, wave, status, pcHi & 0xffff, pcLo, hwId, trap, ib, sgpr[0], sgpr[1], sgpr[2],
+                           sgpr[3]);
+                }
+        }
+    g.wr(mmGRBM_GFX_INDEX, GRBM_GFX_INDEX_BROADCAST);
+    return found;
+}
+
 void init_shader_memory(const Gpu &g) {
     g.wr(mmSH_STATIC_MEM_CONFIG, 1u << 0 | 1u << 1 | 3u << 3); // SWIZZLE_ENABLE, ELEMENT_SIZE 1, INDEX_STRIDE 3
     g.wr(mmSRBM_GFX_CNTL, 0);                                  // select ME 0, pipe 0, queue 0, VMID 0
@@ -886,6 +1026,11 @@ int gfx_ring_test(const Bus &bus, const char *fwDir, const char *chip, bool dire
         rlc_resume(g, nullptr);
     }
 
+    printf("Applying Polaris11 golden registers\n");
+    apply_golden_registers(g);
+    init_shader_memory(g);
+    dump_cus(g);
+
     printf("Starting the GFX ring\n");
     Ring ring{g};
     cp_gfx_resume(g, ring);
@@ -943,14 +1088,7 @@ int gfx_ring_test(const Bus &bus, const char *fwDir, const char *chip, bool dire
 
     // 5. A compute shader: DISPATCH_DIRECT on the GFX ring, as radeonsi does
     // on GFX8 (si_emit_dispatch_packets), with registers from si_compute.c.
-    if (!failures) {
-        init_shader_memory(g);
-        for (size_t i = 0; i < sizeof kStoreIdShader; i += 4) *g.cpu(kShaderOffset + i) = le32(kStoreIdShader + i);
-        for (uint32_t i = 0; i < kGroups * kGroupSize; ++i) *g.cpu(kOutputOffset + 4u * i) = 0;
-        g.publish();
-        const uint64_t pgm = g.mc(kShaderOffset), out = g.mc(kOutputOffset);
-        printf("Dispatching %u workgroups of %u lanes (shader at MC 0x%llx, GB_ADDR_CONFIG 0x%08x)\n", kGroups,
-               kGroupSize, (unsigned long long)pgm, g.rd(mmGB_ADDR_CONFIG));
+    auto dispatch = [&](uint64_t pgm, uint32_t groups, uint64_t userData) {
         ring.emit(packet3(PACKET3_ACQUIRE_MEM, 5)); // fresh instruction and constant caches
         ring.emit(COHER_SH_ICACHE_ACTION_ENA | COHER_SH_KCACHE_ACTION_ENA | COHER_TC_ACTION_ENA | COHER_TCL1_ACTION_ENA);
         ring.emit(0xffffffff); // CP_COHER_SIZE
@@ -961,38 +1099,95 @@ int gfx_ring_test(const Bus &bus, const char *fwDir, const char *chip, bool dire
         set_sh_regs(ring, mmCOMPUTE_START_X, {0, 0, 0, kGroupSize, 1, 1}); // START_XYZ, NUM_THREAD_XYZ
         set_sh_regs(ring, mmCOMPUTE_PGM_LO, {uint32_t(pgm >> 8), uint32_t(pgm >> 40) & 0xff});
         set_sh_regs(ring, mmCOMPUTE_PGM_RSRC1,
-                    {1u << 6,                  // RSRC1: VGPRS 0 (4 VGPRs), SGPRS 1 (16 SGPRs)
+                    {1u << 0 | 2u << 6,        // RSRC1: VGPRS 1 (8 VGPRs), SGPRS 2 (24 SGPRs)
                      2u << 1 | 1u << 7});      // RSRC2: USER_SGPR 2, TGID_X_EN
         set_sh_regs(ring, mmCOMPUTE_RESOURCE_LIMITS,
                     {0, 0xffffffff, 0xffffffff, 0, 0xffffffff, 0xffffffff}); // limits, CU masks SE0/1, TMPRING, SE2/3
-        set_sh_regs(ring, mmCOMPUTE_USER_DATA_0, {uint32_t(out), uint32_t(out >> 32)});
+        set_sh_regs(ring, mmCOMPUTE_USER_DATA_0, {uint32_t(userData), uint32_t(userData >> 32)});
         ring.emit(packet3_compute(PACKET3_DISPATCH_DIRECT, 3));
-        ring.emit(kGroups);
+        ring.emit(groups);
         ring.emit(1);
         ring.emit(1);
         ring.emit(1u << 0 | 1u << 2); // COMPUTE_SHADER_EN, FORCE_START_AT_000
         emit_fence(ring, fence, ++seq);
         ring.commit();
-        ok = poll(
+    };
+    auto wait_fence = [&](unsigned timeoutUs) {
+        return poll(
             [&] {
                 g.invalidate();
                 return *g.cpu(kWritebackOffset + kFenceSlot);
             },
-            seq, got, 1000000);
-        uint32_t wrong = 0, firstBad = 0, firstVal = 0;
-        g.invalidate();
-        for (uint32_t i = 0; i < kGroups * kGroupSize; ++i) {
-            const uint32_t v = *g.cpu(kOutputOffset + 4u * i);
-            if (v != (0xC0DE0000u | i) && !wrong++) {
-                firstBad = i;
-                firstVal = v;
-            }
+            seq, got, timeoutUs);
+    };
+    constexpr uint32_t kSentinel = 0xAAAAAAAA, kLanes = kGroups * kGroupSize;
+    if (!failures) {
+        for (size_t i = 0; i < sizeof kStoreIdShader; i += 4) *g.cpu(kShaderOffset + i) = le32(kStoreIdShader + i);
+        for (uint32_t i = 0; i < kLanes; ++i) {
+            *g.cpu(kOutputOffset + 4u * i) = kSentinel;
+            *g.cpu(kOutputOffset + kFlatOutputOffset + 4u * i) = kSentinel;
         }
-        printf("Test 4, compute shader: %s (fence %s, %u of %u values wrong", ok && !wrong ? "PASS" : "FAIL",
-               ok ? "signalled" : "timed out", wrong, kGroups * kGroupSize);
-        if (wrong) printf("; first at %u = 0x%08x", firstBad, firstVal);
-        printf(")\n");
-        failures += !(ok && !wrong);
+        g.publish();
+        const uint64_t pgm = g.mc(kShaderOffset), out = g.mc(kOutputOffset);
+        printf("Dispatching %u workgroups of %u lanes (shader at MC 0x%llx, output at MC 0x%llx, GB_ADDR_CONFIG 0x%08x)\n",
+               kGroups, kGroupSize, (unsigned long long)pgm, (unsigned long long)out, g.rd(mmGB_ADDR_CONFIG));
+        dispatch(pgm, kGroups, out);
+        ok = wait_fence(1000000);
+        printf("  fence %s; GRBM_STATUS 0x%08x SE0 0x%08x SE1 0x%08x\n", ok ? "signalled" : "timed out",
+               g.rd(mmGRBM_STATUS), g.rd(mmGRBM_STATUS_SE0), g.rd(mmGRBM_STATUS_SE1));
+        g.invalidate();
+        bool allGood = ok;
+        for (int flat = 0; flat < 2; ++flat) {
+            const uint32_t tag = flat ? kFlatTag : kBufferTag;
+            const uint64_t base = kOutputOffset + (flat ? kFlatOutputOffset : 0);
+            uint32_t wrong = 0, untouched = 0, firstBad = 0, firstVal = 0;
+            for (uint32_t i = 0; i < kLanes; ++i) {
+                const uint32_t v = *g.cpu(base + 4u * i);
+                if (v == (tag | i)) continue;
+                untouched += v == kSentinel;
+                if (!wrong++) {
+                    firstBad = i;
+                    firstVal = v;
+                }
+            }
+            printf("Test %s, compute shader %s store: %s (%u of %u values wrong, %u untouched", flat ? "5" : "4",
+                   flat ? "FLAT" : "buffer", ok && !wrong ? "PASS" : "FAIL", wrong, kLanes, untouched);
+            if (wrong) printf("; first at %u = 0x%08x", firstBad, firstVal);
+            printf(")\n");
+            failures += !(ok && !wrong);
+            allGood &= !wrong;
+        }
+        if (!allGood) {
+            // Did the stores land somewhere else in our area? Skip the shader,
+            // which holds both tags as literals.
+            unsigned shown = 0;
+            for (uint64_t off = 0; off < kAreaSize; off += 4) {
+                if (off >= kShaderOffset && off < kShaderOffset + 8192) continue;
+                if (off >= kOutputOffset && off < kOutputOffset + kFlatOutputOffset + 4u * kLanes) continue;
+                const uint32_t v = *g.cpu(off);
+                const uint32_t hi = v & 0xffff0000;
+                if ((hi == kBufferTag || hi == kFlatTag) && (v & 0xffff) < kLanes && shown++ < 8)
+                    printf("  stray store at area offset 0x%llx (MC 0x%llx): 0x%08x\n", (unsigned long long)off,
+                           (unsigned long long)g.mc(off), v);
+            }
+            if (!shown) printf("  no shader values anywhere else in the 4 MiB work area\n");
+
+            // Wave probe: launch one group of a shader that spins, look for its
+            // waves, then kill them (gfx_v8_0_ring_soft_recovery).
+            printf("Wave probe: dispatching one group of a spinning shader\n");
+            for (size_t i = 0; i < sizeof kSpinShader; i += 4) *g.cpu(kSpinShaderOffset + i) = le32(kSpinShader + i);
+            g.publish();
+            dispatch(g.mc(kSpinShaderOffset), 1, out);
+            sleep_us(50000);
+            printf("  GRBM_STATUS 0x%08x SE0 0x%08x SE1 0x%08x\n", g.rd(mmGRBM_STATUS), g.rd(mmGRBM_STATUS_SE0),
+                   g.rd(mmGRBM_STATUS_SE1));
+            const unsigned waves = dump_waves(g, 4);
+            printf("  %u live wave(s)%s\n", waves, waves ? "" : ": the dispatch launched nothing");
+            g.wr(mmSQ_CMD, 3u << 0 | 1u << 4 | 1u << 7 | 0u << 28); // KILL, broadcast, VMID 0
+            const bool drained = wait_fence(1000000);
+            printf("  after SQ kill: fence %s, %u live wave(s)\n", drained ? "signalled" : "timed out",
+                   dump_waves(g, 0));
+        }
     }
 
     g.invalidate();

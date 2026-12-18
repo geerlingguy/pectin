@@ -51,7 +51,7 @@ This is a stopgap. A native display would be an IOMobileFramebuffer service for 
 1. A `SET_UCONFIG_REG` packet writes a scratch register (amdgpu's ring test).
 2. A `WRITE_DATA` packet writes a dword to VRAM.
 3. An `EVENT_WRITE_EOP` fence lands in VRAM after a cache flush.
-4. A compute shader runs: 16 workgroups of 64 lanes, dispatched from the GFX ring, each lane storing `0xC0DE0000 | id` into a VRAM buffer that the tool checks. The shader is 60 bytes of hand-assembled GCN 3 code, listed in [gfx8.cpp](gfx8.cpp).
+4. A compute shader runs: 16 workgroups of 64 lanes, dispatched from the GFX ring after the Polaris11 golden registers are applied. Each lane stores `0xC0DE0000 | id` into a VRAM buffer with a buffer instruction (test 4) and `0xF1A70000 | id` into a second buffer with a FLAT store, the kind Mesa's ACO compiler emits (test 5). The shader is hand-assembled GCN 3 code, listed in [gfx8.cpp](gfx8.cpp). If either store fails, the tool searches its VRAM work area for stray stores, then dispatches a shader that spins forever, lists its waves through the SQ debug registers and kills them.
 
 The ring, its write-back slots and the fences sit in the top 1 MiB of the VRAM aperture. The GPU never reaches system memory, so no bus mastering, GART or interrupts are involved, and completion is polled. The display keeps running.
 
