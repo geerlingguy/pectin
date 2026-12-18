@@ -72,10 +72,42 @@ slot_entry(nir_builder *b, struct lower_state *st, nir_def *index, unsigned comp
                                    .access = ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE);
 }
 
+/*
+ * The address of byte 'offset' of the buffer at slot 'index'. Constant terms
+ * of the 32-bit offset are added after the widening to 64 bits, so that
+ * accesses at x, x + 4, x + 8, ... share one base and differ by a constant:
+ * only then can nir_opt_load_store_vectorize merge them (u2u64(x + 4) is not
+ * u2u64(x) + 4 as far as NIR knows, since the 32-bit add could wrap). Buffer
+ * offsets stay far below 4 GiB, so splitting them changes nothing. Without
+ * this, llama.cpp's float4 loads became one flat_load_dword each, with its
+ * own 64-bit address arithmetic.
+ */
 static nir_def *
 slot_address(nir_builder *b, struct lower_state *st, nir_def *index, nir_def *offset)
 {
-   return nir_iadd(b, slot_entry(b, st, index, 0), nir_u2u64(b, offset));
+   nir_def *entry = slot_entry(b, st, index, 0);
+   if (offset->bit_size != 32 || offset->num_components != 1)
+      return nir_iadd(b, entry, nir_u2u64(b, offset));
+   int64_t c = 0;
+   nir_scalar x = nir_get_scalar(offset, 0);
+   for (int depth = 0; depth < 8 && nir_scalar_is_alu(x) && nir_scalar_alu_op(x) == nir_op_iadd; depth++) {
+      nir_scalar l = nir_scalar_chase_alu_src(x, 0), r = nir_scalar_chase_alu_src(x, 1);
+      if (nir_scalar_is_const(r)) {
+         c += (int32_t)nir_scalar_as_uint(r);
+         x = l;
+      } else if (nir_scalar_is_const(l)) {
+         c += (int32_t)nir_scalar_as_uint(l);
+         x = r;
+      } else {
+         break;
+      }
+   }
+   if (nir_scalar_is_const(x)) {
+      c += (int64_t)(uint32_t)nir_scalar_as_uint(x);
+      return nir_iadd_imm(b, entry, c);
+   }
+   nir_def *base = nir_iadd(b, entry, nir_u2u64(b, nir_mov_scalar(b, x)));
+   return c ? nir_iadd_imm(b, base, c) : base;
 }
 
 static bool
