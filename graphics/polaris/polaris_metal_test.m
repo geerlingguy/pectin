@@ -188,6 +188,9 @@ static void on_crash(int sig, siginfo_t *info, void *ctx) {
 /* --hold SECONDS: the aliasing pass waits this long, GPU idle, between
  * filling and checking (VRAM that loses data over time shows up then). */
 static int gScanHold;
+/* --bursts: during the hold, a short GPU job every 250 ms (the memory clock
+ * then switches up and down, as between llama.cpp's command buffers). */
+static int gScanBursts;
 
 static int vram_scan(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     NSError *err = nil;
@@ -285,7 +288,21 @@ static int vram_scan(id<MTLDevice> dev, id<MTLCommandQueue> q) {
             [e dispatchThreads:MTLSizeMake(words, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         });
     }
-    if (gScanHold > 0) {
+    if (gScanHold > 0 && gScanBursts) {
+        printf("  (waiting %d s, with a short GPU job every 250 ms, before checking)\n", gScanHold);
+        id<MTLBuffer> scratch = [dev newBufferWithLength:4u << 20 options:MTLResourceStorageModeShared];
+        const uint32_t sw = (4u << 20) / 4;
+        struct { uint32_t seed, base; } sp = {0, 0};
+        for (int t = 0; t < gScanHold * 4 && scratch; ++t) {
+            run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+                [e setComputePipelineState:afill];
+                [e setBuffer:scratch offset:0 atIndex:0];
+                [e setBytes:&sp length:sizeof sp atIndex:1];
+                [e dispatchThreads:MTLSizeMake(sw, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            });
+            usleep(250000);
+        }
+    } else if (gScanHold > 0) {
         printf("  (waiting %d s with the GPU idle before checking)\n", gScanHold);
         sleep((unsigned)gScanHold);
     }
@@ -375,6 +392,7 @@ int main(int argc, char **argv) {
         id<MTLCommandQueue> q = [dev newCommandQueue];
         for (int i = 1; i < argc; ++i)
             if (!strcmp(argv[i], "--hold") && i + 1 < argc) gScanHold = atoi(argv[i + 1]);
+            else if (!strcmp(argv[i], "--bursts")) gScanBursts = 1;
         for (int i = 1; i < argc; ++i)
             if (!strcmp(argv[i], "--vram-scan")) return vram_scan(dev, q);
 
