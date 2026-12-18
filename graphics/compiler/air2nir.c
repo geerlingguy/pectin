@@ -3863,27 +3863,31 @@ sgmat_index(struct ctx *c, LLVMValueRef v, unsigned comp)
    return nir_u2u32(&c->b, nir_channel(&c->b, d, comp));
 }
 
-static bool
-sgmat_const_bool(LLVMValueRef v)
-{
-   return LLVMIsAConstantInt(v) && LLVMConstIntGetZExtValue(v) != 0;
-}
-
-/* element offsets (in elements) of this lane's two elements; elements_per_row 'epr',
- * origin (x = column, y = row) */
+/* element offsets (in elements) of this lane's two elements. AIR passes the
+ * source's extent (unused here), the strides of a column and of a row step
+ * (<1, elements_per_row>; swapped for a transposed load or store) and the
+ * origin, all <2 x i64> (x = column, y = row): element (r, c) is at
+ * (origin.x + c) * stride.x + (origin.y + r) * stride.y. */
 static void
-sgmat_offsets(struct ctx *c, LLVMValueRef epr_v, LLVMValueRef org_v, bool transpose, nir_def *off[2])
+sgmat_offsets(struct ctx *c, LLVMValueRef stride_v, LLVMValueRef org_v, nir_def *off[2])
 {
    nir_builder *b = &c->b;
-   nir_def *epr = sgmat_index(c, epr_v, 0);
+   nir_def *sx = sgmat_index(c, stride_v, 0), *sy = sgmat_index(c, stride_v, 1);
    nir_def *ox = sgmat_index(c, org_v, 0), *oy = sgmat_index(c, org_v, 1);
    nir_def *l = sgmat_lane(b), *r = sgmat_row(b, l), *col = sgmat_col(b, l);
-   for (unsigned j = 0; j < 2; j++) {
-      nir_def *cj = nir_iadd_imm(b, col, j);
-      /* transposed: element (r, c) is the stored matrix's (c, r) */
-      nir_def *mr = transpose ? cj : r, *mc = transpose ? r : cj;
-      off[j] = nir_iadd(b, nir_imul(b, nir_iadd(b, oy, mr), epr), nir_iadd(b, ox, mc));
-   }
+   nir_def *rowoff = nir_imul(b, nir_iadd(b, oy, r), sy);
+   for (unsigned j = 0; j < 2; j++)
+      off[j] = nir_iadd(b, rowoff, nir_imul(b, nir_iadd(b, ox, nir_iadd_imm(b, col, j)), sx));
+}
+
+/* whether a <2 x i64> stride's x is the constant 1 (a row's elements are adjacent) */
+static bool
+sgmat_unit_x(LLVMValueRef stride_v)
+{
+   if (!LLVMIsAConstant(stride_v))
+      return false;
+   LLVMValueRef e = LLVMGetAggregateElement(stride_v, 0);
+   return e && LLVMIsAConstantInt(e) && LLVMConstIntGetZExtValue(e) == 1;
 }
 
 static nir_def *
@@ -3915,7 +3919,7 @@ emit_sgmat_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigned nar
          set_def(c, inst, nir_vec2(b, v, v));
       return;
    }
-   if (starts(op, "init_diagonal.") && nargs >= 1) {
+   if ((starts(op, "init_diag.") || starts(op, "init_diagonal.")) && nargs >= 1) {
       nir_def *v = sgmat_to(b, getd(c, LLVMGetOperand(inst, 0)), rbits);
       if (c->failed)
          return;
@@ -3936,15 +3940,10 @@ emit_sgmat_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigned nar
          return;
       }
       unsigned mbits = sgmat_mem_bits(name);
-      const bool transpose = sgmat_const_bool(LLVMGetOperand(inst, pi + 3));
-      if (!LLVMIsAConstantInt(LLVMGetOperand(inst, pi + 3))) {
-         char *is = LLVMPrintValueToString(inst);
-         fail(c, "%s with a run-time transpose flag: %.400s", name, is);
-         LLVMDisposeMessage(is);
-         return;
-      }
+      LLVMValueRef stride_v = LLVMGetOperand(inst, pi + 2);
+      const bool adjacent = sgmat_unit_x(stride_v);
       nir_def *off[2];
-      sgmat_offsets(c, LLVMGetOperand(inst, pi + 1), LLVMGetOperand(inst, pi + 2), transpose, off);
+      sgmat_offsets(c, stride_v, LLVMGetOperand(inst, pi + 3), off);
       nir_def *m = is_store ? getd(c, LLVMGetOperand(inst, 0)) : NULL;
       if (c->failed)
          return;
@@ -3953,7 +3952,7 @@ emit_sgmat_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigned nar
          mbits = vbits;
       const unsigned esz = mbits / 8;
       struct aval q = *p;
-      if (!transpose) {
+      if (adjacent) {
          /* the two elements are next to each other */
          q.offset = nir_iadd(b, p->offset, nir_imul_imm(b, off[0], esz));
          if (is_store)
