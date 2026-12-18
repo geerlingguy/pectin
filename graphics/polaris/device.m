@@ -503,7 +503,8 @@ static int polaris_open(io_service_t service) {
     NSString *_label;
     uint8_t *_host;      /* host copy (shared and managed); NULL for private */
     uint64_t _hostBytes; /* bytes of _host: _allocLength, or _length for a client's memory */
-    id _deallocator;     /* newBufferWithBytesNoCopy: _host is the client's; this block frees it */
+    id _deallocator;     /* newBufferWithBytesNoCopy: _host is the client's; this block (or nil) frees it */
+    BOOL _clientHost;    /* newBufferWithBytesNoCopy: _host is the client's, never freed here */
     uint64_t _length, _allocLength, _offset; /* aperture offset */
     NSUInteger _options;
     uint64_t _syncedHash; /* hash of the host copy when it last matched VRAM */
@@ -519,7 +520,7 @@ static int polaris_open(io_service_t service) {
     if (_deallocator) {
         ((void (*)(id, void *, NSUInteger))block_invoke(_deallocator))(_deallocator, _host, (NSUInteger)_length);
         [_deallocator release];
-    } else if (_hostBytes == _allocLength) {
+    } else if (!_clientHost) {
         free(_host);
     }
     [_label release];
@@ -1483,6 +1484,7 @@ POLARIS_FORWARDING("MTLCompiler")
     b->_options = options;
     b->_host = ptr;
     b->_hostBytes = length;
+    b->_clientHost = YES;
     b->_deallocator = [deallocator copy];
     return b;
 }
