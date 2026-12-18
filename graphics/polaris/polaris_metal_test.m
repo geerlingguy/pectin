@@ -229,6 +229,124 @@ static int gScanBursts;
  * instead of filling it on the GPU, and checks only after all are written. */
 static int gScanStaged;
 
+static NSString *const kPerfSource = @
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "kernel void empty(device uint *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
+    "    if (i == 0xffffffffu) out[0] = 1;\n"
+    "}\n"
+    "kernel void read4(device const float4 *a [[buffer(0)]], device float *out [[buffer(1)]],\n"
+    "                  constant uint &n [[buffer(2)]], uint i [[thread_position_in_grid]],\n"
+    "                  uint total [[threads_per_grid]]) {\n"
+    "    float4 s = 0;\n"
+    "    for (uint j = i; j < n; j += total) s += a[j];\n"
+    "    if (s.x == 12345.0f) out[i & 1023] = s.y + s.z + s.w;\n"
+    "}\n"
+    "kernel void read4u(device const float4 *a [[buffer(0)]], device float *out [[buffer(1)]],\n"
+    "                   constant uint &n [[buffer(2)]], uint i [[thread_position_in_grid]],\n"
+    "                   uint total [[threads_per_grid]]) {\n"
+    "    float4 s = 0;\n"
+    "    for (uint j = i; j < n; j += 4 * total) {\n"
+    "        s += a[j];\n"
+    "        if (j + total < n) s += a[j + total];\n"
+    "        if (j + 2 * total < n) s += a[j + 2 * total];\n"
+    "        if (j + 3 * total < n) s += a[j + 3 * total];\n"
+    "    }\n"
+    "    if (s.x == 12345.0f) out[i & 1023] = s.y + s.z + s.w;\n"
+    "}\n"
+    "kernel void copy4(device const float4 *a [[buffer(0)]], device float4 *b [[buffer(1)]],\n"
+    "                  uint i [[thread_position_in_grid]]) {\n"
+    "    b[i] = a[i];\n"
+    "}\n";
+
+/* --perf: dispatch overhead and VRAM bandwidth, for tuning the driver.
+ * Each figure is the best of 3 command buffers. */
+static int perf(id<MTLDevice> dev, id<MTLCommandQueue> q) {
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:kPerfSource options:nil error:&err];
+    NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *p = [NSMutableDictionary dictionary];
+    for (NSString *n in @[ @"empty", @"read4", @"read4u", @"copy4" ]) {
+        id<MTLFunction> f = [lib newFunctionWithName:n];
+        id<MTLComputePipelineState> ps = f ? [dev newComputePipelineStateWithFunction:f error:&err] : nil;
+        if (!ps) {
+            printf("%s did not compile: %s\n", n.UTF8String, err.localizedDescription.UTF8String);
+            return 1;
+        }
+        p[n] = ps;
+    }
+    const NSUInteger size = 256u << 20;
+    id<MTLBuffer> a = [dev newBufferWithLength:size options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> b = [dev newBufferWithLength:size options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> out = [dev newBufferWithLength:4096 options:MTLResourceStorageModePrivate];
+    if (!a || !b || !out) {
+        printf("no VRAM for the test buffers\n");
+        return 1;
+    }
+    double (^best)(void (^)(id<MTLComputeCommandEncoder>)) = ^double(void (^enc)(id<MTLComputeCommandEncoder>)) {
+        double m = 1e9;
+        for (int r = 0; r < 4; ++r) { /* the first run compiles the dispatch variant */
+            const double t = now_s();
+            if (!run_compute(q, enc)) return -1;
+            const double dt = now_s() - t;
+            if (r && dt < m) m = dt;
+        }
+        return m;
+    };
+    printf("\n===== Results =====\n");
+    const double one = best(^(id<MTLComputeCommandEncoder> e) {
+        [e setComputePipelineState:p[@"empty"]];
+        [e setBuffer:out offset:0 atIndex:0];
+        [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    });
+    printf("PERF command buffer with 1 empty dispatch: %.1f us\n", one * 1e6);
+    for (int k = 0; k < 2; ++k) {
+        const NSUInteger n = k ? 2000 : 200;
+        const double t = best(^(id<MTLComputeCommandEncoder> e) {
+            [e setComputePipelineState:p[@"empty"]];
+            [e setBuffer:out offset:0 atIndex:0];
+            for (NSUInteger i = 0; i < n; ++i)
+                [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        });
+        printf("PERF %lu empty dispatches in one command buffer: %.2f ms, %.1f us each\n", (unsigned long)n, t * 1e3,
+               (t - one) / (n - 1) * 1e6);
+    }
+    {
+        const NSUInteger n = 200;
+        const double t = best(^(id<MTLComputeCommandEncoder> e) {
+            [e setComputePipelineState:p[@"empty"]];
+            [e setBuffer:out offset:0 atIndex:0];
+            for (NSUInteger i = 0; i < n; ++i)
+                [e dispatchThreadgroups:MTLSizeMake(4096, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        });
+        printf("PERF %lu empty dispatches of 4096x256 threads: %.1f us each\n", (unsigned long)n, (t - one) / n * 1e6);
+    }
+    const uint32_t n4 = (uint32_t)(size / 16);
+    for (NSString *k in @[ @"read4", @"read4u" ])
+        for (NSUInteger groups = 36 * 4; groups <= 36 * 64; groups *= 4) {
+            const double t = best(^(id<MTLComputeCommandEncoder> e) {
+                [e setComputePipelineState:p[k]];
+                [e setBuffer:a offset:0 atIndex:0];
+                [e setBuffer:out offset:0 atIndex:1];
+                [e setBytes:&n4 length:4 atIndex:2];
+                for (int i = 0; i < 4; ++i)
+                    [e dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            });
+            printf("PERF %-6s 4 x 256 MiB, %4lu groups of 256: %.1f GB/s\n", k.UTF8String, (unsigned long)groups,
+                   4.0 * size / (t - one) / 1e9);
+        }
+    {
+        const double t = best(^(id<MTLComputeCommandEncoder> e) {
+            [e setComputePipelineState:p[@"copy4"]];
+            [e setBuffer:a offset:0 atIndex:0];
+            [e setBuffer:b offset:0 atIndex:1];
+            for (int i = 0; i < 4; ++i)
+                [e dispatchThreads:MTLSizeMake(n4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        });
+        printf("PERF copy4 4 x 256 MiB: %.1f GB/s (read + write)\n", 4.0 * 2 * size / (t - one) / 1e9);
+    }
+    return 0;
+}
+
 /* --vram-find HEX: looks for 16 bytes (32 hex digits, 4-byte aligned) in
  * every 256 MiB private buffer the device gives, without writing them: what
  * earlier processes left in VRAM stays there. */
@@ -502,6 +620,8 @@ int main(int argc, char **argv) {
             else if (!strcmp(argv[i], "--staged")) gScanStaged = 1;
         for (int i = 1; i < argc; ++i)
             if (!strcmp(argv[i], "--vram-scan")) return vram_scan(dev, q);
+        for (int i = 1; i < argc; ++i)
+            if (!strcmp(argv[i], "--perf")) return perf(dev, q);
         for (int i = 1; i + 1 < argc; ++i)
             if (!strcmp(argv[i], "--vram-find")) return vram_find(dev, q, argv[i + 1]);
 
