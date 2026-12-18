@@ -34,6 +34,35 @@ static double now_s(void) {
 
 static uint8_t pattern(uint64_t i) { return (uint8_t)(i * 7 + 3); }
 
+/* --vram-scan: fills every 256 MiB private buffer the device gives with a
+ * hash of each word's index and checks it on the GPU, once written by a
+ * kernel and once uploaded from the CPU through a shared buffer (the staged
+ * path a mmap'd model takes). Counts wrong words per 8 MiB chunk. */
+static NSString *const kScanSource = @
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct ScanParams { uint seed; uint base; };\n"
+    "static uint scan_hash(uint x) {\n"
+    "    x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x;\n"
+    "}\n"
+    "kernel void scan_fill(device uint *buf [[buffer(0)]], constant ScanParams &p [[buffer(1)]],\n"
+    "                      uint i [[thread_position_in_grid]]) {\n"
+    "    buf[i] = scan_hash(p.base + i + p.seed * 0x9e3779b9u);\n"
+    "}\n"
+    "kernel void scan_check(device const uint *buf [[buffer(0)]], constant ScanParams &p [[buffer(1)]],\n"
+    "                       device atomic_uint *bad [[buffer(2)]], uint i [[thread_position_in_grid]]) {\n"
+    "    if (buf[i] != scan_hash(p.base + i + p.seed * 0x9e3779b9u))\n"
+    "        atomic_fetch_add_explicit(&bad[i >> 21], 1u, memory_order_relaxed);\n"
+    "}\n";
+static uint32_t scan_hash(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
 static BOOL run(id<MTLCommandQueue> q, void (^encode)(id<MTLBlitCommandEncoder>)) {
     id<MTLCommandBuffer> cb = [q commandBuffer];
     id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
@@ -140,6 +169,87 @@ static void on_crash(int sig, siginfo_t *info, void *ctx) {
     _exit(128 + sig);
 }
 
+
+static int vram_scan(id<MTLDevice> dev, id<MTLCommandQueue> q) {
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:kScanSource options:nil error:&err];
+    id<MTLFunction> ff = [lib newFunctionWithName:@"scan_fill"], cf = [lib newFunctionWithName:@"scan_check"];
+    id<MTLComputePipelineState> fill = ff ? [dev newComputePipelineStateWithFunction:ff error:&err] : nil;
+    id<MTLComputePipelineState> check = cf ? [dev newComputePipelineStateWithFunction:cf error:&err] : nil;
+    if (!fill || !check) {
+        printf("scan kernels did not compile: %s\n", err.localizedDescription.UTF8String);
+        return 1;
+    }
+    const NSUInteger size = 256u << 20;
+    const uint32_t words = (uint32_t)(size / 4);
+    NSMutableArray<id<MTLBuffer>> *bufs = [NSMutableArray array];
+    for (int i = 0; i < 16; ++i) {
+        id<MTLBuffer> b = [dev newBufferWithLength:size options:MTLResourceStorageModePrivate];
+        if (!b) break;
+        [bufs addObject:b];
+    }
+    /* the CPU pass needs room for a 256 MiB staged source buffer */
+    if (bufs.count) [bufs removeLastObject];
+    printf("\n===== VRAM scan: %lu private buffers of 256 MiB =====\n", (unsigned long)bufs.count);
+    id<MTLBuffer> bad = [dev newBufferWithLength:32 * 4 options:MTLResourceStorageModeShared];
+    uint32_t *host = malloc(size);
+    unsigned long totalBad = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        printf("%s:\n", pass ? "Uploaded from the CPU (staged)" : "Written by the GPU");
+        for (NSUInteger k = 0; k < bufs.count; ++k) {
+            id<MTLBuffer> b = bufs[k];
+            struct { uint32_t seed, base; } params = {(uint32_t)(pass * 7 + 1), (uint32_t)(k * words)};
+            const double t0 = now_s();
+            BOOL ok;
+            if (!pass) {
+                ok = run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+                    [e setComputePipelineState:fill];
+                    [e setBuffer:b offset:0 atIndex:0];
+                    [e setBytes:&params length:sizeof params atIndex:1];
+                    [e dispatchThreads:MTLSizeMake(words, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                });
+            } else {
+                for (uint32_t i = 0; i < words; ++i) host[i] = scan_hash(params.base + i + params.seed * 0x9e3779b9u);
+                @autoreleasepool {
+                    id<MTLBuffer> src = [dev newBufferWithBytesNoCopy:host length:size
+                                                              options:MTLResourceStorageModeShared deallocator:nil];
+                    ok = src && run(q, ^(id<MTLBlitCommandEncoder> e) {
+                        [e copyFromBuffer:src sourceOffset:0 toBuffer:b destinationOffset:0 size:size];
+                    });
+                    src = nil;
+                }
+            }
+            const double t1 = now_s();
+            memset(bad.contents, 0, 32 * 4);
+            ok = ok && run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+                [e setComputePipelineState:check];
+                [e setBuffer:b offset:0 atIndex:0];
+                [e setBytes:&params length:sizeof params atIndex:1];
+                [e setBuffer:bad offset:0 atIndex:2];
+                [e dispatchThreads:MTLSizeMake(words, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            });
+            const uint32_t *c = bad.contents;
+            unsigned long n = 0;
+            for (int j = 0; j < 32; ++j) n += c[j];
+            totalBad += n + !ok;
+            printf("  buffer %2lu at GPU address 0x%llx: %s, %lu wrong words (%.0f ms)", (unsigned long)k,
+                   (unsigned long long)b.gpuAddress, ok ? "ran" : "FAILED TO RUN", n, (t1 - t0) * 1e3);
+            if (n) {
+                printf(" in 8 MiB chunks:");
+                for (int j = 0; j < 32; ++j)
+                    if (c[j]) printf(" %d:%u", j, c[j]);
+            }
+            printf("\n");
+        }
+    }
+    free(host);
+    if (totalBad)
+        printf("\nRESULT: VRAM scan found %lu problem(s)\n", totalBad);
+    else
+        printf("\nRESULT: VRAM scan clean\n");
+    return totalBad ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     struct sigaction sa = {0};
@@ -191,6 +301,8 @@ int main(int argc, char **argv) {
                dev.name.UTF8String, (unsigned long long)(dev.recommendedMaxWorkingSetSize >> 20),
                (unsigned long)(dev.maxBufferLength >> 20), dev.isRemovable, dev.isHeadless);
         id<MTLCommandQueue> q = [dev newCommandQueue];
+        for (int i = 1; i < argc; ++i)
+            if (!strcmp(argv[i], "--vram-scan")) return vram_scan(dev, q);
 
         printf("\n===== Results =====\n");
         printf("Fill, through -[MTLBlitCommandEncoder fillBuffer:range:value:]:\n");
