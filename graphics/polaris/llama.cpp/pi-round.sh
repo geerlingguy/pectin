@@ -17,6 +17,7 @@
 #   finallog NGL        progress / result table of that run
 #   prof pp|tg [MODEL]  per-kernel GPU time (PECTIN_POLARIS_PROFILE=1) for pp512 or tg32, default the 3B Q4_K_M
 #   stats pp|tg [MODEL] normal batched run with PECTIN_POLARIS_STATS=1 (time split: upload, record, GPU wait)
+#   dumptg NAME         3B Q4_K_M tg4: compile stats of all kernels and the code (hex) of the last *NAME* variant
 #   llama-mm            patch ~/llama.cpp for GGML_METAL_SIMDGROUP_MM (once) and rebuild it
 # MODEL defaults to the Llama 3.2 1B Q8_0 file in ~/llama.cpp. Any argument of
 # the form NAME=VALUE is exported first (e.g. GGML_METAL_SIMDGROUP_MM=1).
@@ -123,6 +124,13 @@ prof|stats)
     ./build/bin/llama-bench -m $m -ngl 99 -lm none "${t[@]}" -r 1 > /tmp/round-$step.log 2>&1
     echo "exit $?"
     grep -aE "^\||error|failed|PectinPolaris\]" /tmp/round-$step.log | head -45 | cut -c1-260
+    ;;
+dumptg)
+    PECTIN_POLARIS_TRACE=1 PECTIN_POLARIS_DUMP=$1 ./build/bin/llama-bench -m models/Llama-3.2-3B-Instruct-Q4_K_M.gguf -ngl 99 -lm none -p 0 -n 4 -r 1 > /tmp/round-dump.log 2>&1
+    grep -a "compiled " /tmp/round-dump.log | sed 's/.*compiled //' | sort -u | cut -c1-200
+    last=$(grep -ac "\] DUMP" /tmp/round-dump.log)
+    grep -a "\] DUMP" /tmp/round-dump.log | tail -1
+    awk -v want=$last '/\] DUMP/{n++} n==want && /\] CODE/' /tmp/round-dump.log | sed 's/.*CODE //'
     ;;
 llama-mm)
     f=ggml/src/ggml-metal/ggml-metal-device.m
