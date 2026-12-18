@@ -110,7 +110,8 @@ struct delayed_work { int dummy; };
 #define ENOENT 2
 #endif
 #define swap(a, b) do { __typeof__(a) __t = (a); (a) = (b); (b) = __t; } while (0)
-static inline int fls(unsigned x) { return x ? 32 - __builtin_clz(x) : 0; }
+static inline int pm_fls(unsigned x) { return x ? 32 - __builtin_clz(x) : 0; }
+#define fls(x) pm_fls(x) /* macOS libc has its own fls(int) */
 static inline int sysfs_emit_at(char *buf, int at, const char *fmt, ...) { return 0; }
 #define upper_32_bits(n) ((uint32_t)(((uint64_t)(n)) >> 32))
 #define lower_32_bits(n) ((uint32_t)(n))
