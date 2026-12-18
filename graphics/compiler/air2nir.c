@@ -116,6 +116,7 @@ struct ctx {
    struct util_dynarray phis;    /* struct phi_var: phi -> nir_variable */
    struct util_dynarray aggphis; /* struct phi_var: struct phi -> nir_variable *[members] */
    bool has_priv;               /* allocas were translated (indirect derefs to lower) */
+   struct hash_table *sgmat_priv; /* alloca variables holding only simdgroup matrices -> element bytes */
    /* pointers stored in thread memory (an array of buffer pointers), per alloca variable:
     * struct priv_ptrs. Kept there as two words: the offset, and the buffer number with
     * PRIV_PTR_NOT_NULL set unless the pointer is null. */
@@ -1914,22 +1915,42 @@ ptr_root_all_null(struct ctx *c, LLVMValueRef v)
  * LLVM's, except that a simdgroup_matrix's <64 x T> takes only the thread's two
  * elements (see emit_sgmat_call), so that arrays of matrices in thread memory
  * (indexed at run time, as in ggml's mul_mv_mma) need 8 bytes per matrix, not 256. */
+/* only types made of nothing but matrices of one element size (esz bytes), so that a
+ * byte offset in LLVM's layout maps to this one without knowing the type it points
+ * into (constant-index getelementptrs are byte offsets in AIR: see sgmat_byte_offset) */
 static bool
-has_sgmat(LLVMTypeRef t)
+sgmat_pure(LLVMTypeRef t, unsigned *esz)
 {
    switch (LLVMGetTypeKind(t)) {
-   case LLVMVectorTypeKind:
-      return g_keep_subgroup_ops && LLVMGetVectorSize(t) == 64;
+   case LLVMVectorTypeKind: {
+      if (!g_keep_subgroup_ops || LLVMGetVectorSize(t) != 64)
+         return false;
+      LLVMTypeKind ek = LLVMGetTypeKind(LLVMGetElementType(t));
+      const unsigned e = ek == LLVMFloatTypeKind ? 4 : ek == LLVMHalfTypeKind ? 2 : 0;
+      if (!e || (*esz && *esz != e))
+         return false;
+      *esz = e;
+      return true;
+   }
    case LLVMArrayTypeKind:
-      return has_sgmat(LLVMGetElementType(t));
-   case LLVMStructTypeKind:
-      for (unsigned i = 0, n = LLVMCountStructElementTypes(t); i < n; i++)
-         if (has_sgmat(LLVMStructGetTypeAtIndex(t, i)))
-            return true;
-      return false;
+      return sgmat_pure(LLVMGetElementType(t), esz);
+   case LLVMStructTypeKind: {
+      const unsigned n = LLVMCountStructElementTypes(t);
+      for (unsigned i = 0; i < n; i++)
+         if (!sgmat_pure(LLVMStructGetTypeAtIndex(t, i), esz))
+            return false;
+      return n > 0;
+   }
    default:
       return false;
    }
+}
+
+static bool
+has_sgmat(LLVMTypeRef t)
+{
+   unsigned esz = 0;
+   return sgmat_pure(t, &esz);
 }
 
 static uint64_t ty_align(struct ctx *c, LLVMTypeRef t);
@@ -4907,6 +4928,12 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
       }
       nir_variable *var = nir_local_variable_create(b->impl, glsl_array_type(glsl_uint_type(), words, 4),
                                                     "priv");
+      unsigned esz = 0;
+      if (sgmat_pure(LLVMGetAllocatedType(inst), &esz)) {
+         if (!c->sgmat_priv)
+            c->sgmat_priv = _mesa_pointer_hash_table_create(NULL);
+         _mesa_hash_table_insert(c->sgmat_priv, var, (void *)(uintptr_t)esz);
+      }
       struct aval *r = new_val(c, inst, AV_PTR_PRIV);
       r->priv = var;
       r->res = 0;
@@ -4965,6 +4992,11 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
       LLVMValueRef idx = LLVMGetOperand(inst, 1);
       if (c->failed)
          break;
+      if (LLVMIsAConstantInt(idx) && LLVMConstIntGetZExtValue(idx) >= v->num_components) {
+         /* a simdgroup matrix's elements past the thread's own two (see emit_sgmat_call) */
+         set_def(c, inst, nir_undef(b, 1, v->bit_size));
+         break;
+      }
       set_def(c, inst, LLVMIsAConstantInt(idx)
                           ? nir_channel(b, v, (unsigned)LLVMConstIntGetZExtValue(idx))
                           : nir_vector_extract(b, v, nir_u2u32(b, getd(c, idx))));
@@ -4977,6 +5009,10 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
          break;
       /* dynamic index: a select per component (an out-of-range index is
        * poison in LLVM; the vector is left unchanged) */
+      if (LLVMIsAConstantInt(idx) && LLVMConstIntGetZExtValue(idx) >= v->num_components) {
+         set_def(c, inst, v);   /* past a simdgroup matrix's thread elements */
+         break;
+      }
       set_def(c, inst, LLVMIsAConstantInt(idx)
                           ? nir_vector_insert_imm(b, v, s, (unsigned)LLVMConstIntGetZExtValue(idx))
                           : nir_vector_insert(b, v, s, nir_u2u32(b, getd(c, idx))));
@@ -4986,16 +5022,21 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
       nir_def *x = OPD(0), *y = OPD(1);
       if (c->failed)
          break;
-      const unsigned n = LLVMGetNumMaskElements(inst);
+      unsigned n = LLVMGetNumMaskElements(inst), rn, rbits;
+      bool rf;
+      /* a simdgroup matrix result keeps only the thread's two elements */
+      if (type_shape(LLVMTypeOf(inst), &rn, &rbits, &rf) && rn < n)
+         n = rn;
+      const unsigned xl = LLVMGetVectorSize(LLVMTypeOf(LLVMGetOperand(inst, 0)));
       nir_def *comps[16];
       for (unsigned i = 0; i < n && i < 16; i++) {
          int m = LLVMGetMaskValue(inst, i);
          if (m == LLVMGetUndefMaskElem())
             comps[i] = nir_undef(b, 1, x->bit_size);
-         else if ((unsigned)m < x->num_components)
-            comps[i] = nir_channel(b, x, m);
+         else if ((unsigned)m < xl)
+            comps[i] = (unsigned)m < x->num_components ? nir_channel(b, x, m) : nir_undef(b, 1, x->bit_size);
          else
-            comps[i] = nir_channel(b, y, m - x->num_components);
+            comps[i] = (unsigned)m - xl < y->num_components ? nir_channel(b, y, m - xl) : nir_undef(b, 1, y->bit_size);
       }
       set_def(c, inst, n == 1 ? comps[0] : nir_vec(b, comps, n));
       break;
@@ -5059,7 +5100,17 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
       r->nn = p->nn;
       r->cand = p->cand;
       r->which = p->which;
-      r->offset = nir_iadd(b, p->offset, gep_offset(c, inst));
+      nir_def *go = gep_offset(c, inst);
+      struct hash_entry *se = p->kind == AV_PTR_PRIV && c->sgmat_priv
+                                 ? _mesa_hash_table_search(c->sgmat_priv, p->priv) : NULL;
+      if (se && !has_sgmat(LLVMGetGEPSourceElementType(inst))) {
+         /* a byte (or element) step through matrices kept in thread memory: whole
+          * matrices are 64 elements apart in LLVM's layout, 2 in this one */
+         const unsigned esz = (unsigned)(uintptr_t)se->data;
+         nir_def *whole = nir_udiv_imm(b, go, 64 * esz);
+         go = nir_iadd(b, nir_imul_imm(b, whole, 2 * esz), nir_umod_imm(b, go, 64 * esz));
+      }
+      r->offset = nir_iadd(b, p->offset, go);
       break;
    }
    case LLVMLoad: {
@@ -6218,6 +6269,8 @@ mf_air_to_nir_linked(struct mf_device *dev, const void *bitcode, size_t size, co
    _mesa_hash_table_destroy(c.vals, NULL);
    if (c.priv_ptrs)
       _mesa_hash_table_destroy(c.priv_ptrs, NULL);
+   if (c.sgmat_priv)
+      _mesa_hash_table_destroy(c.sgmat_priv, NULL);
    LLVMDisposeTargetData(c.td);
    LLVMDisposeModule(c.mod);
    LLVMContextDispose(lctx);
