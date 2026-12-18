@@ -6,6 +6,7 @@
 #   text [MODEL]        llama-simple, 24 tokens, GPU then CPU
 #   simple [ENV=VAL ...] llama-simple on the GPU with those variables; text and driver lines
 #   bench [MODEL]       llama-bench pp128/tg64 on the GPU
+#   pp [ENV=VAL ...]    llama-bench pp128 only, one repetition, with PECTIN_POLARIS_STATS=1
 # MODEL defaults to the Llama 3.2 1B Q8_0 file in ~/llama.cpp.
 cd ~/llama.cpp || exit 1
 export GGML_METAL_DEVICE_NAME="RX 460" GGML_METAL_SIMDGROUP_REDUCTION=1 GGML_METAL_NO_RESIDENCY=1
@@ -40,6 +41,11 @@ simple)
     echo "exit $?"
     grep -a "France" /tmp/round-simple.log | head -2 | cut -c1-200
     grep -a "PectinPolaris\] " /tmp/round-simple.log | head -60 | cut -c1-300
+    ;;
+pp)
+    for kv in "$@"; do export "$kv"; done
+    PECTIN_POLARIS_STATS=1 ./build/bin/llama-bench -m $model -ngl 99 -lm none -p 128 -n 0 -r 1 > /tmp/round-pp.log 2>&1
+    grep -aE "^\||error|failed|PectinPolaris\]" /tmp/round-pp.log | cut -c1-300
     ;;
 bench)
     [ -n "$1" ] && model=$1
