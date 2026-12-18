@@ -494,7 +494,9 @@ static void batch_dispatch(uint64_t codeOffset, const struct paco_header *h, con
         ib_emit(7u | 4u << 8);
     }
     ib_emit(pm4_type3(PM4_SURFACE_SYNC, 3));
-    ib_emit(first ? COHER_ALL : COHER_CU);
+    static int fullSync = -1;
+    if (fullSync < 0) fullSync = getenv("PECTIN_POLARIS_FULLSYNC") != NULL; /* debug: L2 too, every dispatch */
+    ib_emit(first || fullSync ? COHER_ALL : COHER_CU);
     ib_emit(0xffffffff);
     ib_emit(0);
     ib_emit(0x0a);
@@ -1349,13 +1351,16 @@ static void nan_check_op(const PolarisOp *op) {
             for (uint32_t w = 0; w < d->len[a] / 4 && w < 24; ++w) fprintf(stderr, " %x", ((const uint32_t *)d->bytes[a])[w]);
             fprintf(stderr, "\n");
         }
-        uint32_t shown = 0;
-        fprintf(stderr, "[PectinPolaris]   bad word indexes:");
-        for (uint32_t i = 0; i < n / 4 && shown < 16; ++i)
-            if ((tmp[i] & 0x7f800000u) == 0x7f800000u) {
-                fprintf(stderr, " %u(%08x)", i, tmp[i]);
-                ++shown;
-            }
+        fprintf(stderr, "[PectinPolaris]   bad word ranges:");
+        uint32_t ranges = 0;
+        for (uint32_t i = 0; i < n / 4 && ranges < 40; ++i) {
+            if ((tmp[i] & 0x7f800000u) != 0x7f800000u) continue;
+            uint32_t j = i;
+            while (j + 1 < n / 4 && (tmp[j + 1] & 0x7f800000u) == 0x7f800000u) ++j;
+            fprintf(stderr, " %u-%u(%08x)", i, j, tmp[i]);
+            ++ranges;
+            i = j;
+        }
         fprintf(stderr, "\n");
     }
 }
