@@ -1006,7 +1006,18 @@ static const PolarisVariant *pipeline_variant(PectinPolarisComputePipeline *p, c
     const CFTimeInterval t0 = CFAbsoluteTimeGetCurrent();
     polaris_log("compiling %s for %ux%ux%u", p->_name, local[0], local[1], local[2]);
     const unsigned l[3] = {local[0], local[1], local[2]};
+    /* PECTIN_POLARIS_DUMP=substring (debug): prints the code of matching kernels as hex words */
+    const char *dump = getenv("PECTIN_POLARIS_DUMP");
     if (paco_compile([p->_air bytes], [p->_air length], p->_name, l, tgLen, false, false, &k, err, errlen)) {
+        if (dump && strstr(p->_name, dump)) {
+            fprintf(stderr, "[PectinPolaris] DUMP %s %ux%ux%u rsrc1 0x%08x rsrc2 0x%08x, %u dwords\n", p->_name, l[0], l[1],
+                    l[2], k.h.rsrc1, k.h.rsrc2, k.h.code_dw);
+            for (uint32_t i = 0; i < k.h.code_dw; i += 8) {
+                fprintf(stderr, "[PectinPolaris] CODE");
+                for (uint32_t j = i; j < i + 8 && j < k.h.code_dw; ++j) fprintf(stderr, " %08x", k.code[j]);
+                fprintf(stderr, "\n");
+            }
+        }
         PolarisVariant v = {.h = k.h, .codeBytes = ((uint64_t)k.h.code_dw * 4 + kAlign - 1) & ~(uint64_t)(kAlign - 1)};
         memcpy(v.tgLen, tgLen, sizeof tgLen);
         p->_tgMask = k.tg_mask;
