@@ -1614,6 +1614,48 @@ const_table(struct ctx *c, LLVMValueRef g, const char *gname)
    return a;
 }
 
+/* The pointer an inttoptr's integer was computed from: its address taken with
+ * ptrtoint and then moved by integer arithmetic (rounding up to an alignment,
+ * adding a byte count). NULL if the integer comes from no pointer or from two
+ * different ones. */
+static LLVMValueRef
+int_ptr_source_rec(LLVMValueRef v, struct hash_table *seen, unsigned depth)
+{
+   if (!LLVMIsAInstruction(v) || depth > 32 || _mesa_hash_table_search(seen, v))
+      return NULL;
+   _mesa_hash_table_insert(seen, v, v);
+   const LLVMOpcode op = LLVMGetInstructionOpcode(v);
+   if (op == LLVMPtrToInt)
+      return LLVMGetOperand(v, 0);
+   switch (op) {
+   case LLVMAdd: case LLVMSub: case LLVMAnd: case LLVMOr: case LLVMXor: case LLVMShl: case LLVMLShr:
+   case LLVMZExt: case LLVMSExt: case LLVMTrunc: case LLVMSelect: case LLVMPHI:
+      break;
+   default:
+      return NULL;
+   }
+   LLVMValueRef found = NULL;
+   const unsigned n = op == LLVMPHI ? LLVMCountIncoming(v) : (unsigned)LLVMGetNumOperands(v);
+   for (unsigned i = 0; i < n; i++) {
+      LLVMValueRef o = op == LLVMPHI ? LLVMGetIncomingValue(v, i) : LLVMGetOperand(v, i);
+      LLVMValueRef r = int_ptr_source_rec(o, seen, depth + 1);
+      if (r && found && r != found)
+         return NULL;
+      if (r)
+         found = r;
+   }
+   return found;
+}
+
+static LLVMValueRef
+int_ptr_source(LLVMValueRef inttoptr)
+{
+   struct hash_table *seen = _mesa_pointer_hash_table_create(NULL);
+   LLVMValueRef r = int_ptr_source_rec(LLVMGetOperand(inttoptr, 0), seen, 0);
+   _mesa_hash_table_destroy(seen, NULL);
+   return r;
+}
+
 /* Which memory a pointer-typed phi/select points into: follows GEPs, casts,
  * selects and phis back to the argument / global / alloca they derive from.
  * 1 = found (kind/res/priv in 'out'), 0 = no constraint (cycle or null),
@@ -1660,6 +1702,11 @@ ptr_root(struct ctx *c, LLVMValueRef v, struct aval *out, struct hash_table *see
    case LLVMBitCast:
    case LLVMAddrSpaceCast:
       ops[nops++] = LLVMGetOperand(v, 0);
+      break;
+   case LLVMIntToPtr:
+      if (!(ops[nops] = int_ptr_source(v)))
+         return -1;
+      nops++;
       break;
    case LLVMSelect:
       ops[nops++] = LLVMGetOperand(v, 1);
@@ -1726,6 +1773,10 @@ ptr_cand_rec(struct ctx *c, LLVMValueRef v, uint64_t *mask, struct hash_table *s
    case LLVMBitCast:
    case LLVMAddrSpaceCast:
       return ptr_cand_rec(c, LLVMGetOperand(v, 0), mask, seen, depth + 1);
+   case LLVMIntToPtr: {
+      LLVMValueRef src = int_ptr_source(v);
+      return src ? ptr_cand_rec(c, src, mask, seen, depth + 1) : false;
+   }
    case LLVMSelect:
       return ptr_cand_rec(c, LLVMGetOperand(v, 1), mask, seen, depth + 1) &&
              ptr_cand_rec(c, LLVMGetOperand(v, 2), mask, seen, depth + 1);
@@ -1771,6 +1822,10 @@ ptr_null_rec(struct ctx *c, LLVMValueRef v, struct hash_table *seen, unsigned de
    case LLVMBitCast:
    case LLVMAddrSpaceCast:
       return ptr_null_rec(c, LLVMGetOperand(v, 0), seen, depth + 1);
+   case LLVMIntToPtr: {
+      LLVMValueRef src = int_ptr_source(v);
+      return src ? ptr_null_rec(c, src, seen, depth + 1) : false;
+   }
    case LLVMSelect:
       return ptr_null_rec(c, LLVMGetOperand(v, 1), seen, depth + 1) &&
              ptr_null_rec(c, LLVMGetOperand(v, 2), seen, depth + 1);
@@ -1814,6 +1869,10 @@ ptr_may_null_rec(struct ctx *c, LLVMValueRef v, struct hash_table *seen, unsigne
    case LLVMBitCast:
    case LLVMAddrSpaceCast:
       return ptr_may_null_rec(c, LLVMGetOperand(v, 0), seen, depth + 1);
+   case LLVMIntToPtr: {
+      LLVMValueRef src = int_ptr_source(v);
+      return src ? ptr_may_null_rec(c, src, seen, depth + 1) : true;
+   }
    case LLVMSelect:
       return ptr_may_null_rec(c, LLVMGetOperand(v, 1), seen, depth + 1) ||
              ptr_may_null_rec(c, LLVMGetOperand(v, 2), seen, depth + 1);
@@ -4351,6 +4410,28 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
          break;
       }
       set_def(c, inst, bits == 1 ? nir_ine_imm(b, v, 0) : nir_u2uN(b, v, bits));
+      break;
+   }
+   case LLVMIntToPtr: {
+      /* back from an integer address (ptrtoint, then arithmetic): the same
+       * buffer as the pointer it came from, moved by the integer difference */
+      LLVMValueRef from = int_ptr_source(inst);
+      struct aval *p = from ? get(c, from) : NULL;
+      nir_def *v = OPD(0);
+      if (c->failed)
+         break;
+      if (!p || !is_mem_ptr(p) || p->kind == AV_PTR_PRIV) {
+         fail(c, "inttoptr of an integer that is not a buffer or threadgroup address");
+         break;
+      }
+      nir_def *a = ptr_address64(b, p);
+      if (!a) {
+         fail(c, "inttoptr of a %s pointer", aval_kind_name(p));
+         break;
+      }
+      struct aval *r = new_val(c, inst, p->kind);
+      *r = *p;
+      r->offset = nir_iadd(b, p->offset, nir_u2u32(b, nir_isub(b, nir_u2u64(b, v), a)));
       break;
    }
    case LLVMBitCast: {
