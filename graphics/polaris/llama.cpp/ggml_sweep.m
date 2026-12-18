@@ -10,9 +10,15 @@
  * Metal's own front end (the Mac's GPU, no Xcode needed) turns each file into
  * AIR, as it does on the Pi; each function's AIR then goes through paco_compile,
  * the compiler PectinPolaris uses, for a 64x1x1 threadgroup.
+ *
+ * Function constants get stand-in values (1, false; 4 for SIMD-group counts),
+ * since Metal specializes a function before PectinPolaris sees its AIR. Each
+ * kernel compiles in a child process, so a crash is reported, not fatal.
  */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "../../../tools/graphics/amdgpu/paco.h"
 #include "../../../tools/graphics/amdgpu/aco/paco_compile.h"
@@ -51,6 +57,32 @@ int main(int argc, char **argv) {
             }
             for (NSString *name in [[lib functionNames] sortedArrayUsingSelector:@selector(compare:)]) {
                 id<MTLFunction> fn = [lib newFunctionWithName:name];
+                NSDictionary *fcs = fn ? [fn functionConstantsDictionary] : nil;
+                if ([fcs count]) {
+                    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+                    for (NSString *cn in fcs) {
+                        MTLFunctionConstant *fc = fcs[cn];
+                        const bool nsg = [[cn lowercaseString] containsString:@"nsg"];
+                        uint8_t v[16] = {0};
+                        switch ([fc type]) {
+                        case MTLDataTypeBool: break;
+                        case MTLDataTypeChar: case MTLDataTypeUChar: v[0] = nsg ? 4 : 1; break;
+                        case MTLDataTypeShort: case MTLDataTypeUShort: *(uint16_t *)v = nsg ? 4 : 1; break;
+                        case MTLDataTypeInt: case MTLDataTypeUInt: *(uint32_t *)v = nsg ? 4 : 1; break;
+                        case MTLDataTypeFloat: *(float *)v = 1.0f; break;
+                        default: *(uint32_t *)v = 1; break;
+                        }
+                        [cv setConstantValue:v type:[fc type] withName:cn];
+                    }
+                    NSError *fe = nil;
+                    id<MTLFunction> sp = [lib newFunctionWithName:name constantValues:cv error:&fe];
+                    if (!sp) {
+                        printf("NOFC %s: %.200s\n", [name UTF8String], [[fe localizedDescription] UTF8String]);
+                        noair++;
+                        continue;
+                    }
+                    fn = sp;
+                }
                 id bc = fn && [(id)fn respondsToSelector:@selector(bitcodeData)] ? [(id)fn bitcodeData] : nil;
                 if (!bc || ![bc length]) {
                     printf("NOAIR %s\n", [name UTF8String]);
@@ -59,16 +91,34 @@ int main(int argc, char **argv) {
                 }
                 static const unsigned kLocal[3] = {64, 1, 1};
                 uint32_t tg[PACO_MAX_TG_BUFFERS] = {0};
-                char err[512] = "";
-                struct paco_kernel k;
-                if (paco_compile([bc bytes], [bc length], [name UTF8String], kLocal, tg, false, false, &k, err,
-                                 sizeof err)) {
-                    printf("OK   %s: %u dwords, %u VGPRs, scratch %u\n", [name UTF8String], k.h.code_dw,
-                           k.h.num_vgprs, k.h.scratch_bytes_per_wave);
-                    paco_kernel_free(&k);
+                fflush(stdout);
+                const void *air = [bc bytes];
+                const size_t airlen = [bc length];
+                const char *cname = [name UTF8String];
+                pid_t pid = fork();
+                if (pid == 0) {
+                    char err[512] = "";
+                    struct paco_kernel k;
+                    if (paco_compile(air, airlen, cname, kLocal, tg, false, false, &k, err, sizeof err)) {
+                        printf("OK   %s: %u dwords, %u VGPRs, scratch %u\n", cname, k.h.code_dw, k.h.num_vgprs,
+                               k.h.scratch_bytes_per_wave);
+                        fflush(stdout);
+                        _exit(0);
+                    }
+                    printf("FAIL %s: %s\n", cname, err);
+                    fflush(stdout);
+                    _exit(1);
+                }
+                int st = 0;
+                if (pid < 0 || waitpid(pid, &st, 0) < 0) {
+                    printf("FAIL %s: could not start the compiler\n", cname);
+                    bad++;
+                } else if (WIFSIGNALED(st)) {
+                    printf("FAIL %s: the compiler crashed (signal %d)\n", cname, WTERMSIG(st));
+                    bad++;
+                } else if (WEXITSTATUS(st) == 0) {
                     ok++;
                 } else {
-                    printf("FAIL %s: %s\n", [name UTF8String], err);
                     bad++;
                 }
                 fflush(stdout);

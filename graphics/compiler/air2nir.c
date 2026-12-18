@@ -5413,6 +5413,15 @@ mf_air_keep_subgroup_ops(bool keep)
    g_keep_subgroup_ops = keep;
 }
 
+/* Backends with 64-bit integer instructions (ACO) take the 64-bit operations
+ * that lower_int64 can't split into 32-bit ones. */
+static bool g_keep_int64;
+void
+mf_air_keep_int64(bool keep)
+{
+   g_keep_int64 = keep;
+}
+
 struct nir_shader *
 mf_air_to_nir(struct mf_device *dev, const void *bitcode, size_t size, const char *name,
               const struct mf_air_constants *constants, struct mf_air_varyings *varyings,
@@ -5685,7 +5694,7 @@ mf_air_to_nir_linked(struct mf_device *dev, const void *bitcode, size_t size, co
       NIR_PASS(_, c.b.shader, nir_lower_subgroups, &sg_opts);
    }
 
-   if (!c.failed && t_int64 && !lower_int64(c.b.shader))
+   if (!c.failed && t_int64 && !lower_int64(c.b.shader) && !g_keep_int64)
       fail(&c, "a 64-bit integer operation has no 32-bit form");
 
    nir_shader *result = NULL;

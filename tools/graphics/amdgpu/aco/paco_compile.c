@@ -354,6 +354,7 @@ paco_compile(const void *air_bytes, size_t air_size, const char *kernel, const u
       }
       ac_nir_set_options(&info.compiler_info, false, &g_nir_options);
       mf_air_keep_subgroup_ops(true); /* lower_simd32 */
+      mf_air_keep_int64(true);         /* nir_lower_int64 / ACO */
       ready = true;
    }
    memset(out, 0, sizeof(*out));
@@ -463,6 +464,7 @@ paco_compile(const void *air_bytes, size_t air_size, const char *kernel, const u
    NIR_PASS(_, s, ac_nir_lower_mem_access_bit_sizes, info.gfx_level, false);
    NIR_PASS(_, s, ac_nir_lower_global_access, info.gfx_level);
    NIR_PASS(_, s, nir_lower_int64);
+   NIR_PASS(_, s, nir_normalize_sin_cos); /* ACO selects fsin/fcos_normalized_2_pi */
    if (ac_nir_might_lower_bit_size(s))
       NIR_PASS(_, s, nir_lower_bit_size, ac_nir_lower_bit_size_callback, &info.gfx_level);
    optimize(s);
