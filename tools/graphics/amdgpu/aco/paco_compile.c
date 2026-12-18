@@ -475,6 +475,9 @@ paco_compile(const void *air_bytes, size_t air_size, const char *kernel, const u
                .hw_stage = AC_HW_COMPUTE_SHADER,
                .wave_size = 64,
                .workgroup_size = wg,
+               /* s[2:4] hold the grid size itself (PACO ABI); without this
+                * ACO reads it through s[2:3] as a pointer */
+               .load_grid_size_from_user_sgpr = true,
             });
    optimize(s);
    NIR_PASS(_, s, ac_nir_flag_smem_for_loads, info.gfx_level, false);
