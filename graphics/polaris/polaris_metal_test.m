@@ -56,6 +56,15 @@ static NSString *const kScanSource = @
     "}\n"
     /* aliasing pass: every word holds its own VRAM word address, so a wrong
      * word names the address whose write landed there */
+    /* --vram-find: word i starts a match of the 4-word pattern */
+    "struct FindParams { uint p0; uint p1; uint p2; uint p3; uint words; uint base; };\n"
+    "kernel void find4(device const uint *buf [[buffer(0)]], constant FindParams &p [[buffer(1)]],\n"
+    "                  device atomic_uint *hits [[buffer(2)]], device uint *where [[buffer(3)]],\n"
+    "                  uint i [[thread_position_in_grid]]) {\n"
+    "    if (i + 3 >= p.words || buf[i] != p.p0 || buf[i + 1] != p.p1 || buf[i + 2] != p.p2 || buf[i + 3] != p.p3) return;\n"
+    "    uint n = atomic_fetch_add_explicit(hits, 1u, memory_order_relaxed);\n"
+    "    if (n < 16) where[n] = p.base + i;\n"
+    "}\n"
     "kernel void alias_fill(device uint *buf [[buffer(0)]], constant ScanParams &p [[buffer(1)]],\n"
     "                       uint i [[thread_position_in_grid]]) {\n"
     "    buf[i] = p.base + i;\n"
@@ -191,6 +200,61 @@ static int gScanHold;
 /* --bursts: during the hold, a short GPU job every 250 ms (the memory clock
  * then switches up and down, as between llama.cpp's command buffers). */
 static int gScanBursts;
+
+/* --vram-find HEX: looks for 16 bytes (32 hex digits, 4-byte aligned) in
+ * every 256 MiB private buffer the device gives, without writing them: what
+ * earlier processes left in VRAM stays there. */
+static int vram_find(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *hex) {
+    uint8_t pat[16];
+    if (strlen(hex) != 32) {
+        printf("--vram-find wants 32 hex digits\n");
+        return 1;
+    }
+    for (int i = 0; i < 16; ++i) {
+        unsigned v = 0;
+        sscanf(hex + 2 * i, "%2x", &v);
+        pat[i] = (uint8_t)v;
+    }
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:kScanSource options:nil error:&err];
+    id<MTLFunction> f = [lib newFunctionWithName:@"find4"];
+    id<MTLComputePipelineState> find = f ? [dev newComputePipelineStateWithFunction:f error:&err] : nil;
+    if (!find) {
+        printf("find kernel did not compile: %s\n", err.localizedDescription.UTF8String);
+        return 1;
+    }
+    const NSUInteger size = 256u << 20;
+    NSMutableArray<id<MTLBuffer>> *bufs = [NSMutableArray array];
+    for (int i = 0; i < 16; ++i) {
+        id<MTLBuffer> b = [dev newBufferWithLength:size options:MTLResourceStorageModePrivate];
+        if (!b) break;
+        [bufs addObject:b];
+    }
+    id<MTLBuffer> out = [dev newBufferWithLength:32 * 4 options:MTLResourceStorageModeShared];
+    printf("\n===== Looking for %s in %lu buffers of 256 MiB =====\n", hex, (unsigned long)bufs.count);
+    unsigned total = 0;
+    for (id<MTLBuffer> b in bufs) {
+        struct { uint32_t p[4], words, base; } params;
+        memcpy(params.p, pat, 16);
+        params.words = (uint32_t)(size / 4);
+        params.base = (uint32_t)b.gpuAddress / 4;
+        memset(out.contents, 0, 32 * 4);
+        run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+            [e setComputePipelineState:find];
+            [e setBuffer:b offset:0 atIndex:0];
+            [e setBytes:&params length:sizeof params atIndex:1];
+            [e setBuffer:out offset:0 atIndex:2];
+            [e setBuffer:out offset:16 * 4 atIndex:3];
+            [e dispatchThreads:MTLSizeMake(size / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        });
+        const uint32_t *c = out.contents;
+        const uint32_t n = c[0] < 15 ? c[0] : 15; /* where[] starts at word 16, hits at word 0 */
+        total += c[0];
+        for (uint32_t j = 0; j < n; ++j) printf("  found at VRAM 0x%08x\n", c[16 + j] * 4);
+    }
+    printf("RESULT: %u match(es)\n", total);
+    return 0;
+}
 
 static int vram_scan(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     NSError *err = nil;
@@ -395,6 +459,8 @@ int main(int argc, char **argv) {
             else if (!strcmp(argv[i], "--bursts")) gScanBursts = 1;
         for (int i = 1; i < argc; ++i)
             if (!strcmp(argv[i], "--vram-scan")) return vram_scan(dev, q);
+        for (int i = 1; i + 1 < argc; ++i)
+            if (!strcmp(argv[i], "--vram-find")) return vram_find(dev, q, argv[i + 1]);
 
         printf("\n===== Results =====\n");
         printf("Fill, through -[MTLBlitCommandEncoder fillBuffer:range:value:]:\n");
