@@ -463,21 +463,24 @@ int main(int argc, char **argv) {
                 for (NSUInteger i = 0; i < len; ++i) src[i] = pattern(i + 11);
                 memset(dst, 0xee, len);
                 __block int freed = 0;
+                BOOL ran = NO, contentsOk = NO;
+                NSUInteger wrong = 0;
+                @autoreleasepool { /* the command buffer holds the buffers until the pool drains */
                 id<MTLBuffer> bs = [dev newBufferWithBytesNoCopy:src length:len options:MTLResourceStorageModeShared
                                                      deallocator:^(void *ptr, NSUInteger n) { (void)ptr; (void)n; ++freed; }];
                 id<MTLBuffer> bd = [dev newBufferWithBytesNoCopy:dst length:len options:MTLResourceStorageModeShared
                                                      deallocator:nil];
                 id<MTLBuffer> mid = [dev newBufferWithLength:len options:MTLResourceStorageModePrivate];
-                const BOOL ran = bs && bd && mid && run(q, ^(id<MTLBlitCommandEncoder> e) {
+                ran = bs && bd && mid && run(q, ^(id<MTLBlitCommandEncoder> e) {
                     [e copyFromBuffer:bs sourceOffset:0 toBuffer:mid destinationOffset:0 size:len];
                     [e copyFromBuffer:mid sourceOffset:0 toBuffer:bd destinationOffset:0 size:len];
                 });
-                NSUInteger wrong = 0;
                 for (NSUInteger i = 0; i < len; ++i) wrong += dst[i] != src[i];
-                const BOOL contentsOk = bs.contents == src && bd.contents == dst;
+                contentsOk = bs.contents == src && bd.contents == dst;
                 bs = nil;
                 bd = nil;
                 mid = nil;
+                }
                 check(ran && !wrong && contentsOk && freed == 1,
                       [NSString stringWithFormat:@"newBufferWithBytesNoCopy: %lu bytes at an odd address through a "
                                                  @"private buffer and back (%lu wrong, deallocator ran %d times)",
