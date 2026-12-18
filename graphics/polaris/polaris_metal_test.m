@@ -185,6 +185,10 @@ static void on_crash(int sig, siginfo_t *info, void *ctx) {
 }
 
 
+/* --hold SECONDS: the aliasing pass waits this long, GPU idle, between
+ * filling and checking (VRAM that loses data over time shows up then). */
+static int gScanHold;
+
 static int vram_scan(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     NSError *err = nil;
     id<MTLLibrary> lib = [dev newLibraryWithSource:kScanSource options:nil error:&err];
@@ -209,7 +213,7 @@ static int vram_scan(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     id<MTLBuffer> bad = [dev newBufferWithLength:32 * 4 options:MTLResourceStorageModeShared];
     uint32_t *host = malloc(size);
     unsigned long totalBad = 0;
-    for (int pass = 0; pass < 2; ++pass) {
+    for (int pass = 0; pass < 2 && !gScanHold; ++pass) { /* --hold: only the aliasing pass */
         printf("%s:\n", pass ? "Uploaded from the CPU (staged)" : "Written by the GPU");
         for (NSUInteger k = 0; k < bufs.count; ++k) {
             id<MTLBuffer> b = bufs[k];
@@ -281,6 +285,10 @@ static int vram_scan(id<MTLDevice> dev, id<MTLCommandQueue> q) {
             [e dispatchThreads:MTLSizeMake(words, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         });
     }
+    if (gScanHold > 0) {
+        printf("  (waiting %d s with the GPU idle before checking)\n", gScanHold);
+        sleep((unsigned)gScanHold);
+    }
     for (NSUInteger k = 0; k < bufs.count; ++k) {
         id<MTLBuffer> b = bufs[k];
         struct { uint32_t seed, base; } params = {0, (uint32_t)b.gpuAddress / 4};
@@ -302,7 +310,8 @@ static int vram_scan(id<MTLDevice> dev, id<MTLCommandQueue> q) {
             for (int j = 0; j < 32; ++j)
                 if (c[j]) printf(" %d:%u", j, c[j]);
             for (uint32_t j = 0; j < c[32] && j < 4; ++j)
-                printf("\n    VRAM 0x%08x holds what was written to 0x%08x", c[40 + 2 * j] * 4, c[41 + 2 * j] * 4);
+                printf("\n    VRAM 0x%08x holds 0x%08x (the word address of 0x%08x)", c[40 + 2 * j] * 4, c[41 + 2 * j],
+                       c[41 + 2 * j] * 4);
         }
         printf("\n");
     }
@@ -364,6 +373,8 @@ int main(int argc, char **argv) {
                dev.name.UTF8String, (unsigned long long)(dev.recommendedMaxWorkingSetSize >> 20),
                (unsigned long)(dev.maxBufferLength >> 20), dev.isRemovable, dev.isHeadless);
         id<MTLCommandQueue> q = [dev newCommandQueue];
+        for (int i = 1; i < argc; ++i)
+            if (!strcmp(argv[i], "--hold") && i + 1 < argc) gScanHold = atoi(argv[i + 1]);
         for (int i = 1; i < argc; ++i)
             if (!strcmp(argv[i], "--vram-scan")) return vram_scan(dev, q);
 
