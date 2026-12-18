@@ -539,11 +539,24 @@ static int batch_copy(uint64_t dst, uint64_t dstEnd, uint64_t src, uint64_t srcE
     return 1;
 }
 
+/* PECTIN_POLARIS_WATCH=<VRAM byte offset>[:<bytes>] (debug): after every
+ * command buffer, reads that VRAM range (128 KiB by default) and reports the
+ * first commits that change it, with the commit's operations and the VRAM
+ * addresses they bind. For finding what overwrites a buffer. */
+static int gWatchInit, gWatchHaveSnap, gWatchReports;
+static uint64_t gWatchAt, gWatchLen;
+static uint8_t *gWatchSnap, *gWatchNow;
+static uint32_t gWatchUploads;
+static void watch_note_upload(uint64_t dst, uint64_t n) {
+    if (gWatchLen && dst < gWatchAt + gWatchLen && dst + n > gWatchAt) ++gWatchUploads;
+}
+
 /* --- staging: buffers above the aperture (GPU-only VRAM) are filled and
  * read through this process's staging area, one GPU copy per chunk. Hold
  * gpuLock, outside a batch. --- */
 static int stage_upload(uint64_t dst, const void *src, uint64_t n) {
     const uint64_t stage = gPol.priv + kStageOffset;
+    watch_note_upload(dst, n);
     if (!batch_flush()) return 0;
     for (uint64_t done = 0; done < n;) {
         const uint64_t len = n - done < kStageBytes ? n - done : kStageBytes;
@@ -731,6 +744,7 @@ static int polaris_open(io_service_t service) {
             return;
         }
     } else {
+        watch_note_upload(_offset, _hostBytes);
         vram_write_any(_offset, _host, _hostBytes);
         vram_barrier();
     }
@@ -1317,6 +1331,86 @@ static void finish_op(const PolarisOp *op) {
     [op->dst finishCommit];
 }
 
+/* Debug output: the VRAM range each buffer slot of a dispatch binds. */
+static void print_slots(const struct PolarisDispatch *d) {
+    for (uint32_t s = 0; s < kSlots; ++s) {
+        PectinPolarisBuffer *b = d->buf[s];
+        if (!b) continue;
+        fprintf(stderr, "[PectinPolaris]   slot %u%s: VRAM 0x%llx (buffer 0x%llx-0x%llx%s)\n", s,
+                (d->variant->h.write_mask & (1u << s)) ? " writes" : "", (unsigned long long)(b->_offset + d->off[s]),
+                (unsigned long long)b->_offset, (unsigned long long)(b->_offset + b->_allocLength), b->_high ? ", high" : "");
+    }
+}
+static void print_op(uint32_t i, const PolarisOp *op) {
+    if (op->kind == OpFill) {
+        fprintf(stderr, "[PectinPolaris]  op %u fill VRAM 0x%llx, %llu bytes\n", i,
+                (unsigned long long)(op->dst->_offset + op->dstOffset), (unsigned long long)op->length);
+    } else if (op->kind == OpCopy) {
+        fprintf(stderr, "[PectinPolaris]  op %u copy to VRAM 0x%llx from 0x%llx, %llu bytes\n", i,
+                (unsigned long long)(op->dst->_offset + op->dstOffset),
+                (unsigned long long)(op->src->_offset + op->srcOffset), (unsigned long long)op->length);
+    } else {
+        const struct PolarisDispatch *d = op->dispatch;
+        fprintf(stderr, "[PectinPolaris]  op %u %s grid %ux%ux%u local %ux%ux%u\n", i, d->pso->_name, d->groups[0],
+                d->groups[1], d->groups[2], d->variant->h.local[0], d->variant->h.local[1], d->variant->h.local[2]);
+        print_slots(d);
+    }
+}
+
+/* PECTIN_POLARIS_WATCH: see watch_note_upload. Holds gpuLock. */
+static void watch_check(const PolarisOp *ops, uint32_t count) {
+    if (!gWatchInit) {
+        gWatchInit = 1;
+        const char *e = getenv("PECTIN_POLARIS_WATCH");
+        if (e) {
+            char *end = NULL;
+            gWatchAt = strtoull(e, &end, 0) & ~7ull;
+            uint64_t len = (end && *end == ':') ? strtoull(end + 1, NULL, 0) : (128u << 10);
+            len = (len + 7) & ~7ull;
+            if (len > kStageBytes) len = kStageBytes;
+            gWatchSnap = malloc(len);
+            gWatchNow = malloc(len);
+            if (gWatchSnap && gWatchNow) gWatchLen = len;
+            fprintf(stderr, "[PectinPolaris] WATCH VRAM 0x%llx, %llu bytes\n", (unsigned long long)gWatchAt,
+                    (unsigned long long)gWatchLen);
+        }
+    }
+    if (!gWatchLen || gWatchReports >= 8) return;
+    const uint32_t uploads = gWatchUploads;
+    gWatchUploads = 0;
+    if (gWatchAt >= gPol.vramBytes) {
+        if (!stage_download(gWatchNow, gWatchAt, gWatchLen)) return;
+    } else {
+        vram_read_any(gWatchNow, gWatchAt, gWatchLen);
+    }
+    if (!gWatchHaveSnap) {
+        gWatchHaveSnap = 1;
+        memcpy(gWatchSnap, gWatchNow, gWatchLen);
+        return;
+    }
+    uint64_t first = UINT64_MAX, last = 0, changed = 0;
+    for (uint64_t i = 0; i < gWatchLen; ++i) {
+        if (gWatchSnap[i] == gWatchNow[i]) continue;
+        if (first == UINT64_MAX) first = i;
+        last = i;
+        ++changed;
+    }
+    if (!changed) return;
+    ++gWatchReports;
+    fprintf(stderr, "[PectinPolaris] WATCH changed in commit %llu (%u ops): %llu bytes in +0x%llx..+0x%llx%s\n",
+            (unsigned long long)gPol.commitGen, count, (unsigned long long)changed, (unsigned long long)first,
+            (unsigned long long)last, uploads ? ", an upload covered it" : "");
+    const uint64_t at = first & ~15ull;
+    fprintf(stderr, "[PectinPolaris]   was:");
+    for (uint64_t i = at; i < at + 32 && i < gWatchLen; ++i) fprintf(stderr, " %02x", gWatchSnap[i]);
+    fprintf(stderr, "\n[PectinPolaris]   now:");
+    for (uint64_t i = at; i < at + 32 && i < gWatchLen; ++i) fprintf(stderr, " %02x", gWatchNow[i]);
+    fprintf(stderr, "\n");
+    if (!uploads)
+        for (uint32_t i = 0; i < count && i < 24; ++i) print_op(i, &ops[i]);
+    memcpy(gWatchSnap, gWatchNow, gWatchLen);
+}
+
 /* PECTIN_POLARIS_NANCHECK=1: after each command buffer, scans the first MiB
  * each dispatch stored to for NaN/Inf floats and names the first few
  * dispatches that made any (kernel, grid, setBytes arguments). Slow; for
@@ -1351,6 +1445,7 @@ static void nan_check_op(const PolarisOp *op) {
             for (uint32_t w = 0; w < d->len[a] / 4 && w < 24; ++w) fprintf(stderr, " %x", ((const uint32_t *)d->bytes[a])[w]);
             fprintf(stderr, "\n");
         }
+        print_slots(d);
         fprintf(stderr, "[PectinPolaris]   bad word ranges:");
         uint32_t ranges = 0;
         for (uint32_t i = 0; i < n / 4 && ranges < 40; ++i) {
@@ -1503,6 +1598,7 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
     const double t2 = now_s();
     for (uint32_t i = 0; i < _opCount && ok; ++i) finish_op(&_ops[i]);
     for (uint32_t i = 0; i < _opCount && ok; ++i) nan_check_op(&_ops[i]);
+    if (ok) watch_check(_ops, _opCount);
     gStats.prepare += t1 - t0;
     gStats.record += (t2 - t1) - (gStats.gpu - gpu0);
     gStats.finish += now_s() - t2;
