@@ -1480,66 +1480,81 @@ int gfx_init(const Bus &bus, const char *fwDir, const char *chip, bool direct, H
 }
 
 namespace {
-// Atomic probe: one lane ANDs then ORs a byte into a word, and adds 1 to
-// another with GLC (returning the old value, which it stores to a third).
-// Atomics that the L2 treats as plain writes leave 0x0000aa00, 1 and 0.
+// Atomic probes, one lane each. The first ANDs then ORs a byte into a word
+// and adds 1 to the next, all without returning the old value: atomics the
+// L2 treats as plain writes leave 0x0000aa00 and 1. The second adds 1 with
+// GLC and stores the old value it got back; on a card where atomics don't
+// execute, that wait never ends and hangs the GPU, so it runs last.
 constexpr uint64_t kAtomicShaderOffset = kShaderOffset + 8192;
+constexpr uint64_t kAtomicReturnShaderOffset = kAtomicShaderOffset + 256;
 constexpr uint64_t kAtomicOffset = kParamOffset + 3072;
 constexpr uint32_t kAtomicShader[] = {
+    0x7e000200, 0x7e020201, 0x7e0402ff, 0xffff00ff, 0xdd200000, 0x00000200, 0xbf8c0070,
+    0x7e0602ff, 0x0000aa00, 0xdd240000, 0x00000300, 0xbf8c0070, 0x32000084, 0x38020280,
+    0x7e0a0281, 0xdd080000, 0x00000500, 0xbf8c0070, 0xbf810000,
+};
+constexpr uint32_t kAtomicReturnShader[] = {
     0x7e000200, 0x7e020201, 0x7e0402ff, 0xffff00ff, 0xdd200000, 0x00000200, 0xbf8c0070, 0x7e0602ff,
     0x0000aa00, 0xdd240000, 0x00000300, 0xbf8c0070, 0x32000084, 0x38020280, 0x7e0a0281, 0xdd090000,
     0x04000500, 0xbf8c0070, 0x32000084, 0x38020280, 0xdc700000, 0x00000400, 0xbf8c0070, 0xbf810000,
 };
 
-bool atomic_probe_once(Runner &r, const char *label) {
+bool atomic_probe_once(Runner &r, const char *label, bool withReturn) {
     Gpu &g = r.g;
-    for (size_t i = 0; i < sizeof kAtomicShader / 4; ++i) *g.cpu(kAtomicShaderOffset + 4 * i) = kAtomicShader[i];
+    const uint64_t pgm = withReturn ? kAtomicReturnShaderOffset : kAtomicShaderOffset;
+    const uint32_t *code = withReturn ? kAtomicReturnShader : kAtomicShader;
+    const size_t words = withReturn ? sizeof kAtomicReturnShader / 4 : sizeof kAtomicShader / 4;
+    for (size_t i = 0; i < words; ++i) *g.cpu(pgm + 4 * i) = code[i];
     volatile uint32_t *w = g.cpu(kAtomicOffset);
     w[0] = 0x11223344;
     w[1] = 0x55667788;
     w[2] = 0xdeadbeef;
     const uint64_t a = g.mc(kAtomicOffset);
     static const uint32_t local[3] = {1, 1, 1};
-    const bool ran = r.dispatch_raw(kAtomicShaderOffset, 0x002c0041, 2u << 1, local, 1, {uint32_t(a), uint32_t(a >> 32)});
+    const bool ran = r.dispatch_raw(pgm, 0x002c0041, 2u << 1, local, 1, {uint32_t(a), uint32_t(a >> 32)});
     g.invalidate();
     const uint32_t v0 = w[0], v1 = w[1], v2 = w[2];
-    const bool ok = ran && v0 == 0x1122aa44 && v1 == 0x55667789 && v2 == 0x55667788;
-    printf("  %-28s %s: and+or 0x%08x (want 0x1122aa44), add 0x%08x (want 0x55667789), old value 0x%08x (want 0x55667788)\n",
-           label, ok ? "PASS" : "FAIL", v0, v1, v2);
+    const bool ok = ran && v0 == 0x1122aa44 && v1 == 0x55667789 && (!withReturn || v2 == 0x55667788);
+    printf("  %-28s %s: and+or 0x%08x (want 0x1122aa44), add 0x%08x (want 0x55667789)", label, ok ? "PASS" : "FAIL", v0,
+           v1);
+    if (withReturn) printf(", returned 0x%08x (want 0x55667788)", v2);
+    printf("\n");
     return ok;
 }
 
 // Checks that shader atomics read memory. If they don't and the registers
-// are ours to write (root), tries the settings that could route them around
-// the L2's atomic units, and keeps the first that works.
+// are ours to write (root), tries settings that change how the L2 handles
+// them, and keeps the first that works. Only atomics without a return value
+// are tried here, since a lost return hangs the GPU.
 int atomic_probe(Runner &r) {
     Gpu &g = r.g;
     const bool canWrite = g.bus.wr != nullptr;
     if (canWrite)
-        printf("Atomics: TCC_EXE_DISABLE 0x%08x TCC_CTRL 0x%08x TCP_CNTL 0x%08x TA_CNTL_AUX 0x%08x SH_MEM_CONFIG 0x%08x\n",
-               g.rd(mmTCC_EXE_DISABLE), g.rd(mmTCC_CTRL), g.rd(mmTCP_CNTL), g.rd(mmTA_CNTL_AUX), g.rd(mmSH_MEM_CONFIG));
+        printf("Atomics, no return value (TCC_EXE_DISABLE 0x%08x TCC_CTRL 0x%08x TCP_CNTL 0x%08x SH_MEM_CONFIG 0x%08x):\n",
+               g.rd(mmTCC_EXE_DISABLE), g.rd(mmTCC_CTRL), g.rd(mmTCP_CNTL), g.rd(mmSH_MEM_CONFIG));
     else
-        printf("Atomics:\n");
-    if (atomic_probe_once(r, "as set up")) return 0;
+        printf("Atomics, no return value:\n");
+    if (atomic_probe_once(r, "as set up", false)) return 0;
     if (!canWrite) return 1;
     const uint32_t exe = g.rd(mmTCC_EXE_DISABLE), shMem = g.rd(mmSH_MEM_CONFIG);
     const uint32_t shMemBase = shMem & ~(3u << 5 | 3u << 8);
+    const uint32_t nc = shMemBase | MTYPE_NC << 5 | MTYPE_NC << 8, cc = shMemBase | MTYPE_CC << 5 | MTYPE_CC << 8;
     struct Variant {
         const char *label;
         uint32_t exe, shMem;
     };
     const Variant variants[] = {
+        {"MTYPE NC", exe, nc},
+        {"MTYPE CC", exe, cc},
         {"TCC_EXE_DISABLE bit 1 off", exe & ~2u, shMem},
         {"TCC_EXE_DISABLE bit 1 on", exe | 2u, shMem},
-        {"MTYPE NC", exe, shMemBase | MTYPE_NC << 5 | MTYPE_NC << 8},
-        {"MTYPE CC", exe, shMemBase | MTYPE_CC << 5 | MTYPE_CC << 8},
-        {"MTYPE NC, EXE_DISABLE off", exe & ~2u, shMemBase | MTYPE_NC << 5 | MTYPE_NC << 8},
+        {"MTYPE NC, EXE_DISABLE on", exe | 2u, nc},
     };
     for (const Variant &v : variants) {
         g.wr(mmTCC_EXE_DISABLE, v.exe);
         g.wr(mmSRBM_GFX_CNTL, 0);
         g.wr(mmSH_MEM_CONFIG, v.shMem);
-        if (atomic_probe_once(r, v.label)) {
+        if (atomic_probe_once(r, v.label, false)) {
             printf("  Keeping \"%s\" for the fill checks\n", v.label);
             return 1;
         }
@@ -1566,6 +1581,8 @@ int run_checks(Gpu &g, Ring &ring, const Kernel &k) {
     g.publish();
     printf("Fill buffer, pass 2 (a fresh binding table and parameters for every case):\n");
     failures += check_fill_buffer(r, true);
+    printf("Atomic with a return value (last, since a lost return hangs the GPU):\n");
+    failures += !atomic_probe_once(r, "add with GLC", true);
     printf(failures ? "\nRESULT: %d check(s) failed\n" : "\nRESULT: all checks passed, the Metal kernel ran on the GPU.\n", failures);
     return failures ? 1 : 0;
 }
