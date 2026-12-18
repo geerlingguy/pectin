@@ -237,18 +237,6 @@ static inline volatile uint32_t *vram32(uint64_t offset) { return (volatile uint
 static inline uint64_t vram_mc(uint64_t offset) { return gPol.fbMc + offset; }
 static inline void vram_barrier(void) { __asm__ volatile("dsb sy" ::: "memory"); }
 
-/* Copies n bytes (a multiple of 8, both sides 8-byte aligned) to VRAM. */
-static void vram_write(uint64_t offset, const void *src, uint64_t n) {
-    volatile uint64_t *d = (volatile uint64_t *)(gPol.vram + offset);
-    const uint64_t *s = (const uint64_t *)src;
-    for (uint64_t i = 0; i < n / 8; ++i) d[i] = s[i];
-}
-static void vram_read(void *dst, uint64_t offset, uint64_t n) {
-    const volatile uint64_t *s = (const volatile uint64_t *)(gPol.vram + offset);
-    uint64_t *d = (uint64_t *)dst;
-    for (uint64_t i = 0; i < n / 8; ++i) d[i] = s[i];
-}
-
 static uint64_t hash_bytes(const void *p, uint64_t n) {
     const uint8_t *b = (const uint8_t *)p;
     uint64_t h = 0x9e3779b97f4a7c15ull ^ n;
@@ -267,35 +255,87 @@ static uint64_t hash_bytes(const void *p, uint64_t n) {
     }
     return h;
 }
+/* Bulk CPU access to the aperture. Each store or load instruction becomes a
+ * PCIe transaction of its own (the aperture behaves as Device memory: no
+ * gathering, unaligned accesses fault), so wider instructions move more per
+ * round trip: 8-byte accesses gave about 70 MB/s of uploads. The width is
+ * 64 bytes (four NEON registers per instruction) unless
+ * PECTIN_POLARIS_BAR_BYTES says 8 or 16. */
+static unsigned gBarBytes = 64;
+static void bar_width_from_env(void) {
+    const char *e = getenv("PECTIN_POLARIS_BAR_BYTES");
+    if (e && (atoi(e) == 8 || atoi(e) == 16)) gBarBytes = (unsigned)atoi(e);
+}
+static inline void bar_put8(volatile uint8_t *d, const uint8_t *s) {
+    uint64_t w;
+    memcpy(&w, s, 8);
+    *(volatile uint64_t *)d = w;
+}
+static inline void bar_get8(uint8_t *d, const volatile uint8_t *s) {
+    const uint64_t w = *(const volatile uint64_t *)s;
+    memcpy(d, &w, 8);
+}
+static inline void bar_put16(volatile uint8_t *d, const uint8_t *s) {
+    uint64_t a, b;
+    memcpy(&a, s, 8);
+    memcpy(&b, s + 8, 8);
+    __asm__ volatile("stp %x0, %x1, [%x2]" ::"r"(a), "r"(b), "r"(d) : "memory");
+}
+static inline void bar_get16(uint8_t *d, const volatile uint8_t *s) {
+    uint64_t a, b;
+    __asm__ volatile("ldp %x0, %x1, [%x2]" : "=r"(a), "=r"(b) : "r"(s) : "memory");
+    memcpy(d, &a, 8);
+    memcpy(d + 8, &b, 8);
+}
+static inline void bar_put64(volatile uint8_t *d, const uint8_t *s) {
+    __asm__ volatile("ld1 {v28.16b, v29.16b, v30.16b, v31.16b}, [%x1]\n\t"
+                     "st1 {v28.16b, v29.16b, v30.16b, v31.16b}, [%x0]"
+                     ::"r"(d), "r"(s) : "v28", "v29", "v30", "v31", "memory");
+}
+static inline void bar_get64(uint8_t *d, const volatile uint8_t *s) {
+    __asm__ volatile("ld1 {v28.16b, v29.16b, v30.16b, v31.16b}, [%x1]\n\t"
+                     "st1 {v28.16b, v29.16b, v30.16b, v31.16b}, [%x0]"
+                     ::"r"(d), "r"(s) : "v28", "v29", "v30", "v31", "memory");
+}
+
 /* host memory of any alignment and length (a client's, for
  * newBufferWithBytesNoCopy:) to VRAM at an 8-byte aligned offset, and back;
  * a partial last word is padded with zeros / only partly copied back */
 static void vram_write_any(uint64_t offset, const void *src, uint64_t n) {
-    volatile uint64_t *d = (volatile uint64_t *)(gPol.vram + offset);
+    volatile uint8_t *d = gPol.vram + offset;
     const uint8_t *b = (const uint8_t *)src;
-    for (uint64_t i = 0; i < n / 8; ++i) {
-        uint64_t w;
-        memcpy(&w, b + 8 * i, 8);
-        d[i] = w;
-    }
+    uint64_t i = 0;
+    const unsigned w = gBarBytes;
+    for (; i + 8 <= n && ((offset + i) & (w - 1)); i += 8) bar_put8(d + i, b + i);
+    if (w == 64)
+        for (; i + 64 <= n; i += 64) bar_put64(d + i, b + i);
+    else if (w == 16)
+        for (; i + 16 <= n; i += 16) bar_put16(d + i, b + i);
+    for (; i + 8 <= n; i += 8) bar_put8(d + i, b + i);
     if (n & 7) {
-        uint64_t w = 0;
-        memcpy(&w, b + (n & ~7ull), n & 7);
-        d[n / 8] = w;
+        uint64_t last = 0;
+        memcpy(&last, b + i, n & 7);
+        *(volatile uint64_t *)(d + i) = last;
     }
 }
 static void vram_read_any(void *dst, uint64_t offset, uint64_t n) {
-    const volatile uint64_t *s = (const volatile uint64_t *)(gPol.vram + offset);
+    const volatile uint8_t *s = gPol.vram + offset;
     uint8_t *b = (uint8_t *)dst;
-    for (uint64_t i = 0; i < n / 8; ++i) {
-        const uint64_t w = s[i];
-        memcpy(b + 8 * i, &w, 8);
-    }
+    uint64_t i = 0;
+    const unsigned w = gBarBytes;
+    for (; i + 8 <= n && ((offset + i) & (w - 1)); i += 8) bar_get8(b + i, s + i);
+    if (w == 64)
+        for (; i + 64 <= n; i += 64) bar_get64(b + i, s + i);
+    else if (w == 16)
+        for (; i + 16 <= n; i += 16) bar_get16(b + i, s + i);
+    for (; i + 8 <= n; i += 8) bar_get8(b + i, s + i);
     if (n & 7) {
-        const uint64_t w = s[n / 8];
-        memcpy(b + (n & ~7ull), &w, n & 7);
+        const uint64_t last = *(const volatile uint64_t *)(s + i);
+        memcpy(b + i, &last, n & 7);
     }
 }
+/* n a multiple of 8, offset 8-byte aligned */
+static void vram_write(uint64_t offset, const void *src, uint64_t n) { vram_write_any(offset, src, n); }
 
 /* --- VRAM: the kernel allocates (PectinPolarisAccelerator ALLOC/FREE), so
  * processes using the GPU at once get separate ranges; a process's blocks
@@ -339,7 +379,7 @@ static void heap_free(uint64_t offset, uint64_t size) {
 /* --- submission --- */
 static int gpu_submit_and_wait(const uint32_t *ib, uint32_t dwords) {
     const uint64_t ibOffset = gPol.priv + kIbOffset;
-    for (uint32_t i = 0; i < dwords; ++i) *vram32(ibOffset + 4u * i) = ib[i];
+    vram_write_any(ibOffset, ib, 4ull * dwords);
     vram_barrier();
     const uint64_t in[2] = {vram_mc(ibOffset), dwords};
     uint64_t fence = 0;
@@ -417,13 +457,7 @@ static int batch_reserve(uint64_t arenaBytes) {
 /* Places data in the arena; returns its MC address. */
 static uint64_t arena_put(const void *data, uint32_t length) {
     const uint64_t at = gPol.priv + kArenaOffset + gBatch.arena;
-    const uint32_t *w = (const uint32_t *)data;
-    for (uint32_t i = 0; i < length / 4; ++i) *vram32(at + 4u * i) = w[i];
-    if (length & 3) {
-        uint32_t last = 0;
-        memcpy(&last, (const uint8_t *)data + (length & ~3u), length & 3);
-        *vram32(at + (length & ~3u)) = last;
-    }
+    vram_write_any(at, data, length); /* pads to 8 bytes; pieces are 256-byte aligned */
     gBatch.arena += (length + 255u) & ~255u;
     return vram_mc(at);
 }
@@ -604,6 +638,7 @@ static int polaris_open(io_service_t service) {
     IORegistryEntryGetRegistryEntryID(service, &gPol.registryID);
     gPol.ready = 1;
     polaris_trace_crashes();
+    bar_width_from_env();
     if (getenv("PECTIN_POLARIS_STATS")) atexit(print_stats);
     polaris_log("opened: VRAM %llu MiB (aperture %llu MiB), client area %llu MiB at aperture offset 0x%llx, "
                 "%llu MiB GPU-only above the aperture",
