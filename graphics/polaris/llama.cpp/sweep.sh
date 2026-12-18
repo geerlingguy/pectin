@@ -28,6 +28,7 @@ for f in "$SRC"/ggml-metal/kernels/*.metal; do
     if ! xcrun -sdk macosx metal -std=metal4.0 -I "$SRC" -I "$SRC/ggml-metal" -I "$SRC/ggml-metal/kernels" \
             -c "$f" -o "$OUT/$name.air" 2> "$OUT/$name.metal.log"; then
         echo "Apple's Metal compiler failed on $name.metal (see $OUT/$name.metal.log)"
+        if [ -z "${shown:-}" ]; then head -5 "$OUT/$name.metal.log" | sed 's/^/    /'; shown=1; fi
         continue
     fi
     "$ACO" --air "$OUT/$name.air" --all > "$OUT/$name.log" 2>&1 || true
