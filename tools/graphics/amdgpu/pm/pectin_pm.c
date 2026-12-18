@@ -26,6 +26,7 @@
 #include "smumgr.h"
 #include "hardwaremanager.h"
 #include "smu7_hwmgr.h"
+#include "smu7_powertune.h"
 #include "pp_psm.h"
 #include "smu7_smumgr.h"
 #include "smu74.h"
@@ -279,18 +280,36 @@ int pectin_pm_enable(const struct pectin_pm_host *host, int verbose) {
         else
             printf("pm: compute power profile (engine on its top two levels)\n");
     }
-    /* PECTIN_PM_MCLK_HIGH=1 pins memory to its top DPM level (amdgpu:
-     * pp_dpm_mclk). Off by default: on the RX 580 it gave no speedup for
-     * llama.cpp, and the card dropped off the bus during the first long run
-     * with it set (75 C+, cause not yet known). */
+    /* Optional limits (gfx-init --mclk-high, --power-limit W, --sclk-max MHZ).
+     * The RX 580 in Jeff's DEG-I dock dropped off the bus twice under a
+     * sustained llama.cpp load at ~78 C; these show whether capping power
+     * keeps it on. */
     {
         const struct smu7_hwmgr *data = (const struct smu7_hwmgr *)hwmgr->backend;
-        const uint32_t count = data->dpm_table.mclk_table.count;
-        const char *highEnv = getenv("PECTIN_PM_MCLK_HIGH");
-        if (count && highEnv && atoi(highEnv) && hwmgr->hwmgr_func->force_clock_level &&
-            !hwmgr->hwmgr_func->force_clock_level(hwmgr, PP_MCLK, 1u << (count - 1)))
+        const uint32_t mcount = data->dpm_table.mclk_table.count, scount = data->dpm_table.sclk_table.count;
+        if (host->mclk_high && mcount && hwmgr->hwmgr_func->force_clock_level &&
+            !hwmgr->hwmgr_func->force_clock_level(hwmgr, PP_MCLK, 1u << (mcount - 1)))
             printf("pm: memory pinned to its top level (%u MHz)\n",
-                   data->dpm_table.mclk_table.dpm_levels[count - 1].value / 100);
+                   data->dpm_table.mclk_table.dpm_levels[mcount - 1].value / 100);
+        if (host->sclk_max_mhz && scount && hwmgr->hwmgr_func->force_clock_level) {
+            uint32_t mask = 0, top = 0;
+            for (uint32_t i = 0; i < scount; ++i)
+                if (data->dpm_table.sclk_table.dpm_levels[i].value / 100 <= host->sclk_max_mhz) {
+                    mask |= 1u << i;
+                    top = data->dpm_table.sclk_table.dpm_levels[i].value / 100;
+                }
+            if (!mask) mask = 1, top = data->dpm_table.sclk_table.dpm_levels[0].value / 100;
+            if (!hwmgr->hwmgr_func->force_clock_level(hwmgr, PP_SCLK, mask))
+                printf("pm: engine limited to levels 0x%x (top %u MHz)\n", mask, top);
+        }
+        if (host->power_limit_w) {
+            if (!(data->power_containment_features & POWERCONTAINMENT_FEATURE_PkgPwrLimit))
+                printf("pm: power containment is off on this card; --power-limit ignored\n");
+            else if (hwmgr->hwmgr_func->set_power_limit(hwmgr, host->power_limit_w))
+                printf("pm: setting the power limit failed\n");
+            else
+                printf("pm: package power limit %u W\n", host->power_limit_w);
+        }
     }
     if (verbose) pectin_pm_dump(hwmgr);
     printf("pm: DPM enabled\n");

@@ -1106,8 +1106,8 @@ void usage() {
             "       sudo pectin-amdgpu desktop [--fps N] [--left]   (macOS: extend the desktop onto the card)\n"
             "       sudo pectin-amdgpu gfx-status | gfx-test [--fw DIR] [--chip NAME]\n"
             "       sudo pectin-amdgpu run-kernel FILE.paco [--check fill-buffer] [--fw DIR] [--chip NAME]\n"
-            "       sudo pectin-amdgpu gfx-init [--fw DIR] [--chip NAME] [--no-pm]   (start the GPU with power management,\n"
-            "                                          give the ring to the kernel)\n"
+            "       sudo pectin-amdgpu gfx-init [--fw DIR] [--chip NAME] [--no-pm] [--power-limit W] [--sclk-max MHZ] [--mclk-high]\n"
+            "                                         (start the GPU with power management, give the ring to the kernel)\n"
             "       pectin-amdgpu client-run FILE.paco [--check fill-buffer]   (no sudo; after gfx-init)\n"
             "       sudo pectin-amdgpu clocks [--sclk MHZ] [--mclk MHZ] [--fan PCT]   (show clocks/temp/fan, or set)\n"
             "       pectin-amdgpu --rom FILE info\n"
@@ -1149,7 +1149,8 @@ int main(int argc, char **argv) {
     bool hdmi = false, left = false;
     uint32_t sclkMHz = 0, mclkMHz = 0;
     int fanPct = -1;
-    bool noPm = false;
+    bool noPm = false, mclkHigh = false;
+    uint32_t powerLimitW = 0, sclkMaxMHz = 0;
     Video video;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -1165,6 +1166,9 @@ int main(int argc, char **argv) {
         else if (a == "--sclk" && i + 1 < argc) sclkMHz = uint32_t(strtoul(argv[++i], nullptr, 10));
         else if (a == "--mclk" && i + 1 < argc) mclkMHz = uint32_t(strtoul(argv[++i], nullptr, 10));
         else if (a == "--no-pm") noPm = true;
+        else if (a == "--mclk-high") mclkHigh = true;
+        else if (a == "--power-limit" && i + 1 < argc) powerLimitW = uint32_t(strtoul(argv[++i], nullptr, 10));
+        else if (a == "--sclk-max" && i + 1 < argc) sclkMaxMHz = uint32_t(strtoul(argv[++i], nullptr, 10));
         else if (a == "--fan" && i + 1 < argc) fanPct = int(strtol(argv[++i], nullptr, 10));
         else if (a == "-v") verbose = g_atom_trace = true;
         else if (a == "--size" && i + 1 < argc) {
@@ -1220,6 +1224,9 @@ int main(int argc, char **argv) {
         pm.subsystem_vendor = dev.subsystemVendor;
         pm.subsystem_device = dev.subsystemId;
         pm.vram_width = vram_width(dev);
+        pm.power_limit_w = powerLimitW;
+        pm.sclk_max_mhz = sclkMaxMHz;
+        pm.mclk_high = mclkHigh;
         if (!noPm && !directLoad) bus.pm = &pm;
         pectin::amdgpu::Handoff h{};
         const int r = pectin::amdgpu::gfx_init(bus, fwDir, chip, directLoad, h);

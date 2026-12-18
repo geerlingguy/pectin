@@ -16,6 +16,9 @@ struct pectin_pm_host {
     uint16_t device, subsystem_vendor, subsystem_device;
     uint8_t revision;
     uint32_t vram_width;
+    uint32_t power_limit_w; /* nonzero: package power limit for the SMC (PkgPwrSetLimit) */
+    uint32_t sclk_max_mhz;  /* nonzero: engine levels above this clock are disabled */
+    int mclk_high;          /* pin memory to its top level */
 };
 /* Runs what amdgpu's powerplay does at hw_init for a Polaris SMU7 part: reads the
  * PowerPlay table, builds and uploads the SMC DPM tables, enables DPM, thermal
