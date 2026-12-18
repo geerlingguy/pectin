@@ -37,6 +37,9 @@
 #import <Metal/Metal.h>
 #import <IOKit/IOKitLib.h>
 #include <dlfcn.h>
+#include <execinfo.h>
+#include <signal.h>
+#include <unistd.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <objc/runtime.h>
@@ -194,6 +197,23 @@ static void polaris_log(const char *fmt, ...) {
     va_end(ap);
 }
 
+/* With PECTIN_POLARIS_TRACE: on a crash, print the stack to stderr (a GUI-less
+ * process over SSH gets no crash report, and lldb can't attach there). */
+static void polaris_crash(int sig) {
+    static const char hdr[] = "[PectinPolaris] crashed, stack:\n";
+    write(2, hdr, sizeof hdr - 1);
+    void *frames[64];
+    const int n = backtrace(frames, 64);
+    backtrace_symbols_fd(frames, n, 2);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+static void polaris_trace_crashes(void) {
+    if (!getenv("PECTIN_POLARIS_TRACE")) return;
+    const int sigs[] = {SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE};
+    for (size_t i = 0; i < sizeof sigs / sizeof sigs[0]; ++i) signal(sigs[i], polaris_crash);
+}
+
 /* Aligned accesses only: the aperture is device memory. */
 static inline volatile uint32_t *vram32(uint64_t offset) { return (volatile uint32_t *)(gPol.vram + offset); }
 static inline uint64_t vram_mc(uint64_t offset) { return gPol.fbMc + offset; }
@@ -322,6 +342,7 @@ static int batch_flush(void) {
     int ok = 1;
     if (gBatch.n) {
         while (gBatch.n & 7) ib_emit(pm4_type3(PM4_NOP, 0x3fff));
+        polaris_log("submit: %u dwords, %u dispatches", gBatch.n, gBatch.dispatches);
         ok = gpu_submit_and_wait(gBatch.dw, gBatch.n);
     }
     gBatch.n = gBatch.dispatches = 0;
@@ -464,6 +485,7 @@ static int polaris_open(io_service_t service) {
     if (model) CFRelease(model);
     IORegistryEntryGetRegistryEntryID(service, &gPol.registryID);
     gPol.ready = 1;
+    polaris_trace_crashes();
     polaris_log("opened: VRAM %llu MiB, client area %llu MiB at aperture offset 0x%llx",
                 (unsigned long long)(gPol.vramBytes >> 20), (unsigned long long)(gPol.clientBytes >> 20),
                 (unsigned long long)gPol.clientOffset);
@@ -745,6 +767,7 @@ static const PolarisVariant *pipeline_variant(PectinPolarisComputePipeline *p, c
     }
     struct paco_kernel k = {0};
     const CFTimeInterval t0 = CFAbsoluteTimeGetCurrent();
+    polaris_log("compiling %s for %ux%ux%u", p->_name, local[0], local[1], local[2]);
     const unsigned l[3] = {local[0], local[1], local[2]};
     if (paco_compile([p->_air bytes], [p->_air length], p->_name, l, tgLen, false, false, &k, err, errlen)) {
         PolarisVariant v = {.h = k.h, .codeBytes = ((uint64_t)k.h.code_dw * 4 + kAlign - 1) & ~(uint64_t)(kAlign - 1)};
