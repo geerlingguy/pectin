@@ -1,0 +1,766 @@
+/*
+ * PectinPolaris: a compute-only Metal device for Polaris GPUs (RX 460,
+ * Polaris 11) on PCIe1, stage 4b of the RX 460 Metal plan.
+ *
+ * The kernel's PectinPolarisAccelerator (drivers/pci/polaris_accel.cpp) owns
+ * the GFX ring that `sudo pectin-amdgpu gfx-init` started; this plug-in opens
+ * it as any user, maps the VRAM aperture and submits indirect buffers:
+ *
+ *   selector 0 INFO   -> ready, VRAM bytes, VRAM MiB, VRAM MC base,
+ *                        client area offset, client area bytes, last fence
+ *   selector 1 SUBMIT (IB MC address, dwords) -> fence
+ *   selector 2 WAIT   (fence, timeout us)
+ *   memory type 0     the VRAM aperture (BAR0), write-combined
+ *
+ * Buffers live in the client area of the aperture. The aperture is device
+ * memory to the CPU: unaligned accesses and DC ZVA (memset, memcpy) fault on
+ * it, so apps never get a pointer into it. Each shared buffer has a host
+ * copy that -contents returns; before a command buffer uses a buffer its copy
+ * is written to VRAM with aligned stores if it changed since the two last
+ * agreed (a hash tells), and the ranges the GPU wrote are read back after.
+ * Private buffers have no host copy.
+ *
+ * Blits run the plug-in's own Metal kernels (graphics/compiler/
+ * mfcs_fill_buffer.metal and mfcs_copy_bytes.metal), compiled for gfx803 by
+ * pectin-aco at build time (kernels.h). Every operation is one submission
+ * that the command buffer waits for: correct before fast. Compute pipelines
+ * are stage 4c.
+ *
+ * Built by graphics/polaris/build.sh on the Mac. Until the kernel names this
+ * bundle in the accelerator's MetalPluginName, tools load it directly
+ * (polaris_metal_test.m).
+ */
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <IOKit/IOKitLib.h>
+#include <dlfcn.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <objc/runtime.h>
+#include <os/lock.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "kernels.h" /* kPolarisFillPaco, kPolarisCopyPaco: PACO files (tools/graphics/amdgpu/paco.h) */
+#include "../../tools/graphics/amdgpu/paco.h"
+
+@interface _MTLDevice : NSObject
+@end
+
+/* ------------------------------------------------------------------------- */
+/* PM4 (gfx_v8_0.c, vid.h)                                                   */
+/* ------------------------------------------------------------------------- */
+static inline uint32_t pm4_type3(uint32_t op, uint32_t count) { return 3u << 30 | (count & 0x3fff) << 16 | (op & 0xff) << 8; }
+static inline uint32_t pm4_compute(uint32_t op, uint32_t count) { return pm4_type3(op, count) | 1u << 1; }
+enum {
+    PM4_NOP = 0x10,
+    PM4_DISPATCH_DIRECT = 0x15,
+    PM4_SURFACE_SYNC = 0x43,
+    PM4_SET_SH_REG = 0x76,
+    PM4_SET_SH_REG_START = 0x2c00,
+    mmCOMPUTE_START_X = 0x2e04,
+    mmCOMPUTE_PGM_LO = 0x2e0c,
+    mmCOMPUTE_PGM_RSRC1 = 0x2e12,
+    mmCOMPUTE_RESOURCE_LIMITS = 0x2e15,
+    mmCOMPUTE_USER_DATA_0 = 0x2e40,
+};
+/* TCL1, TC, TC write-back, scalar and instruction caches (emit_mem_sync in
+ * tools/graphics/amdgpu/gfx8.cpp: SURFACE_SYNC on the GFX ring). */
+#define COHER_ALL (1u << 22 | 1u << 23 | 1u << 18 | 1u << 27 | 1u << 29)
+
+/* ------------------------------------------------------------------------- */
+/* Device state: one GPU per process                                         */
+/* ------------------------------------------------------------------------- */
+enum {
+    kIbOffset = 0,                /* within the client area */
+    kIbBytes = 64u << 10,
+    kCodeOffset = 64u << 10,
+    kScratchOffset = 128u << 10,  /* binding table and parameters */
+    kHeapOffset = 256u << 10,
+    kAlign = 4096,
+};
+
+typedef struct {
+    uint64_t offset, size; /* free range, aperture offsets */
+} PolarisRange;
+
+typedef struct {
+    struct paco_header h;
+    uint64_t codeOffset; /* aperture offset */
+} PolarisKernel;
+
+static struct {
+    io_connect_t conn;
+    io_service_t service;
+    uint64_t registryID;
+    volatile uint8_t *vram;   /* aperture mapping */
+    uint64_t apertureBytes;
+    uint64_t vramBytes, fbMc, clientOffset, clientBytes;
+    os_unfair_lock heapLock;  /* free list */
+    PolarisRange *freeList;
+    uint32_t freeCount, freeCap;
+    uint64_t allocated;
+    os_unfair_lock gpuLock;   /* IB, scratch and submissions */
+    PolarisKernel fill, copy;
+    int ready;
+} gPol = {.heapLock = OS_UNFAIR_LOCK_INIT, .gpuLock = OS_UNFAIR_LOCK_INIT};
+
+static void polaris_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void polaris_log(const char *fmt, ...) {
+    if (!getenv("PECTIN_POLARIS_TRACE")) return;
+    va_list ap;
+    va_start(ap, fmt);
+    fprintf(stderr, "[PectinPolaris] ");
+    vfprintf(stderr, fmt, ap);
+    fprintf(stderr, "\n");
+    va_end(ap);
+}
+
+/* Aligned accesses only: the aperture is device memory. */
+static inline volatile uint32_t *vram32(uint64_t offset) { return (volatile uint32_t *)(gPol.vram + offset); }
+static inline uint64_t vram_mc(uint64_t offset) { return gPol.fbMc + offset; }
+static inline void vram_barrier(void) { __asm__ volatile("dsb sy" ::: "memory"); }
+
+/* Copies n bytes (a multiple of 8, both sides 8-byte aligned) to VRAM. */
+static void vram_write(uint64_t offset, const void *src, uint64_t n) {
+    volatile uint64_t *d = (volatile uint64_t *)(gPol.vram + offset);
+    const uint64_t *s = (const uint64_t *)src;
+    for (uint64_t i = 0; i < n / 8; ++i) d[i] = s[i];
+}
+static void vram_read(void *dst, uint64_t offset, uint64_t n) {
+    const volatile uint64_t *s = (const volatile uint64_t *)(gPol.vram + offset);
+    uint64_t *d = (uint64_t *)dst;
+    for (uint64_t i = 0; i < n / 8; ++i) d[i] = s[i];
+}
+
+static uint64_t hash_bytes(const void *p, uint64_t n) { /* n a multiple of 8 */
+    const uint64_t *w = (const uint64_t *)p;
+    uint64_t h = 0x9e3779b97f4a7c15ull ^ n;
+    for (uint64_t i = 0; i < n / 8; ++i) {
+        h ^= w[i];
+        h *= 0xff51afd7ed558ccdull;
+        h ^= h >> 32;
+    }
+    return h;
+}
+
+/* --- VRAM heap: first fit over the client area above the reserved part --- */
+static void heap_insert(uint64_t offset, uint64_t size) {
+    if (gPol.freeCount == gPol.freeCap) {
+        gPol.freeCap = gPol.freeCap ? gPol.freeCap * 2 : 64;
+        gPol.freeList = realloc(gPol.freeList, gPol.freeCap * sizeof(PolarisRange));
+    }
+    uint32_t i = 0;
+    while (i < gPol.freeCount && gPol.freeList[i].offset < offset) ++i;
+    memmove(&gPol.freeList[i + 1], &gPol.freeList[i], (gPol.freeCount - i) * sizeof(PolarisRange));
+    gPol.freeList[i] = (PolarisRange){offset, size};
+    ++gPol.freeCount;
+    /* merge with the neighbours */
+    if (i + 1 < gPol.freeCount && gPol.freeList[i].offset + gPol.freeList[i].size == gPol.freeList[i + 1].offset) {
+        gPol.freeList[i].size += gPol.freeList[i + 1].size;
+        memmove(&gPol.freeList[i + 1], &gPol.freeList[i + 2], (gPol.freeCount - i - 2) * sizeof(PolarisRange));
+        --gPol.freeCount;
+    }
+    if (i > 0 && gPol.freeList[i - 1].offset + gPol.freeList[i - 1].size == gPol.freeList[i].offset) {
+        gPol.freeList[i - 1].size += gPol.freeList[i].size;
+        memmove(&gPol.freeList[i], &gPol.freeList[i + 1], (gPol.freeCount - i - 1) * sizeof(PolarisRange));
+        --gPol.freeCount;
+    }
+}
+static int heap_alloc(uint64_t size, uint64_t *offset) {
+    os_unfair_lock_lock(&gPol.heapLock);
+    int ok = 0;
+    for (uint32_t i = 0; i < gPol.freeCount; ++i) {
+        if (gPol.freeList[i].size < size) continue;
+        *offset = gPol.freeList[i].offset;
+        gPol.freeList[i].offset += size;
+        gPol.freeList[i].size -= size;
+        if (!gPol.freeList[i].size) {
+            memmove(&gPol.freeList[i], &gPol.freeList[i + 1], (gPol.freeCount - i - 1) * sizeof(PolarisRange));
+            --gPol.freeCount;
+        }
+        gPol.allocated += size;
+        ok = 1;
+        break;
+    }
+    os_unfair_lock_unlock(&gPol.heapLock);
+    return ok;
+}
+static void heap_free(uint64_t offset, uint64_t size) {
+    os_unfair_lock_lock(&gPol.heapLock);
+    heap_insert(offset, size);
+    gPol.allocated -= size;
+    os_unfair_lock_unlock(&gPol.heapLock);
+}
+
+/* --- submission --- */
+static int gpu_submit_and_wait(const uint32_t *ib, uint32_t dwords) {
+    const uint64_t ibOffset = gPol.clientOffset + kIbOffset;
+    for (uint32_t i = 0; i < dwords; ++i) *vram32(ibOffset + 4u * i) = ib[i];
+    vram_barrier();
+    const uint64_t in[2] = {vram_mc(ibOffset), dwords};
+    uint64_t fence = 0;
+    uint32_t n = 1;
+    kern_return_t kr = IOConnectCallScalarMethod(gPol.conn, 1, in, 2, &fence, &n);
+    if (kr != KERN_SUCCESS || !fence) {
+        polaris_log("SUBMIT failed: 0x%x", kr);
+        return 0;
+    }
+    const uint64_t w[2] = {fence, 2000000};
+    uint64_t last = 0;
+    n = 1;
+    kr = IOConnectCallScalarMethod(gPol.conn, 2, w, 2, &last, &n);
+    if (kr != KERN_SUCCESS) {
+        polaris_log("WAIT for fence %llu failed: 0x%x", (unsigned long long)fence, kr);
+        return 0;
+    }
+    return 1;
+}
+
+typedef struct {
+    uint32_t dw[256];
+    uint32_t n;
+} PolarisIb;
+static inline void ib_emit(PolarisIb *ib, uint32_t v) { ib->dw[ib->n++] = v; }
+static void ib_sh_regs(PolarisIb *ib, uint32_t reg, const uint32_t *v, uint32_t count) {
+    ib_emit(ib, pm4_compute(PM4_SET_SH_REG, count));
+    ib_emit(ib, reg - PM4_SET_SH_REG_START);
+    for (uint32_t i = 0; i < count; ++i) ib_emit(ib, v[i]);
+}
+
+/* Binds buffers (MC address, size) at the PACO table slots and dispatches
+ * groups[0..2] threadgroups of k; params are copied to scratch and bound at
+ * paramSlot. Holds gpuLock. */
+static int gpu_dispatch(const PolarisKernel *k, const uint64_t *addr, const uint32_t *size, uint32_t nbuf,
+                        const uint32_t *params, uint32_t paramWords, uint32_t paramSlot, const uint32_t groups[3]) {
+    const uint64_t table = gPol.clientOffset + kScratchOffset, param = table + PACO_TABLE_SLOTS * PACO_TABLE_ENTRY_BYTES;
+    for (uint32_t s = 0; s < nbuf; ++s) {
+        volatile uint32_t *e = vram32(table + s * PACO_TABLE_ENTRY_BYTES);
+        e[0] = (uint32_t)addr[s];
+        e[1] = (uint32_t)(addr[s] >> 32);
+        e[2] = size[s];
+        e[3] = 0;
+    }
+    for (uint32_t i = 0; i < paramWords; ++i) *vram32(param + 4u * i) = params[i];
+    volatile uint32_t *pe = vram32(table + paramSlot * PACO_TABLE_ENTRY_BYTES);
+    pe[0] = (uint32_t)vram_mc(param);
+    pe[1] = (uint32_t)(vram_mc(param) >> 32);
+    pe[2] = paramWords * 4u;
+    pe[3] = 0;
+
+    PolarisIb ib = {.n = 0};
+    ib_emit(&ib, pm4_type3(PM4_SURFACE_SYNC, 3));
+    ib_emit(&ib, COHER_ALL);
+    ib_emit(&ib, 0xffffffff);
+    ib_emit(&ib, 0);
+    ib_emit(&ib, 0x0a);
+    const uint64_t pgm = vram_mc(k->codeOffset), tableMc = vram_mc(table);
+    const uint32_t start[6] = {0, 0, 0, k->h.local[0], k->h.local[1], k->h.local[2]};
+    const uint32_t pgmLo[2] = {(uint32_t)(pgm >> 8), (uint32_t)(pgm >> 40) & 0xff};
+    const uint32_t rsrc[2] = {k->h.rsrc1, k->h.rsrc2};
+    const uint32_t limits[6] = {0, 0xffffffff, 0xffffffff, 0, 0xffffffff, 0xffffffff};
+    const uint32_t user[5] = {(uint32_t)tableMc, (uint32_t)(tableMc >> 32), groups[0], groups[1], groups[2]};
+    ib_sh_regs(&ib, mmCOMPUTE_START_X, start, 6);
+    ib_sh_regs(&ib, mmCOMPUTE_PGM_LO, pgmLo, 2);
+    ib_sh_regs(&ib, mmCOMPUTE_PGM_RSRC1, rsrc, 2);
+    ib_sh_regs(&ib, mmCOMPUTE_RESOURCE_LIMITS, limits, 6);
+    ib_sh_regs(&ib, mmCOMPUTE_USER_DATA_0, user, 5);
+    ib_emit(&ib, pm4_compute(PM4_DISPATCH_DIRECT, 3));
+    ib_emit(&ib, groups[0]);
+    ib_emit(&ib, groups[1]);
+    ib_emit(&ib, groups[2]);
+    ib_emit(&ib, 1u << 0 | 1u << 2); /* COMPUTE_SHADER_EN, FORCE_START_AT_000 */
+    while (ib.n & 7) ib_emit(&ib, pm4_type3(PM4_NOP, 0x3fff));
+    return gpu_submit_and_wait(ib.dw, ib.n);
+}
+
+static int load_kernel(PolarisKernel *k, const uint32_t *file, size_t words, uint64_t *codeOffset) {
+    if (words * 4 < sizeof(struct paco_header)) return 0;
+    memcpy(&k->h, file, sizeof k->h);
+    if (k->h.magic != PACO_MAGIC || k->h.version != PACO_VERSION ||
+        sizeof k->h / 4 + k->h.code_dw > words)
+        return 0;
+    k->codeOffset = *codeOffset;
+    const uint32_t *code = file + sizeof k->h / 4;
+    for (uint32_t i = 0; i < k->h.code_dw; ++i) *vram32(k->codeOffset + 4u * i) = code[i];
+    *codeOffset += (k->h.code_dw * 4u + 255u) & ~255u; /* COMPUTE_PGM_LO is addr >> 8 */
+    return 1;
+}
+
+static int polaris_open(io_service_t service) {
+    if (gPol.ready) return 1;
+    if (IOServiceOpen(service, mach_task_self(), 0, &gPol.conn) != KERN_SUCCESS) return 0;
+    uint64_t info[7] = {0};
+    uint32_t n = 7;
+    if (IOConnectCallScalarMethod(gPol.conn, 0, NULL, 0, info, &n) != KERN_SUCCESS || !info[0]) {
+        fprintf(stderr, "PectinPolaris: the GPU is not running; run 'sudo pectin-amdgpu gfx-init' first\n");
+        IOServiceClose(gPol.conn);
+        gPol.conn = 0;
+        return 0;
+    }
+    mach_vm_address_t addr = 0;
+    mach_vm_size_t size = 0;
+    if (IOConnectMapMemory64(gPol.conn, 0, mach_task_self(), &addr, &size, kIOMapAnywhere) != KERN_SUCCESS ||
+        info[4] + info[5] > size || info[5] < kHeapOffset + kAlign) {
+        IOServiceClose(gPol.conn);
+        gPol.conn = 0;
+        return 0;
+    }
+    gPol.vram = (volatile uint8_t *)addr;
+    gPol.apertureBytes = size;
+    gPol.vramBytes = info[1];
+    gPol.fbMc = info[3];
+    gPol.clientOffset = info[4];
+    gPol.clientBytes = info[5];
+    uint64_t code = gPol.clientOffset + kCodeOffset;
+    if (!load_kernel(&gPol.fill, kPolarisFillPaco, sizeof kPolarisFillPaco / 4, &code) ||
+        !load_kernel(&gPol.copy, kPolarisCopyPaco, sizeof kPolarisCopyPaco / 4, &code)) {
+        fprintf(stderr, "PectinPolaris: built-in kernels are damaged\n");
+        return 0;
+    }
+    vram_barrier();
+    heap_insert(gPol.clientOffset + kHeapOffset, (gPol.clientBytes - kHeapOffset) & ~(uint64_t)(kAlign - 1));
+    gPol.service = service;
+    IOObjectRetain(service);
+    IORegistryEntryGetRegistryEntryID(service, &gPol.registryID);
+    gPol.ready = 1;
+    polaris_log("opened: VRAM %llu MiB, client area %llu MiB at aperture offset 0x%llx",
+                (unsigned long long)(gPol.vramBytes >> 20), (unsigned long long)(gPol.clientBytes >> 20),
+                (unsigned long long)gPol.clientOffset);
+    return 1;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Buffers                                                                   */
+/* ------------------------------------------------------------------------- */
+@class PectinPolarisDevice;
+
+@interface PectinPolarisBuffer : NSObject {
+@public
+    id _device;
+    NSString *_label;
+    uint8_t *_host;      /* host copy (shared and managed); NULL for private */
+    uint64_t _length, _allocLength, _offset; /* aperture offset */
+    NSUInteger _options;
+    uint64_t _syncedHash; /* hash of the host copy when it last matched VRAM */
+    BOOL _synced;
+}
+@end
+
+@implementation PectinPolarisBuffer
+- (void)dealloc {
+    heap_free(_offset, _allocLength);
+    free(_host);
+    [_label release];
+    [_device release];
+    [super dealloc];
+}
+- (BOOL)conformsToProtocol:(Protocol *)p {
+    const char *n = protocol_getName(p);
+    if (!strcmp(n, "MTLBuffer") || !strcmp(n, "MTLResource") || !strcmp(n, "MTLAllocation")) return YES;
+    return [super conformsToProtocol:p];
+}
+- (void *)contents { return _host; }
+- (NSUInteger)length { return (NSUInteger)_length; }
+- (uint64_t)gpuAddress { return vram_mc(_offset); }
+- (id)device { return _device; }
+- (NSString *)label { return _label; }
+- (void)setLabel:(NSString *)label {
+    [_label release];
+    _label = [label copy];
+}
+- (NSUInteger)resourceOptions { return _options; }
+- (MTLStorageMode)storageMode { return (MTLStorageMode)((_options >> MTLResourceStorageModeShift) & 0xf); }
+- (MTLCPUCacheMode)cpuCacheMode { return (MTLCPUCacheMode)(_options & 0xf); }
+- (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeTracked; }
+- (NSUInteger)allocatedSize { return (NSUInteger)_allocLength; }
+- (id)heap { return nil; }
+- (NSUInteger)heapOffset { return 0; }
+- (BOOL)isAliasable { return NO; }
+- (void)makeAliasable { }
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { (void)state; return MTLPurgeableStateNonVolatile; }
+- (void)didModifyRange:(NSRange)range { (void)range; _synced = NO; }
+- (void)addDebugMarker:(NSString *)marker range:(NSRange)range { (void)marker; (void)range; }
+- (void)removeAllDebugMarkers { }
+
+/* Before the GPU reads or writes the buffer: VRAM gets the host copy if it
+ * changed since they last matched. */
+- (void)prepareForGPU {
+    if (!_host) return;
+    const uint64_t h = hash_bytes(_host, _allocLength);
+    if (_synced && h == _syncedHash) return;
+    vram_write(_offset, _host, _allocLength);
+    vram_barrier();
+    _syncedHash = h;
+    _synced = YES;
+}
+/* After the GPU wrote [start, end): the host copy reads it back. */
+- (void)gpuWroteFrom:(uint64_t)start to:(uint64_t)end {
+    if (!_host || end <= start) return;
+    start &= ~7ull;
+    end = (end + 7) & ~7ull;
+    if (end > _allocLength) end = _allocLength;
+    vram_read(_host + start, _offset + start, end - start);
+    _syncedHash = hash_bytes(_host, _allocLength);
+    _synced = YES;
+}
+@end
+
+static PectinPolarisBuffer *new_buffer(id device, NSUInteger length, NSUInteger options) {
+    if (!length || !gPol.ready) return nil;
+    const uint64_t alloc = ((uint64_t)length + kAlign - 1) & ~(uint64_t)(kAlign - 1);
+    uint64_t offset = 0;
+    if (!heap_alloc(alloc, &offset)) return nil;
+    PectinPolarisBuffer *b = [[PectinPolarisBuffer alloc] init];
+    b->_device = [device retain];
+    b->_length = length;
+    b->_allocLength = alloc;
+    b->_offset = offset;
+    b->_options = options;
+    const NSUInteger mode = (options >> MTLResourceStorageModeShift) & 0xf;
+    if (mode != MTLStorageModePrivate) {
+        b->_host = calloc(1, alloc);
+        if (!b->_host) {
+            [b release];
+            return nil;
+        }
+    }
+    return b;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Command queue, command buffer, blit encoder                               */
+/* ------------------------------------------------------------------------- */
+typedef enum { OpFill, OpCopy } PolarisOpKind;
+typedef struct {
+    PolarisOpKind kind;
+    PectinPolarisBuffer *dst, *src; /* retained */
+    uint64_t dstOffset, srcOffset, length;
+    uint8_t value;
+} PolarisOp;
+
+@interface PectinPolarisCommandQueue : NSObject {
+@public
+    id _device;
+    NSString *_label;
+}
+@end
+
+@interface PectinPolarisCommandBuffer : NSObject {
+@public
+    PectinPolarisCommandQueue *_queue;
+    NSString *_label;
+    PolarisOp *_ops;
+    uint32_t _opCount, _opCap;
+    NSMutableArray *_completedHandlers, *_scheduledHandlers;
+    MTLCommandBufferStatus _status;
+    NSError *_error;
+    BOOL _encoding;
+    CFTimeInterval _gpuStart, _gpuEnd;
+}
+- (void)addOp:(PolarisOp)op;
+@end
+
+@interface PectinPolarisBlitEncoder : NSObject {
+@public
+    PectinPolarisCommandBuffer *_cb; /* not retained: the command buffer outlives encoding */
+    NSString *_label;
+}
+@end
+
+static CFTimeInterval host_seconds(void) {
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info(&tb);
+    return (double)mach_absolute_time() * tb.numer / tb.denom * 1e-9;
+}
+
+@implementation PectinPolarisBlitEncoder
+- (void)dealloc {
+    [_label release];
+    [super dealloc];
+}
+- (BOOL)conformsToProtocol:(Protocol *)p {
+    const char *n = protocol_getName(p);
+    if (!strcmp(n, "MTLBlitCommandEncoder") || !strcmp(n, "MTLCommandEncoder")) return YES;
+    return [super conformsToProtocol:p];
+}
+- (id)device { return _cb->_queue->_device; }
+- (NSString *)label { return _label; }
+- (void)setLabel:(NSString *)label {
+    [_label release];
+    _label = [label copy];
+}
+- (void)fillBuffer:(id)buffer range:(NSRange)range value:(uint8_t)value {
+    PectinPolarisBuffer *b = buffer;
+    if (!b || !range.length || range.location + range.length > b->_length) return;
+    [_cb addOp:(PolarisOp){.kind = OpFill, .dst = [b retain], .dstOffset = range.location, .length = range.length,
+                           .value = value}];
+}
+- (void)copyFromBuffer:(id)src sourceOffset:(NSUInteger)so toBuffer:(id)dst destinationOffset:(NSUInteger)dO
+                  size:(NSUInteger)size {
+    PectinPolarisBuffer *s = src, *d = dst;
+    if (!s || !d || !size || so + size > s->_length || dO + size > d->_length) return;
+    [_cb addOp:(PolarisOp){.kind = OpCopy, .dst = [d retain], .src = [s retain], .dstOffset = dO, .srcOffset = so,
+                           .length = size}];
+}
+- (void)synchronizeResource:(id)resource { (void)resource; }
+- (void)optimizeContentsForGPUAccess:(id)resource { (void)resource; }
+- (void)optimizeContentsForCPUAccess:(id)resource { (void)resource; }
+- (void)insertDebugSignpost:(NSString *)s { (void)s; }
+- (void)pushDebugGroup:(NSString *)s { (void)s; }
+- (void)popDebugGroup { }
+- (void)updateFence:(id)fence { (void)fence; }
+- (void)waitForFence:(id)fence { (void)fence; }
+- (void)endEncoding { _cb->_encoding = NO; }
+@end
+
+/* Runs one operation on the GPU. Holds gpuLock. */
+static int run_op(const PolarisOp *op) {
+    if (op->kind == OpFill) {
+        [op->dst prepareForGPU];
+        const uint64_t start = op->dst->_offset + op->dstOffset, word = start & ~3ull;
+        const uint32_t first = (uint32_t)(start & 3);
+        const uint64_t threads = (first + op->length + 3) / 4, local = gPol.fill.h.local[0];
+        const uint64_t addr[1] = {vram_mc(word)};
+        const uint32_t size[1] = {(uint32_t)(op->dst->_allocLength - (word - op->dst->_offset))};
+        const uint32_t params[4] = {first, (uint32_t)op->length, op->value * 0x01010101u, 0};
+        const uint32_t groups[3] = {(uint32_t)((threads + local - 1) / local), 1, 1};
+        if (!gpu_dispatch(&gPol.fill, addr, size, 1, params, 4, 1, groups)) return 0;
+        [op->dst gpuWroteFrom:op->dstOffset to:op->dstOffset + op->length];
+        return 1;
+    }
+    [op->src prepareForGPU];
+    [op->dst prepareForGPU];
+    const uint64_t d = op->dst->_offset + op->dstOffset, s = op->src->_offset + op->srcOffset;
+    const uint64_t dw = d & ~3ull, sw = s & ~3ull;
+    const uint32_t threadsPerRow = (uint32_t)(((d & 3) + op->length + 3) / 4), local = gPol.copy.h.local[0];
+    const uint64_t addr[2] = {vram_mc(dw), vram_mc(sw)};
+    const uint32_t size[2] = {(uint32_t)(op->dst->_allocLength - (dw - op->dst->_offset)),
+                              (uint32_t)(op->src->_allocLength - (sw - op->src->_offset))};
+    const uint32_t params[8] = {(uint32_t)(d & 3), (uint32_t)(s & 3), (uint32_t)op->length, 1, 0, 0, threadsPerRow, 0};
+    const uint32_t groups[3] = {(threadsPerRow + local - 1) / local, 1, 1};
+    if (!gpu_dispatch(&gPol.copy, addr, size, 2, params, 8, 2, groups)) return 0;
+    [op->dst gpuWroteFrom:op->dstOffset to:op->dstOffset + op->length];
+    return 1;
+}
+
+@implementation PectinPolarisCommandBuffer
+- (void)dealloc {
+    for (uint32_t i = 0; i < _opCount; ++i) {
+        [_ops[i].dst release];
+        [_ops[i].src release];
+    }
+    free(_ops);
+    [_completedHandlers release];
+    [_scheduledHandlers release];
+    [_error release];
+    [_label release];
+    [_queue release];
+    [super dealloc];
+}
+- (BOOL)conformsToProtocol:(Protocol *)p {
+    if (!strcmp(protocol_getName(p), "MTLCommandBuffer")) return YES;
+    return [super conformsToProtocol:p];
+}
+- (void)addOp:(PolarisOp)op {
+    if (_opCount == _opCap) {
+        _opCap = _opCap ? _opCap * 2 : 16;
+        _ops = realloc(_ops, _opCap * sizeof(PolarisOp));
+    }
+    _ops[_opCount++] = op;
+}
+- (id)device { return _queue->_device; }
+- (id)commandQueue { return _queue; }
+- (NSString *)label { return _label; }
+- (void)setLabel:(NSString *)label {
+    [_label release];
+    _label = [label copy];
+}
+- (BOOL)retainedReferences { return YES; }
+- (MTLCommandBufferStatus)status { return _status; }
+- (NSError *)error { return _error; }
+- (MTLCommandBufferErrorOption)errorOptions { return MTLCommandBufferErrorOptionNone; }
+- (CFTimeInterval)GPUStartTime { return _gpuStart; }
+- (CFTimeInterval)GPUEndTime { return _gpuEnd; }
+- (CFTimeInterval)kernelStartTime { return _gpuStart; }
+- (CFTimeInterval)kernelEndTime { return _gpuEnd; }
+- (id)logs { return nil; }
+- (id)blitCommandEncoder {
+    if (_status != MTLCommandBufferStatusNotEnqueued || _encoding) return nil;
+    PectinPolarisBlitEncoder *e = [[PectinPolarisBlitEncoder alloc] init];
+    e->_cb = self;
+    _encoding = YES;
+    return [e autorelease];
+}
+- (id)blitCommandEncoderWithDescriptor:(id)desc { (void)desc; return [self blitCommandEncoder]; }
+- (id)computeCommandEncoder { return nil; /* stage 4c */ }
+- (id)renderCommandEncoderWithDescriptor:(id)desc { (void)desc; return nil; }
+- (void)addScheduledHandler:(MTLCommandBufferHandler)block {
+    if (!_scheduledHandlers) _scheduledHandlers = [[NSMutableArray alloc] init];
+    id copy = [block copy];
+    [_scheduledHandlers addObject:copy];
+    [copy release];
+}
+- (void)addCompletedHandler:(MTLCommandBufferHandler)block {
+    if (!_completedHandlers) _completedHandlers = [[NSMutableArray alloc] init];
+    id copy = [block copy];
+    [_completedHandlers addObject:copy];
+    [copy release];
+}
+- (void)enqueue {
+    if (_status == MTLCommandBufferStatusNotEnqueued) _status = MTLCommandBufferStatusEnqueued;
+}
+- (void)encodeSignalEvent:(id)event value:(uint64_t)value { (void)event; (void)value; }
+- (void)encodeWaitForEvent:(id)event value:(uint64_t)value { (void)event; (void)value; }
+- (void)pushDebugGroup:(NSString *)s { (void)s; }
+- (void)popDebugGroup { }
+/* Runs the operations in order, now: every operation waits for the GPU, so
+ * the command buffer is complete when commit returns. */
+- (void)commit {
+    if (_status > MTLCommandBufferStatusEnqueued) return;
+    _status = MTLCommandBufferStatusCommitted;
+    [self retain];
+    os_unfair_lock_lock(&gPol.gpuLock);
+    _status = MTLCommandBufferStatusScheduled;
+    for (MTLCommandBufferHandler h in _scheduledHandlers) h((id<MTLCommandBuffer>)self);
+    _gpuStart = host_seconds();
+    int ok = 1;
+    for (uint32_t i = 0; i < _opCount && ok; ++i) ok = run_op(&_ops[i]);
+    _gpuEnd = host_seconds();
+    os_unfair_lock_unlock(&gPol.gpuLock);
+    if (!ok) {
+        _error = [[NSError alloc] initWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorTimeout
+                                        userInfo:nil];
+        _status = MTLCommandBufferStatusError;
+    } else {
+        _status = MTLCommandBufferStatusCompleted;
+    }
+    for (MTLCommandBufferHandler h in _completedHandlers) h((id<MTLCommandBuffer>)self);
+    [self release];
+}
+- (void)waitUntilScheduled { }
+- (void)waitUntilCompleted { }
+@end
+
+@implementation PectinPolarisCommandQueue
+- (void)dealloc {
+    [_label release];
+    [_device release];
+    [super dealloc];
+}
+- (BOOL)conformsToProtocol:(Protocol *)p {
+    if (!strcmp(protocol_getName(p), "MTLCommandQueue")) return YES;
+    return [super conformsToProtocol:p];
+}
+- (id)device { return _device; }
+- (NSString *)label { return _label; }
+- (void)setLabel:(NSString *)label {
+    [_label release];
+    _label = [label copy];
+}
+- (id)commandBuffer {
+    PectinPolarisCommandBuffer *cb = [[PectinPolarisCommandBuffer alloc] init];
+    cb->_queue = [self retain];
+    return [cb autorelease];
+}
+- (id)commandBufferWithUnretainedReferences { return [self commandBuffer]; }
+- (id)commandBufferWithDescriptor:(id)desc { (void)desc; return [self commandBuffer]; }
+- (void)insertDebugCaptureBoundary { }
+@end
+
+/* ------------------------------------------------------------------------- */
+/* Device                                                                    */
+/* ------------------------------------------------------------------------- */
+@interface PectinPolarisDevice : _MTLDevice
+- (instancetype)initWithAcceleratorPort:(io_service_t)port;
+- (instancetype)initWithAcceleratorPort:(io_service_t)port options:(uint64_t)opts;
+@end
+
+@implementation PectinPolarisDevice
+- (instancetype)initWithAcceleratorPort:(io_service_t)port { return [self initWithAcceleratorPort:port options:0]; }
+- (instancetype)initWithAcceleratorPort:(io_service_t)port options:(uint64_t)opts {
+    (void)opts;
+    /* Not before [super init]: -[_MTLDevice dealloc] expects its ivars set up. */
+    self = [super init];
+    if (!self) return nil;
+    if (!polaris_open(port)) {
+        [self release];
+        return nil;
+    }
+    return self;
+}
+- (BOOL)conformsToProtocol:(Protocol *)p {
+    const char *n = protocol_getName(p);
+    if (!strcmp(n, "MTLDevice") || !strcmp(n, "MTLDeviceSPI")) return YES;
+    return [super conformsToProtocol:p];
+}
+- (io_service_t)acceleratorPort { return gPol.service; }
+- (void)_purgeDevice { }
+- (NSString *)name { return @"AMD Radeon RX 460 (Polaris 11)"; }
+- (NSString *)vendorName { return @"AMD"; }
+- (NSString *)familyName { return @"Polaris"; }
+- (NSString *)productName { return [self name]; }
+- (uint64_t)registryID { return gPol.registryID; }
+- (BOOL)hasUnifiedMemory { return NO; }
+- (BOOL)isLowPower { return NO; }
+- (BOOL)isHeadless { return YES; }
+- (BOOL)isRemovable { return YES; }
+- (MTLDeviceLocation)location { return MTLDeviceLocationExternal; }
+- (NSUInteger)locationNumber { return 0; }
+- (uint64_t)maxTransferRate { return 985000000ull; /* PCIe Gen3 x1 */ }
+- (uint64_t)peerGroupID { return 0; }
+- (uint32_t)peerCount { return 0; }
+- (uint32_t)peerIndex { return 0; }
+- (uint64_t)recommendedMaxWorkingSetSize { return gPol.clientBytes - kHeapOffset; }
+- (uint64_t)dedicatedMemorySize { return gPol.vramBytes; }
+- (NSUInteger)currentAllocatedSize { return (NSUInteger)gPol.allocated; }
+- (NSUInteger)maxBufferLength { return (NSUInteger)(gPol.clientBytes - kHeapOffset); }
+- (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 1024); }
+- (NSUInteger)maxThreadgroupMemoryLength { return 0; /* stage 4c */ }
+- (BOOL)supportsFamily:(MTLGPUFamily)family { return family == MTLGPUFamilyCommon1; }
+- (BOOL)supportsFeatureSet:(NSUInteger)fs { (void)fs; return NO; }
+- (BOOL)supportsTextureSampleCount:(NSUInteger)count { return count == 1; }
+- (BOOL)supportsRaytracing { return NO; }
+- (BOOL)supportsFunctionPointers { return NO; }
+- (BOOL)supportsDynamicLibraries { return NO; }
+- (BOOL)supports32BitFloatFiltering { return NO; }
+- (BOOL)supports32BitMSAA { return NO; }
+- (BOOL)supportsCounterSampling:(NSUInteger)pt { (void)pt; return NO; }
+- (id)counterSets { return nil; }
+- (void)sampleTimestamps:(MTLTimestamp *)cpu gpuTimestamp:(MTLTimestamp *)gpu {
+    const uint64_t ns = (uint64_t)(host_seconds() * 1e9);
+    if (cpu) *cpu = ns;
+    if (gpu) *gpu = ns;
+}
+- (id)newCommandQueue {
+    PectinPolarisCommandQueue *q = [[PectinPolarisCommandQueue alloc] init];
+    q->_device = [self retain];
+    return q;
+}
+- (id)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)n { (void)n; return [self newCommandQueue]; }
+- (id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
+    return new_buffer(self, length, options);
+}
+- (id)newBufferWithBytes:(const void *)ptr length:(NSUInteger)length options:(MTLResourceOptions)options {
+    PectinPolarisBuffer *b = new_buffer(self, length, options);
+    if (!b) return nil;
+    if (b->_host) {
+        memcpy(b->_host, ptr, length);
+    } else {
+        /* private: straight to VRAM through a padded copy */
+        uint8_t *tmp = calloc(1, b->_allocLength);
+        if (!tmp) {
+            [b release];
+            return nil;
+        }
+        memcpy(tmp, ptr, length);
+        vram_write(b->_offset, tmp, b->_allocLength);
+        vram_barrier();
+        free(tmp);
+    }
+    return b;
+}
+@end

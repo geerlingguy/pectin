@@ -21,6 +21,7 @@
 #include <string.h>
 
 #include "air2nir.h"
+#include "mfcs_copy_bytes_air.h"
 #include "mfcs_fill_buffer_air.h"
 
 #include "ac_gpu_info.h"
@@ -214,7 +215,7 @@ read_file(const char *path, size_t *size)
 static void
 usage(void)
 {
-   fprintf(stderr, "usage: pectin-aco [--air FILE --kernel NAME | --builtin fill_buffer] [--local X,Y,Z] [--nir] "
+   fprintf(stderr, "usage: pectin-aco [--air FILE --kernel NAME | --builtin fill_buffer|copy_bytes] [--local X,Y,Z] [--nir] "
                    "[--disasm] -o OUT.paco\n");
    exit(2);
 }
@@ -254,13 +255,18 @@ main(int argc, char **argv)
    const void *bitcode;
    size_t size;
    if (builtin) {
-      if (strcmp(builtin, "fill_buffer")) {
-         fprintf(stderr, "unknown builtin kernel %s (have: fill_buffer)\n", builtin);
+      if (!strcmp(builtin, "fill_buffer")) {
+         bitcode = kMfcsFillAir;
+         size = sizeof(kMfcsFillAir);
+         kernel = MFCS_FILL_KERNEL;
+      } else if (!strcmp(builtin, "copy_bytes")) {
+         bitcode = kMfcsCopyAir;
+         size = sizeof(kMfcsCopyAir);
+         kernel = MFCS_COPY_KERNEL;
+      } else {
+         fprintf(stderr, "unknown builtin kernel %s (have: fill_buffer, copy_bytes)\n", builtin);
          return 2;
       }
-      bitcode = kMfcsFillAir;
-      size = sizeof(kMfcsFillAir);
-      kernel = MFCS_FILL_KERNEL;
    } else if (!(bitcode = read_file(air_path, &size))) {
       perror(air_path);
       return 1;

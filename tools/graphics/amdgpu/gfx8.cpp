@@ -1472,6 +1472,11 @@ int gfx_client_run_kernel(const Bus &bus, const char *path, const char *check) {
     return run_checks(g, ring, k);
 }
 
+// The client area: VRAM the kernel tells clients (the Metal plug-in,
+// client-run) they may use. It starts above the scanout surface the display
+// commands put at 16 MiB and ends at this tool's area at the top.
+constexpr uint64_t kClientOffset = 64u << 20;
+
 int gfx_init(const Bus &bus, const char *fwDir, const char *chip, bool direct, Handoff &out) {
     Gpu g{bus};
     Ring ring{g};
@@ -1479,7 +1484,7 @@ int gfx_init(const Bus &bus, const char *fwDir, const char *chip, bool direct, H
     *g.cpu(kWritebackOffset + kKernelFenceSlot) = 0;
     g.publish();
     out = {g.area + kRingOffset, kRingBytes / 4, ring.wptr & Ring::kMask, g.area + kWritebackOffset + kKernelFenceSlot,
-           0, g.fbStart, g.area - kAreaSize, kAreaSize};
+           0, g.fbStart, kClientOffset, g.area - kClientOffset};
     return 0;
 }
 
