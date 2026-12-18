@@ -433,6 +433,42 @@ static double now_s(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec + ts.tv_nsec * 1e-9;
 }
+
+/* PECTIN_POLARIS_PROFILE=1 (debug): every operation is its own submission,
+ * timed from submit to fence; at exit, the time per kernel. Includes one
+ * submit and wait per operation (see the fill/copy rows for that cost). */
+enum { kProfMax = 256 };
+static struct {
+    char name[96];
+    uint64_t count;
+    double total, max;
+} gProf[kProfMax];
+static int gProfCount;
+static void prof_add(const char *name, double dt) {
+    int i = 0;
+    while (i < gProfCount && strcmp(gProf[i].name, name)) ++i;
+    if (i == gProfCount) {
+        if (gProfCount == kProfMax) return;
+        snprintf(gProf[gProfCount++].name, sizeof gProf[0].name, "%s", name);
+    }
+    gProf[i].count++;
+    gProf[i].total += dt;
+    if (dt > gProf[i].max) gProf[i].max = dt;
+}
+static int prof_cmp(const void *a, const void *b) {
+    const double x = ((const typeof(gProf[0]) *)a)->total, y = ((const typeof(gProf[0]) *)b)->total;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+static void print_prof(void) {
+    qsort(gProf, (size_t)gProfCount, sizeof gProf[0], prof_cmp);
+    double all = 0;
+    for (int i = 0; i < gProfCount; ++i) all += gProf[i].total;
+    fprintf(stderr, "[PectinPolaris] PROFILE %.1f ms in all\n", all * 1e3);
+    for (int i = 0; i < gProfCount && i < 30; ++i)
+        fprintf(stderr, "[PectinPolaris] PROFILE %8.1f ms %5.1f%% %6llu x avg %7.1f us max %7.1f us  %s\n",
+                gProf[i].total * 1e3, 100 * gProf[i].total / (all > 0 ? all : 1), (unsigned long long)gProf[i].count,
+                gProf[i].total / gProf[i].count * 1e6, gProf[i].max * 1e6, gProf[i].name);
+}
 static int batch_flush(void) {
     int ok = 1;
     if (gBatch.n) {
@@ -1699,8 +1735,21 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
     const double gpu0 = gStats.gpu;
     /* PECTIN_POLARIS_WATCH: each operation is its own submission, checked after it */
     const int watchOps = gWatchCount > 0 && getenv("PECTIN_POLARIS_WATCH_OPS");
+    static int profile = -1;
+    if (profile < 0) {
+        profile = getenv("PECTIN_POLARIS_PROFILE") != NULL;
+        if (profile) atexit(print_prof);
+    }
     for (uint32_t i = 0; i < _opCount && ok; ++i) {
         ok = record_op(&_ops[i]);
+        if (ok && profile) {
+            const double p0 = now_s();
+            ok = batch_flush();
+            prof_add(_ops[i].kind == OpDispatch ? _ops[i].dispatch->pso->_name
+                     : _ops[i].kind == OpCopy   ? "(blit copy)"
+                                                : "(blit fill)",
+                     now_s() - p0);
+        }
         if (ok && watchOps) {
             ok = batch_flush();
             if (ok) watch_check(_ops, _opCount, (int)i);
