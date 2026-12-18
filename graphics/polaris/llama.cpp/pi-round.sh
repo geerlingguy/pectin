@@ -39,7 +39,7 @@ simple)
     ./build/bin/llama-simple -m $model -n 16 -ngl 99 "The capital of France is" > /tmp/round-simple.log 2>&1
     echo "exit $?"
     grep -a "France" /tmp/round-simple.log | head -2 | cut -c1-200
-    grep -a "PectinPolaris\] " /tmp/round-simple.log | head -24 | cut -c1-300
+    grep -a "PectinPolaris\] " /tmp/round-simple.log | head -60 | cut -c1-300
     ;;
 bench)
     [ -n "$1" ] && model=$1
