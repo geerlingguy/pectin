@@ -7,7 +7,7 @@
 #   simple [ENV=VAL ...] llama-simple on the GPU with those variables; text and driver lines
 #   bench [MODEL]       llama-bench pp128/tg64 on the GPU
 #   pp [ENV=VAL ...]    llama-bench pp128 only, one repetition, with PECTIN_POLARIS_STATS=1
-#   ops OP [ENV=VAL ...] test-backend-ops -b MTL0 -o OP: failures and the summary
+#   ops OP [PARAMS] [ENV=VAL ...] test-backend-ops -b MTL0 -o OP [-p PARAMS regex]: failures and the summary
 #   air                 polaris-metal-test --system with MFCS_DUMP_AIR: simdgroup lines of its kernels' AIR
 #   opsair OP NAME      test-backend-ops -o OP with MFCS_DUMP_AIR; allocas and their uses in kernels named *NAME*
 #   airgrep NAME        allocas, memcpy/memset and matrix loads/stores/phis in /tmp/pectin-air/NAME.ll
@@ -64,7 +64,11 @@ pp)
     grep -aE "^\||error|failed|PectinPolaris\]" /tmp/round-pp.log | cut -c1-300
     ;;
 ops)
-    ./build/bin/test-backend-ops -b MTL0 -o $1 > /tmp/round-ops.log 2>&1
+    if [ -n "$2" ]; then
+        ./build/bin/test-backend-ops -b MTL0 -o $1 -p "$2" > /tmp/round-ops.log 2>&1
+    else
+        ./build/bin/test-backend-ops -b MTL0 -o $1 > /tmp/round-ops.log 2>&1
+    fi
     echo "exit $?"
     grep -a "FAIL" /tmp/round-ops.log | head -20 | cut -c1-250
     grep -aE "tests passed|Backend MTL0|OK$" /tmp/round-ops.log | tail -3 | cut -c1-200

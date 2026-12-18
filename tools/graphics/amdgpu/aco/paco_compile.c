@@ -480,7 +480,35 @@ paco_compile(const void *air_bytes, size_t air_size, const char *kernel, const u
                .load_grid_size_from_user_sgpr = true,
             });
    optimize(s);
+   /* wider memory accesses, as RADV does: adjacent loads and stores merge (dwordx4,
+    * ds_read_b64/b128), with alignments derived from the offsets */
+   NIR_PASS(_, s, nir_opt_load_store_update_alignments);
+   bool vec = false;
+   NIR_PASS(vec, s, nir_opt_load_store_vectorize,
+            &(nir_load_store_vectorize_options){
+               .modes = nir_var_mem_ssbo | nir_var_mem_ubo | nir_var_mem_shared | nir_var_mem_global,
+               .callback = ac_nir_mem_vectorize_callback,
+               .cb_data = &(struct ac_nir_config){info.gfx_level, true},
+               .robust_modes = 0,
+               .bounds_checked_modes = nir_var_mem_ssbo | nir_var_mem_ubo | nir_var_mem_shared,
+               .has_shared2_amd = false,
+            });
+   if (vec) {
+      NIR_PASS(_, s, nir_opt_copy_prop);
+      NIR_PASS(_, s, nir_opt_shrink_stores, true);
+   }
    NIR_PASS(_, s, ac_nir_flag_smem_for_loads, info.gfx_level, false);
+   NIR_PASS(_, s, ac_nir_lower_mem_access_bit_sizes, info.gfx_level, false);
+   /* as RADV's late pass: pairs of LDS accesses become ds_read2/ds_write2 */
+   NIR_PASS(_, s, nir_opt_load_store_vectorize,
+            &(nir_load_store_vectorize_options){
+               .modes = nir_var_mem_global | nir_var_mem_shared,
+               .callback = ac_nir_mem_vectorize_callback,
+               .cb_data = &(struct ac_nir_config){info.gfx_level, true},
+               .robust_modes = 0,
+               .bounds_checked_modes = nir_var_mem_ssbo | nir_var_mem_ubo | nir_var_mem_shared,
+               .has_shared2_amd = true, /* ds_read2/ds_write2 */
+            });
    NIR_PASS(_, s, ac_nir_lower_mem_access_bit_sizes, info.gfx_level, false);
    NIR_PASS(_, s, ac_nir_lower_global_access, info.gfx_level);
    NIR_PASS(_, s, nir_lower_int64);

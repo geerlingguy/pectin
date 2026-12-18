@@ -117,6 +117,7 @@ struct ctx {
    struct util_dynarray aggphis; /* struct phi_var: struct phi -> nir_variable *[members] */
    bool has_priv;               /* allocas were translated (indirect derefs to lower) */
    struct hash_table *sgmat_priv; /* alloca variables holding only simdgroup matrices -> element bytes */
+   uint32_t shared_epoch;       /* bumped by anything that may change threadgroup memory (sgmat_lazy) */
    struct hash_table *alloca_group; /* alloca -> struct alloca_group *: allocas one pointer select/phi
                                      * chooses between share one variable (group_allocas) */
    /* pointers stored in thread memory (an array of buffer pointers), per alloca variable:
@@ -1321,6 +1322,9 @@ priv_store(struct ctx *c, const struct aval *p, nir_def *val)
    }
 }
 
+static void sgmat_lazy_priv_store(const struct aval *p, nir_def *val);
+static void sgmat_lazy_priv_load(const struct aval *p, nir_def *ld);
+
 /* Store 'val' through a device / threadgroup / thread-private pointer. */
 static void
 store_ptr(struct ctx *c, struct aval *p, nir_def *val, unsigned align)
@@ -1340,6 +1344,7 @@ store_ptr(struct ctx *c, struct aval *p, nir_def *val, unsigned align)
       val = nir_b2i8(b, val);
    if (p->kind == AV_PTR_PRIV) {
       priv_store(c, p, val);
+      sgmat_lazy_priv_store(p, val);
    } else if (p->kind == AV_PTR_SHARED) {
       nir_store_shared(b, val, p->offset,
                        .write_mask = nir_component_mask(val->num_components),
@@ -1360,6 +1365,7 @@ load_ptr(struct ctx *c, const struct aval *p, unsigned n, unsigned bits, unsigne
    nir_def *ld;
    if (p->kind == AV_PTR_PRIV) {
       ld = priv_load(c, p, n, bits);
+      sgmat_lazy_priv_load(p, ld);
    } else if (p->kind == AV_PTR_SHARED) {
       ld = nir_load_shared(b, n, bits, p->offset, .align_mul = align ? align : 4, .align_offset = 0);
    } else if (p->kind == AV_PTR_SSBO && p->cand) {
@@ -3932,6 +3938,143 @@ sgmat_fetch(struct ctx *c, nir_def *m, nir_def *lane)
    return nir_vec2(b, nir_shuffle(b, nir_channel(b, m, 0), lane), nir_shuffle(b, nir_channel(b, m, 1), lane));
 }
 
+/* A matrix simdgroup_load read from threadgroup memory that is still there unchanged
+ * (no store, atomic or barrier since: shared_epoch): a multiply reads the row of A and the
+ * columns of B it needs straight from threadgroup memory, which costs fewer and cheaper
+ * instructions than gathering them from the other lanes. Also followed through thread
+ * memory at constant offsets (ggml keeps its matrices in arrays). */
+struct sgmat_lazy {
+   nir_def *val;
+   nir_block *blk;
+   uint32_t epoch;
+   nir_def *base;                  /* byte offset of element (0, 0) of the stored matrix */
+   nir_def *sx, *sy, *ox, *oy;     /* element strides and origin (32-bit) */
+   bool unit_x;
+   unsigned mbits;
+};
+#define SGMAT_LAZY 64
+static _Thread_local struct sgmat_lazy t_lazy[SGMAT_LAZY];
+static _Thread_local unsigned t_lazy_n;
+static _Thread_local struct { nir_variable *var; uint32_t off; int lazy; } t_lazy_priv[SGMAT_LAZY];
+static _Thread_local unsigned t_lazy_priv_n;
+
+static int
+sgmat_lazy_find(nir_def *v)
+{
+   for (unsigned i = 0; i < t_lazy_n; i++)
+      if (t_lazy[i].val == v)
+         return (int)i;
+   return -1;
+}
+
+static void
+sgmat_lazy_alias(nir_def *v, int from)
+{
+   if (from < 0 || t_lazy_n >= SGMAT_LAZY)
+      return;
+   t_lazy[t_lazy_n] = t_lazy[from];
+   t_lazy[t_lazy_n++].val = v;
+}
+
+/* the value of a 32-bit offset computed from constants only */
+static bool
+def_const_u32(nir_def *d, uint32_t *out, unsigned depth)
+{
+   if (depth > 16 || d->num_components != 1)
+      return false;
+   nir_instr *in = nir_def_instr(d);
+   if (in->type == nir_instr_type_load_const) {
+      *out = (uint32_t)nir_def_as_load_const(d)->value[0].u64;
+      return true;
+   }
+   if (in->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(in);
+   const unsigned ns = nir_op_infos[alu->op].num_inputs;
+   uint32_t v[3] = {0};
+   for (unsigned i = 0; i < ns && i < 3; i++)
+      if (alu->src[i].swizzle[0] != 0 || !def_const_u32(alu->src[i].src.ssa, &v[i], depth + 1))
+         return false;
+   switch (alu->op) {
+   case nir_op_iadd: *out = v[0] + v[1]; return true;
+   case nir_op_isub: *out = v[0] - v[1]; return true;
+   case nir_op_imul: *out = v[0] * v[1]; return true;
+   case nir_op_ishl: *out = v[0] << (v[1] & 31); return true;
+   case nir_op_ushr: *out = v[0] >> (v[1] & 31); return true;
+   case nir_op_iand: *out = v[0] & v[1]; return true;
+   case nir_op_ior: *out = v[0] | v[1]; return true;
+   case nir_op_udiv: if (!v[1]) return false; *out = v[0] / v[1]; return true;
+   case nir_op_umod: if (!v[1]) return false; *out = v[0] % v[1]; return true;
+   case nir_op_u2u32: case nir_op_i2i32: case nir_op_mov: *out = v[0]; return true;
+   default: return false;
+   }
+}
+
+/* a store of 'val' to thread memory: what that slot holds now */
+static void
+sgmat_lazy_priv_store(const struct aval *p, nir_def *val)
+{
+   uint32_t off;
+   const bool k = def_const_u32(p->offset, &off, 0);
+   for (unsigned i = 0; i < t_lazy_priv_n;) {
+      if (t_lazy_priv[i].var == p->priv && (!k || t_lazy_priv[i].off == off))
+         t_lazy_priv[i] = t_lazy_priv[--t_lazy_priv_n];
+      else
+         i++;
+   }
+   const int l = val->num_components == 2 ? sgmat_lazy_find(val) : -1;
+   if (k && l >= 0 && t_lazy_priv_n < SGMAT_LAZY)
+      t_lazy_priv[t_lazy_priv_n++] = (typeof(t_lazy_priv[0])){p->priv, off, l};
+}
+
+static void
+sgmat_lazy_priv_load(const struct aval *p, nir_def *ld)
+{
+   uint32_t off;
+   if (ld->num_components != 2 || !def_const_u32(p->offset, &off, 0))
+      return;
+   for (unsigned i = 0; i < t_lazy_priv_n; i++)
+      if (t_lazy_priv[i].var == p->priv && t_lazy_priv[i].off == off) {
+         sgmat_lazy_alias(ld, t_lazy_priv[i].lazy);
+         return;
+      }
+}
+
+/* elements (r, k0..k0+n-1) of a lazy matrix (row), or (k0..k0+n-1, c) (column) as f32 */
+static nir_def *
+sgmat_lazy_elem(struct ctx *c, const struct sgmat_lazy *z, nir_def *row, nir_def *col)
+{
+   nir_builder *b = &c->b;
+   nir_def *e = nir_iadd(b, nir_imul(b, nir_iadd(b, z->oy, row), z->sy), nir_imul(b, nir_iadd(b, z->ox, col), z->sx));
+   return nir_iadd(b, z->base, nir_imul_imm(b, e, z->mbits / 8));
+}
+
+static bool
+sgmat_lazy_gather(struct ctx *c, struct sgmat_cached *e, const struct sgmat_lazy *z, bool col)
+{
+   nir_builder *b = &c->b;
+   if (!z->unit_x)
+      return false;
+   const unsigned esz = z->mbits / 8;
+   nir_def *l = sgmat_lane(b);
+   if (!col) {
+      /* row r: 8 adjacent elements */
+      nir_def *off = sgmat_lazy_elem(c, z, sgmat_row(b, l), nir_imm_int(b, 0));
+      nir_def *v = nir_load_shared(b, 8, z->mbits, off, .align_mul = esz, .align_offset = 0);
+      for (unsigned k = 0; k < 4; k++)
+         e->v[k] = nir_f2f32(b, nir_channels(b, v, 3u << (2 * k)));
+   } else {
+      /* columns c, c + 1: two adjacent elements in each of 8 rows */
+      nir_def *off = sgmat_lazy_elem(c, z, nir_imm_int(b, 0), sgmat_col(b, l));
+      nir_def *rowb = nir_imul_imm(b, z->sy, esz);
+      for (unsigned k = 0; k < 8; k++) {
+         nir_def *o = nir_iadd(b, off, nir_imul_imm(b, rowb, k));
+         e->v[k] = nir_f2f32(b, nir_load_shared(b, 2, z->mbits, o, .align_mul = esz, .align_offset = 0));
+      }
+   }
+   return true;
+}
+
 static struct sgmat_cached *
 sgmat_gather(struct ctx *c, nir_def *m, bool col)
 {
@@ -3944,6 +4087,10 @@ sgmat_gather(struct ctx *c, nir_def *m, bool col)
    e->src = m;
    e->blk = blk;
    e->col = col;
+   const int zi = sgmat_lazy_find(m);
+   if (zi >= 0 && t_lazy[zi].blk == blk && t_lazy[zi].epoch == c->shared_epoch &&
+       sgmat_lazy_gather(c, e, &t_lazy[zi], col))
+      return e;
    nir_def *l = sgmat_lane(b);
    if (!col) {
       nir_def *r = sgmat_row(b, l);
@@ -4078,10 +4225,19 @@ emit_sgmat_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigned nar
       if (adjacent) {
          /* the two elements are next to each other */
          q.offset = nir_iadd(b, p->offset, nir_imul_imm(b, off[0], esz));
-         if (is_store)
+         if (is_store) {
             store_ptr(c, &q, sgmat_to(b, m, mbits), esz);
-         else
-            set_def(c, inst, sgmat_to(b, load_ptr(c, &q, 2, mbits, esz), rbits));
+            return;
+         }
+         nir_def *ld = sgmat_to(b, load_ptr(c, &q, 2, mbits, esz), rbits);
+         set_def(c, inst, ld);
+         if (p->kind == AV_PTR_SHARED && !p->nn && t_lazy_n < SGMAT_LAZY) {
+            LLVMValueRef org_v = LLVMGetOperand(inst, pi + 3);
+            t_lazy[t_lazy_n++] = (struct sgmat_lazy){
+               .val = ld, .blk = nir_cursor_current_block(b->cursor), .epoch = c->shared_epoch,
+               .base = p->offset, .sx = sgmat_index(c, stride_v, 0), .sy = sgmat_index(c, stride_v, 1),
+               .ox = sgmat_index(c, org_v, 0), .oy = sgmat_index(c, org_v, 1), .unit_x = true, .mbits = mbits};
+         }
          return;
       }
       nir_def *e[2];
@@ -4740,6 +4896,15 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
    nir_builder *b = &c->b;
    const LLVMOpcode op = LLVMGetInstructionOpcode(inst);
    c->info->instructions++;
+   if (op == LLVMStore || op == LLVMAtomicRMW || op == LLVMAtomicCmpXchg || op == LLVMFence)
+      c->shared_epoch++;
+   else if (op == LLVMCall) {
+      size_t nl;
+      const char *cn = LLVMGetValueName2(LLVMGetCalledValue(inst), &nl);
+      if (!cn || !(starts(cn, "air.simdgroup_matrix_8x8_") || starts(cn, "air.simdgroup.barrier") ||
+                   starts(cn, "llvm.lifetime.") || starts(cn, "air.fma.") || starts(cn, "air.convert.")))
+         c->shared_epoch++;
+   }
 #define OPD(i) getd(c, LLVMGetOperand(inst, i))
    switch (op) {
    case LLVMFAdd: set_def(c, inst, nir_fadd(b, OPD(0), OPD(1))); break;
@@ -6216,6 +6381,7 @@ mf_air_to_nir_linked(struct mf_device *dev, const void *bitcode, size_t size, co
    memset(&c, 0, sizeof(c));
    memset(info, 0, sizeof(*info));
    memset(t_sgmat, 0, sizeof(t_sgmat));   /* nir_defs of an earlier shader */
+   t_lazy_n = t_lazy_priv_n = 0;
    c.vary = varyings;
    c.info = info;
    c.err = err;
