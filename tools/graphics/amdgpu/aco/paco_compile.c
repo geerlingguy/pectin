@@ -101,6 +101,9 @@ lower_buffers(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       res = nir_global_atomic_swap(b, intr->def.bit_size, slot_address(b, st, intr->src[0].ssa, intr->src[1].ssa),
                                    intr->src[2].ssa, intr->src[3].ssa, .atomic_op = nir_intrinsic_atomic_op(intr));
       break;
+   case nir_intrinsic_load_ssbo_address:
+      res = slot_address(b, st, intr->src[0].ssa, intr->src[1].ssa);
+      break;
    case nir_intrinsic_get_ssbo_size:
       res = slot_entry(b, st, intr->src[0].ssa, 1);
       break;

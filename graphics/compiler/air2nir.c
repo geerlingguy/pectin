@@ -247,6 +247,7 @@ md_find(LLVMValueRef *ops, unsigned n, const char *key)
 /* The function being translated uses the upper halves of 64-bit integers (uses_int64): they stay
  * 64-bit values and lower_int64() splits them at the end. Per thread: shaders compile in parallel. */
 static _Thread_local bool t_int64;
+static bool g_keep_int64; /* see mf_air_keep_int64 */
 
 static bool
 type_shape(LLVMTypeRef t, unsigned *ncomp, unsigned *bits, bool *is_float)
@@ -4304,6 +4305,42 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
          set_def(c, inst, nir_ine_imm(b, nir_iand_imm(b, s, 1), 0));
       else
          set_def(c, inst, op == LLVMSExt ? nir_i2iN(b, s, bits) : nir_u2uN(b, s, bits));
+      break;
+   }
+   case LLVMPtrToInt: {
+      /* a pointer's address as an integer (alignment checks, pointer differences): with
+       * 64-bit addresses (mf_air_keep_int64), the buffer's base address plus the offset */
+      struct aval *p = get(c, LLVMGetOperand(inst, 0));
+      LLVMTypeRef dt = LLVMTypeOf(inst);
+      if (c->failed)
+         break;
+      if (LLVMGetTypeKind(dt) != LLVMIntegerTypeKind) {
+         fail(c, "ptrtoint to a vector");
+         break;
+      }
+      const unsigned bits = LLVMGetIntTypeWidth(dt);
+      nir_def *v = NULL;
+      if (p && p->kind == AV_NULL_PTR) {
+         v = nir_imm_int64(b, 0);
+      } else if (p && p->kind == AV_PTR_SHARED) {
+         v = nir_u2u64(b, p->offset);
+      } else if (p && (p->kind == AV_PTR_SSBO || p->kind == AV_PTR_UBO) && g_keep_int64) {
+         nir_def *zero = nir_imm_int(b, 0);
+         nir_def *base = nir_load_ssbo_address(b, 1, 64, nir_imm_int(b, (int)p->res), zero);
+         if (p->cand) {
+            u_foreach_bit64(r, p->cand) {
+               base = nir_bcsel(b, nir_ieq_imm(b, p->which, r),
+                                nir_load_ssbo_address(b, 1, 64, nir_imm_int(b, (int)r), zero), base);
+            }
+         }
+         v = nir_iadd(b, base, nir_u2u64(b, p->offset));
+         if (p->nn)
+            v = nir_bcsel(b, p->nn, v, nir_imm_int64(b, 0));
+      } else {
+         fail(c, "ptrtoint of a %s pointer", p ? aval_kind_name(p) : "unknown");
+         break;
+      }
+      set_def(c, inst, bits == 1 ? nir_ine_imm(b, v, 0) : nir_u2uN(b, v, bits));
       break;
    }
    case LLVMBitCast: {
