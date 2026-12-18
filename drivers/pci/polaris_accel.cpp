@@ -230,18 +230,23 @@ IOReturn new_client4(void *self, task_t task, void *security, uint32_t type, IOU
 }
 
 // Marketing name by PCI device and revision, from libdrm's amdgpu.ids (MIT),
-// for Polaris 11 (0x67ef, 0x67ff): the parts this driver brings up. Others
-// get amdgpu's default name.
-constexpr const char *kSuffix[] = {"RX Graphics",      "RX 460 Graphics", "Pro Series",  "RX Series",     "RX 560 Series",
-                                   "RX 560X",          "550 Series",      "Pro 465",     "RX 550 Series", "Graphics"};
-constexpr uint8_t kName[][2] = { // revision, suffix index (+0x80: device 0x67ff)
-    {0xc0, 0}, {0xc1, 1}, {0xc2, 2}, {0xc3, 3}, {0xc5, 1}, {0xc7, 0}, {0xcf, 1}, {0xe0, 4}, {0xe1, 3}, {0xe2, 5},
-    {0xe3, 3}, {0xe5, 4}, {0xe7, 4}, {0xef, 6}, {0xff, 1}, {0xc0, 0x87}, {0xc1, 0x84}, {0xcf, 0x84}, {0xef, 0x84},
-    {0xff, 0x88}};
+// for Polaris 11 (0x67ef, 0x67ff) and Polaris 10/20/30 (0x67df, 0x6fdf):
+// the parts this driver brings up. Others get amdgpu's default name.
+constexpr const char *kSuffix[] = {"RX Graphics",    "RX 460 Graphics", "Pro Series",     "RX Series",      "RX 560 Series",
+                                   "RX 560X",        "550 Series",      "Pro 465",        "RX 550 Series",  "Graphics",
+                                   "Pro 580X",       "RX 580 Series",   "RX 570 Series",  "RX 480 Graphics", "RX 470 Graphics",
+                                   "RX 470 Series",  "RX 590 Series",   "RX P30PH",       "RX 590 GME",     "RX 580 2048SP"};
+constexpr uint16_t kDevice[] = {0x67ef, 0x67ff, 0x67df, 0x6fdf};
+constexpr uint8_t kName[][2] = { // revision, device index << 5 | suffix index
+    {0xc0, 0},  {0xc1, 1},  {0xc2, 2},  {0xc3, 3},  {0xc5, 1},  {0xc7, 0},  {0xcf, 1},  {0xe0, 4},  {0xe1, 3},
+    {0xe2, 5},  {0xe3, 3},  {0xe5, 4},  {0xe7, 4},  {0xef, 6},  {0xff, 1},  {0xc0, 39}, {0xc1, 36}, {0xcf, 36},
+    {0xef, 36}, {0xff, 40}, {0xc0, 74}, {0xc1, 75}, {0xc2, 76}, {0xc3, 75}, {0xc4, 77}, {0xc5, 78}, {0xc6, 76},
+    {0xc7, 77}, {0xcf, 78}, {0xd7, 78}, {0xe0, 79}, {0xe1, 80}, {0xe3, 67}, {0xe7, 75}, {0xeb, 74}, {0xef, 76},
+    {0xf7, 81}, {0xff, 79}, {0xe7, 114}, {0xef, 115}};
 void model_name(char *out, uint16_t device, uint8_t revision) {
     const char *suffix = kSuffix[9];
     for (const auto &n : kName)
-        if (n[0] == revision && device == ((n[1] & 0x80) ? 0x67ffu : 0x67efu)) suffix = kSuffix[n[1] & 0x7f];
+        if (n[0] == revision && device == kDevice[n[1] >> 5]) suffix = kSuffix[n[1] & 0x1f];
     const char *prefix = "AMD Radeon ";
     while (*prefix) *out++ = *prefix++;
     while ((*out++ = *suffix++)) {}

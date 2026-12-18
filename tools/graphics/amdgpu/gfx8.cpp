@@ -122,7 +122,7 @@ enum : uint32_t {
     mmSQ_IND_INDEX = 0x2378,
     mmSQ_IND_DATA = 0x2379,
     mmSQ_CMD = 0x237b,
-    // golden_settings_polaris11_a11 / polaris11_golden_common_all
+    // golden_settings_polaris1x_a11 / polaris1x_golden_common_all
     mmCB_HW_CONTROL = 0x2684,
     mmCB_HW_CONTROL_2 = 0x2686,
     mmCB_HW_CONTROL_3 = 0x2683,
@@ -148,6 +148,10 @@ enum : uint32_t {
     mmCOMPUTE_PGM_LO = 0x2e0c,
     mmCOMPUTE_PGM_RSRC1 = 0x2e12,
     mmCOMPUTE_RESOURCE_LIMITS = 0x2e15,
+    mmCOMPUTE_STATIC_THREAD_MGMT_SE0 = 0x2e16,
+    mmCOMPUTE_STATIC_THREAD_MGMT_SE1 = 0x2e17,
+    mmCOMPUTE_STATIC_THREAD_MGMT_SE2 = 0x2e19,
+    mmCOMPUTE_STATIC_THREAD_MGMT_SE3 = 0x2e1a,
     mmCOMPUTE_USER_DATA_0 = 0x2e40,
     mmSRBM_GFX_CNTL = 0x391,
     mmPA_SC_RASTER_CONFIG = 0xa0d4,
@@ -559,6 +563,12 @@ bool start_smc(const Gpu &g, const char *fwDir, const char *chip) {
         if (g.bus.deviceId == 0x67ef && g.bus.revision == 0xe2) block = "k2_smc";
         if (g.bus.deviceId == 0x67ff && (g.bus.revision == 0xcf || g.bus.revision == 0xef || g.bus.revision == 0xff))
             block = "k_smc";
+        // Polaris 10: ASICID_IS_P20 (RX 580/570 kickers) and ASICID_IS_P30 (RX 590)
+        const uint8_t r = g.bus.revision;
+        if ((g.bus.deviceId == 0x67df && (r == 0xe3 || r == 0xe4 || r == 0xe5 || r == 0xe7 || r == 0xef)) ||
+            (g.bus.deviceId == 0x6fdf && (r == 0xe7 || r == 0xef || r == 0xff)))
+            block = "k_smc";
+        if (g.bus.deviceId == 0x67df && (r == 0xe1 || r == 0xf7)) block = "k2_smc";
     }
     printf("  SMC is stopped: %s mode, %s key; loading %s_%s.bin\n", protectedMode ? "protected" : "non-protected",
            hardKey ? "hard" : "soft", chip, block.c_str());
@@ -795,8 +805,8 @@ void cp_gfx_resume(const Gpu &g, Ring &ring) {
     ring.emit(0x80000000);
     ring.emit(packet3(PACKET3_SET_CONTEXT_REG, 2));
     ring.emit(uint32_t(mmPA_SC_RASTER_CONFIG) - uint32_t(PACKET3_SET_CONTEXT_REG_START));
-    ring.emit(0x16000012); // Polaris 11/12 raster config
-    ring.emit(0x00000000);
+    ring.emit(0x16000012); // Polaris raster config (gfx_v8_0_get_csb_buffer)
+    ring.emit(is_polaris10(g.bus.deviceId) ? 0x0000002a : 0x00000000);
     ring.emit(packet3(PACKET3_PREAMBLE_CNTL, 0));
     ring.emit(PREAMBLE_END_CLEAR_STATE);
     ring.emit(packet3(PACKET3_CLEAR_STATE, 0));
@@ -810,11 +820,12 @@ void cp_gfx_resume(const Gpu &g, Ring &ring) {
 
 // gfx_v8_0_gpu_init's shader memory setup for VMID 0: uncached, unaligned
 // access allowed, no flat apertures in use.
-// gfx_v8_0_init_golden_registers (Polaris11/12) and the SPI part of
+// gfx_v8_0_init_golden_registers (Polaris 10 and 11/12) and the SPI part of
 // gfx_v8_0_constants_init. Each entry: register, mask, value; a full mask
-// writes the value as is (amdgpu_device_program_register_sequence).
+// writes the value as is (amdgpu_device_program_register_sequence). The
+// clock-gating entries (ATC_MISC_CG, CG_ACLK_CNTL) are left out.
 void apply_golden_registers(const Gpu &g) {
-    static const uint32_t seq[] = {
+    static const uint32_t p11[] = {
         mmCB_HW_CONTROL, 0x0000f3cf, 0x00007208,
         mmCB_HW_CONTROL_2, 0x0f000000, 0x0f000000,
         mmCB_HW_CONTROL_3, 0x000001ff, 0x00000040,
@@ -839,20 +850,55 @@ void apply_golden_registers(const Gpu &g) {
         mmSPI_RESOURCE_RESERVE_EN_CU_0, 0xffffffff, 0x00FF7FBF,
         mmSPI_RESOURCE_RESERVE_EN_CU_1, 0xffffffff, 0x00FF7FAF,
     };
-    for (size_t i = 0; i < sizeof seq / sizeof seq[0]; i += 3) {
+    static const uint32_t p10[] = {
+        mmCB_HW_CONTROL, 0x0001f3cf, 0x00007208,
+        mmCB_HW_CONTROL_2, 0x0f000000, 0x0f000000,
+        mmCB_HW_CONTROL_3, 0x000001ff, 0x00000040,
+        mmDB_DEBUG2, 0xf00fffff, 0x00000400,
+        mmPA_SC_ENHANCE, 0xffffffff, 0x20000001,
+        mmPA_SC_LINE_STIPPLE_STATE, 0x0000ff0f, 0x00000000,
+        mmPA_SC_RASTER_CONFIG, 0x3f3fffff, 0x16000012,
+        mmPA_SC_RASTER_CONFIG_1, 0x0000003f, 0x0000002a,
+        mmRLC_CGCG_CGLS_CTRL, 0x00000003, 0x0001003c,
+        mmRLC_CGCG_CGLS_CTRL_3D, 0xffffffff, 0x0001003c,
+        mmSQ_CONFIG, 0x07f80000, 0x07180000,
+        mmTA_CNTL_AUX, 0x000f000f, 0x000b0000,
+        mmTCC_CTRL, 0x00100000, 0xf31fff7f,
+        mmTCP_ADDR_CONFIG, 0x000003ff, 0x000000f7,
+        mmTCP_CHAN_STEER_HI, 0xffffffff, 0x00000000,
+        mmVGT_RESET_DEBUG, 0x00000004, 0x00000004,
+        mmGRBM_GFX_INDEX, 0xffffffff, GRBM_GFX_INDEX_BROADCAST,
+        mmPA_SC_RASTER_CONFIG, 0xffffffff, 0x16000012,
+        mmPA_SC_RASTER_CONFIG_1, 0xffffffff, 0x0000002a,
+        mmGB_ADDR_CONFIG, 0xffffffff, 0x22011003,
+        mmSPI_RESOURCE_RESERVE_CU_0, 0xffffffff, 0x00000800,
+        mmSPI_RESOURCE_RESERVE_CU_1, 0xffffffff, 0x00000800,
+        mmSPI_RESOURCE_RESERVE_EN_CU_0, 0xffffffff, 0x00FF7FBF,
+        mmSPI_RESOURCE_RESERVE_EN_CU_1, 0xffffffff, 0x00FF7FAF,
+    };
+    const bool big = is_polaris10(g.bus.deviceId);
+    const uint32_t *seq = big ? p10 : p11;
+    const size_t n = big ? sizeof p10 / sizeof p10[0] : sizeof p11 / sizeof p11[0];
+    for (size_t i = 0; i < n; i += 3) {
         const uint32_t reg = seq[i], andMask = seq[i + 1], orMask = seq[i + 2];
         g.wr(reg, andMask == 0xffffffff ? orMask : (g.rd(reg) & ~andMask) | (orMask & andMask));
     }
     g.mask(mmSPI_ARB_PRIORITY, 0xfff, 2u << 0 | 2u << 3 | 2u << 6 | 2u << 9); // PIPE_ORDER_TS0..3
+    // Dispatches may use every CU of every shader engine (Polaris 10 has 4).
+    for (uint32_t reg : {mmCOMPUTE_STATIC_THREAD_MGMT_SE0, mmCOMPUTE_STATIC_THREAD_MGMT_SE1,
+                         mmCOMPUTE_STATIC_THREAD_MGMT_SE2, mmCOMPUTE_STATIC_THREAD_MGMT_SE3})
+        g.wr(reg, 0xffffffff);
 }
 
-constexpr uint32_t kMaxSe = 2, kMaxCu = 16;
+constexpr uint32_t kMaxCu = 16;
+// Shader engines: Polaris 10 has 4 (9 CUs each), Polaris 11 has 2 (8 each).
+uint32_t num_se(const Gpu &g) { return is_polaris10(g.bus.deviceId) ? 4 : 2; }
 
 void select_se(const Gpu &g, uint32_t se, uint32_t cu) { g.wr(mmGRBM_GFX_INDEX, se << 16 | cu); }
 
 // Which compute units exist and are enabled (gfx_v8_0_get_cu_active_bitmap).
 void dump_cus(const Gpu &g) {
-    for (uint32_t se = 0; se < kMaxSe; ++se) {
+    for (uint32_t se = 0; se < num_se(g); ++se) {
         g.wr(mmGRBM_GFX_INDEX, se << 16 | 1u << 30); // this SE, SH 0, all instances
         const uint32_t cc = g.rd(mmCC_GC_SHADER_ARRAY_CONFIG), user = g.rd(mmGC_USER_SHADER_ARRAY_CONFIG);
         const uint32_t active = ~((cc | user) >> 16) & 0xff;
@@ -872,7 +918,7 @@ uint32_t wave_read(const Gpu &g, uint32_t simd, uint32_t wave, uint32_t index) {
 // Lists live waves on every CU (gfx_v8_0_read_wave_data); returns how many.
 unsigned dump_waves(const Gpu &g, unsigned maxShown) {
     unsigned found = 0;
-    for (uint32_t se = 0; se < kMaxSe; ++se)
+    for (uint32_t se = 0; se < num_se(g); ++se)
         for (uint32_t cu = 0; cu < kMaxCu; ++cu) {
             select_se(g, se, cu);
             for (uint32_t simd = 0; simd < 4; ++simd)
@@ -1069,7 +1115,7 @@ bool bring_up(Gpu &g, Ring &ring, const char *fwDir, const char *chip, bool dire
         rlc_resume(g, nullptr);
     }
 
-    printf("Applying Polaris11 golden registers\n");
+    printf("Applying %s golden registers\n", is_polaris10(g.bus.deviceId) ? "Polaris 10" : "Polaris 11");
     apply_golden_registers(g);
     // With per-VMID invalidation on (the reset value), SURFACE_SYNC and
     // ACQUIRE_MEM left the scalar caches holding what an earlier dispatch

@@ -1118,7 +1118,7 @@ void usage() {
             "  --rom FILE      parse a VBIOS dump instead of the attached card (info only)\n"
             "  -v              trace every AtomBIOS command table\n"
             "  --fw DIR        linux-firmware amdgpu files for gfx-test (default ./firmware)\n"
-            "  --chip NAME     firmware name prefix (default polaris11)\n"
+            "  --chip NAME     firmware name prefix (default from the PCI ID: polaris10 or polaris11)\n"
             "  --direct        gfx-test: write microcode through the CP ports instead of the SMU\n"
             "  --check NAME    run-kernel: which kernel's results to check (default fill-buffer)\n"
             "play (after modeset) shows raw frames, 1 bit per pixel MSB first by default:\n"
@@ -1129,11 +1129,21 @@ void usage() {
     exit(2);
 }
 
+// Memory bus width in bits as gmc_v8_0_mc_init falls back to it: channels
+// (MC_SHARED_CHMAP.NOOFCHAN) times 32 or 64 bits (MC_ARB_RAMCFG.CHANSIZE).
+// RX 460: 4 x 32 = 128; RX 580: 8 x 32 = 256.
+uint32_t vram_width(const Device &dev) {
+    static const uint8_t kChannels[16] = {1, 2, 4, 8, 3, 6, 10, 12, 16, 1, 1, 1, 1, 1, 1, 1};
+    const uint32_t chansize = dev.rd(0x9d8 /* mmMC_ARB_RAMCFG */) & 0x100 ? 64 : 32;
+    const uint32_t numchan = kChannels[(dev.rd(0x801 /* mmMC_SHARED_CHMAP */) >> 12) & 0xf];
+    return numchan * chansize;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
     const char *romPath = nullptr, *modeName = "edid", *command = nullptr;
-    const char *fwDir = "firmware", *chip = "polaris11", *check = "fill-buffer";
+    const char *fwDir = "firmware", *chip = nullptr, *check = "fill-buffer";
     bool directLoad = false;
     int connectorIndex = -1;
     bool hdmi = false, left = false;
@@ -1193,6 +1203,7 @@ int main(int argc, char **argv) {
         if (!memsize || memsize == 0xffffffffu) die("the GPU is not posted; boot a kernel with AtomBIOS post support");
     }
 
+    if (!chip) chip = pectin::amdgpu::firmware_chip(dev.deviceId);
     if (cmd == "gfx-init") {
         pectin::amdgpu::Bus bus{&dev, card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId, dev.revision};
         pectin_pm_host pm{};
@@ -1208,7 +1219,7 @@ int main(int argc, char **argv) {
         pm.revision = dev.revision;
         pm.subsystem_vendor = dev.subsystemVendor;
         pm.subsystem_device = dev.subsystemId;
-        pm.vram_width = 128; // Polaris 11
+        pm.vram_width = vram_width(dev);
         if (!noPm && !directLoad) bus.pm = &pm;
         pectin::amdgpu::Handoff h{};
         const int r = pectin::amdgpu::gfx_init(bus, fwDir, chip, directLoad, h);
