@@ -109,7 +109,10 @@ dump)
     PECTIN_POLARIS_TRACE=1 PECTIN_POLARIS_DUMP=$1 ./build/bin/llama-bench -m $model -ngl 99 -lm none -p 128 -n 0 -r 1 > /tmp/round-dump.log 2>&1
     grep -a "compiled .*$1" /tmp/round-dump.log | sort -u | cut -c1-250
     grep -a "\] DUMP" /tmp/round-dump.log | head -4
-    awk '/\] DUMP/{n++} n==1 && /\] CODE/' /tmp/round-dump.log | sed 's/.*CODE //'
+    # the last DUMP is the variant compiled for the real dispatch (the first is the 64x1x1 one made at pipeline creation)
+    last=$(grep -ac "\] DUMP" /tmp/round-dump.log)
+    echo "code of DUMP #$last:"
+    awk -v want=$last '/\] DUMP/{n++} n==want && /\] CODE/' /tmp/round-dump.log | sed 's/.*CODE //'
     ;;
 llama-mm)
     f=ggml/src/ggml-metal/ggml-metal-device.m
