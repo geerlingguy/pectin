@@ -1168,7 +1168,12 @@ constexpr uint32_t kTargetAndCurrentProfileIndex = 0xc0200014;
 
 bool dpm_running(const Bus &bus) {
     Gpu g{bus};
-    return (smc_rd(g, ixFIRMWARE_FLAGS) & 1) && (smc_rd(g, kFeatureStatus) & kFeatureVoltageControllerOn);
+    // After a cold power-on SMC RAM holds random bits, so the flags alone can
+    // claim DPM is up while the SMC still runs its boot ROM. Messages sent to
+    // the boot ROM then wedged it (the RX 580 needed a power cycle), so first
+    // make sure our firmware is what runs.
+    return smc_running(g) && (smc_rd(g, ixFIRMWARE_FLAGS) & 1) &&
+           (smc_rd(g, kFeatureStatus) & kFeatureVoltageControllerOn);
 }
 
 int gpu_temperature(const Bus &bus) {
