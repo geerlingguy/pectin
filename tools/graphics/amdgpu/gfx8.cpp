@@ -1280,14 +1280,23 @@ struct Runner {
     // waits for the end-of-pipe fence.
     bool dispatch(uint32_t threads) {
         const uint32_t groups = (threads + k.h.local[0] - 1) / k.h.local[0];
+        const uint64_t table = g.mc(tableOffset);
+        return dispatch_raw(kShaderOffset, k.h.rsrc1, k.h.rsrc2, k.h.local, groups,
+                            {uint32_t(table), uint32_t(table >> 32), groups, 1, 1});
+    }
+
+    // One DISPATCH_DIRECT of `groups` threadgroups of the code at `pgmOffset`,
+    // after a cache sync, then waits for the end-of-pipe fence.
+    bool dispatch_raw(uint64_t pgmOffset, uint32_t rsrc1, uint32_t rsrc2, const uint32_t local[3], uint32_t groups,
+                      std::initializer_list<uint32_t> userData) {
         g.publish();
-        const uint64_t pgm = g.mc(kShaderOffset), table = g.mc(tableOffset);
+        const uint64_t pgm = g.mc(pgmOffset);
         emit_mem_sync(ring);
-        set_sh_regs(ring, mmCOMPUTE_START_X, {0, 0, 0, k.h.local[0], k.h.local[1], k.h.local[2]});
+        set_sh_regs(ring, mmCOMPUTE_START_X, {0, 0, 0, local[0], local[1], local[2]});
         set_sh_regs(ring, mmCOMPUTE_PGM_LO, {uint32_t(pgm >> 8), uint32_t(pgm >> 40) & 0xff});
-        set_sh_regs(ring, mmCOMPUTE_PGM_RSRC1, {k.h.rsrc1, k.h.rsrc2});
+        set_sh_regs(ring, mmCOMPUTE_PGM_RSRC1, {rsrc1, rsrc2});
         set_sh_regs(ring, mmCOMPUTE_RESOURCE_LIMITS, {0, 0xffffffff, 0xffffffff, 0, 0xffffffff, 0xffffffff});
-        set_sh_regs(ring, mmCOMPUTE_USER_DATA_0, {uint32_t(table), uint32_t(table >> 32), groups, 1, 1});
+        set_sh_regs(ring, mmCOMPUTE_USER_DATA_0, userData);
         ring.emit(packet3_compute(PACKET3_DISPATCH_DIRECT, 3));
         ring.emit(groups);
         ring.emit(1);
@@ -1314,6 +1323,56 @@ uint8_t vram_byte(const Gpu &g, uint64_t off) { return uint8_t(*g.cpu(off & ~3ul
 // pectin_fill_buffer (graphics/compiler/mfcs_fill_buffer.metal): buffer 0 is
 // bound at the word holding the range's first byte, buffer 1 = uint4 {byte
 // offset in that word, length, value in all four bytes}. One thread per word.
+// Which path returns stale data for a VRAM word the CPU rewrites between
+// dispatches? The probe kernel (hand-assembled, gfx803) reads the word at
+// s[0:1] five ways and stores the results at s[2:3]:
+//   s_load_dword (scalar cache), s_load_dword glc, flat_load_dword,
+//   flat_load_dword glc, flat_load_dword glc slc
+constexpr uint8_t kCacheProbeShader[] = {
+    0x00, 0x01, 0x02, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x40, 0x01, 0x03, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x7f, 0x00, 0x8c,
+    0xbf, 0x00, 0x02, 0x04, 0x7e, 0x01, 0x02, 0x06, 0x7e, 0x00, 0x00, 0x50, 0xdc, 0x02, 0x00, 0x00, 0x04, 0x00, 0x00,
+    0x51, 0xdc, 0x02, 0x00, 0x00, 0x05, 0x00, 0x00, 0x53, 0xdc, 0x02, 0x00, 0x00, 0x06, 0x70, 0x00, 0x8c, 0xbf, 0x02,
+    0x02, 0x04, 0x7e, 0x03, 0x02, 0x06, 0x7e, 0x04, 0x02, 0x0e, 0x7e, 0x00, 0x00, 0x70, 0xdc, 0x02, 0x07, 0x00, 0x00,
+    0x02, 0x84, 0x06, 0x80, 0x03, 0x80, 0x07, 0x82, 0x06, 0x02, 0x04, 0x7e, 0x07, 0x02, 0x06, 0x7e, 0x05, 0x02, 0x0e,
+    0x7e, 0x00, 0x00, 0x70, 0xdc, 0x02, 0x07, 0x00, 0x00, 0x02, 0x88, 0x06, 0x80, 0x03, 0x80, 0x07, 0x82, 0x06, 0x02,
+    0x04, 0x7e, 0x07, 0x02, 0x06, 0x7e, 0x00, 0x00, 0x70, 0xdc, 0x02, 0x04, 0x00, 0x00, 0x02, 0x8c, 0x06, 0x80, 0x03,
+    0x80, 0x07, 0x82, 0x06, 0x02, 0x04, 0x7e, 0x07, 0x02, 0x06, 0x7e, 0x00, 0x00, 0x70, 0xdc, 0x02, 0x05, 0x00, 0x00,
+    0x02, 0x90, 0x06, 0x80, 0x03, 0x80, 0x07, 0x82, 0x06, 0x02, 0x04, 0x7e, 0x07, 0x02, 0x06, 0x7e, 0x00, 0x00, 0x70,
+    0xdc, 0x02, 0x06, 0x00, 0x00, 0x70, 0x0f, 0x8c, 0xbf, 0x00, 0x00, 0x81, 0xbf,
+};
+static_assert(sizeof kCacheProbeShader % 4 == 0);
+constexpr uint64_t kProbeShaderOffset = kShaderOffset + (128u << 10);
+constexpr uint64_t kProbeWordOffset = kParamOffset + 3072, kProbeOutOffset = kOutputOffset + (256u << 10);
+
+int cache_probe(Runner &r) {
+    static const char *const kPaths[] = {"s_load", "s_load glc", "flat_load", "flat_load glc", "flat_load glc slc"};
+    for (size_t i = 0; i < sizeof kCacheProbeShader; i += 4)
+        *r.g.cpu(kProbeShaderOffset + i) = le32(kCacheProbeShader + i);
+    const uint64_t word = r.g.mc(kProbeWordOffset), out = r.g.mc(kProbeOutOffset);
+    const uint32_t local[3] = {64, 1, 1};
+    int stale = 0;
+    for (uint32_t it = 0; it < 4; ++it) {
+        const uint32_t want = 0xC0C00000u | it;
+        *r.g.cpu(kProbeWordOffset) = want;
+        for (uint32_t j = 0; j < 5; ++j) *r.g.cpu(kProbeOutOffset + 4u * j) = 0xDEADDEAD;
+        // RSRC1: 8 VGPRs, 16 SGPRs, DX10_CLAMP; RSRC2: 4 user SGPRs, TGID_X_EN
+        const bool ran = r.dispatch_raw(kProbeShaderOffset, 1u << 0 | 1u << 6 | 1u << 21, 4u << 1 | 1u << 7, local, 1,
+                                        {uint32_t(word), uint32_t(word >> 32), uint32_t(out), uint32_t(out >> 32)});
+        printf("  write 0x%08x:", want);
+        for (uint32_t j = 0; j < 5; ++j) {
+            const uint32_t v = *r.g.cpu(kProbeOutOffset + 4u * j);
+            printf(" %s %s", kPaths[j], v == want ? "ok" : "STALE");
+            if (v != want) {
+                printf(" (0x%08x)", v);
+                ++stale;
+            }
+            printf(j < 4 ? "," : "");
+        }
+        printf("%s\n", ran ? "" : " [fence timed out]");
+    }
+    return stale;
+}
+
 // `isolate`: every case gets its own binding table and parameter block, so no
 // address the GPU read in an earlier case is read again.
 int check_fill_buffer(Runner &r, bool isolate) {
@@ -1397,6 +1456,8 @@ int gfx_run_kernel(const Bus &bus, const char *fwDir, const char *chip, bool dir
     // Pass 1 reuses one binding table and parameter block, so it fails if a
     // GPU cache keeps an earlier case's values; pass 2 gives every case its own.
     int failures = 0;
+    printf("Cache probe (the CPU rewrites one word, the GPU reads it five ways):\n");
+    failures += cache_probe(r) ? 1 : 0;
     printf("Running %s checks, pass 1 (one binding table, rewritten for every case):\n", check);
     failures += check_fill_buffer(r, false);
     printf("Pass 2 (a fresh binding table and parameters for every case):\n");
