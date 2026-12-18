@@ -241,7 +241,7 @@ enum : uint32_t {
     PACKET3_EVENT_WRITE_EOP = 0x47,
     PACKET3_SET_UCONFIG_REG = 0x79,
     PACKET3_DISPATCH_DIRECT = 0x15,
-    PACKET3_ACQUIRE_MEM = 0x58,
+    PACKET3_SURFACE_SYNC = 0x43,
     PACKET3_SET_SH_REG = 0x76,
     PACKET3_SET_SH_REG_START = 0x2c00,
     PACKET3_SET_UCONFIG_REG_START = 0xc000,
@@ -896,6 +896,20 @@ void set_sh_regs(Ring &ring, uint32_t reg, std::initializer_list<uint32_t> value
     for (uint32_t v : values) ring.emit(v);
 }
 
+// Write back and invalidate the shader caches before a dispatch
+// (gfx_v8_0_emit_mem_sync). On the GFX ring of GFX8 this is SURFACE_SYNC;
+// ACQUIRE_MEM, the compute rings' form, left the scalar cache stale here.
+// CP_COHER_SIZE counts 256-byte units, so 0xffffffff covers the 1 TiB the MC
+// addresses VRAM at.
+void emit_mem_sync(Ring &ring) {
+    ring.emit(packet3(PACKET3_SURFACE_SYNC, 3));
+    ring.emit(COHER_TCL1_ACTION_ENA | COHER_TC_ACTION_ENA | COHER_SH_KCACHE_ACTION_ENA | COHER_SH_ICACHE_ACTION_ENA |
+              COHER_TC_WB_ACTION_ENA);
+    ring.emit(0xffffffff); // CP_COHER_SIZE
+    ring.emit(0);          // CP_COHER_BASE
+    ring.emit(0x0a);       // poll interval
+}
+
 void emit_fence(Ring &ring, uint64_t addr, uint32_t seq) { // gfx_v8_0_ring_emit_fence_gfx
     ring.emit(packet3(PACKET3_EVENT_WRITE_EOP, 4));
     ring.emit(EOP_TCL1_ACTION_EN | EOP_TC_ACTION_EN | EOP_TC_WB_ACTION_EN | CACHE_FLUSH_AND_INV_TS_EVENT |
@@ -1099,13 +1113,7 @@ int gfx_ring_test(const Bus &bus, const char *fwDir, const char *chip, bool dire
     // 5. A compute shader: DISPATCH_DIRECT on the GFX ring, as radeonsi does
     // on GFX8 (si_emit_dispatch_packets), with registers from si_compute.c.
     auto dispatch = [&](uint64_t pgm, uint32_t groups, uint64_t userData) {
-        ring.emit(packet3(PACKET3_ACQUIRE_MEM, 5)); // fresh instruction and constant caches
-        ring.emit(COHER_SH_ICACHE_ACTION_ENA | COHER_SH_KCACHE_ACTION_ENA | COHER_TC_ACTION_ENA | COHER_TCL1_ACTION_ENA);
-        ring.emit(0xffffffff); // CP_COHER_SIZE
-        ring.emit(0xff);       // CP_COHER_SIZE_HI
-        ring.emit(0);          // CP_COHER_BASE
-        ring.emit(0);          // CP_COHER_BASE_HI
-        ring.emit(0x0a);       // poll interval
+        emit_mem_sync(ring); // fresh instruction and constant caches
         set_sh_regs(ring, mmCOMPUTE_START_X, {0, 0, 0, kGroupSize, 1, 1}); // START_XYZ, NUM_THREAD_XYZ
         set_sh_regs(ring, mmCOMPUTE_PGM_LO, {uint32_t(pgm >> 8), uint32_t(pgm >> 40) & 0xff});
         set_sh_regs(ring, mmCOMPUTE_PGM_RSRC1,
@@ -1258,7 +1266,6 @@ struct Runner {
     const Kernel &k;
     uint32_t seq = 0x7E570000;
     uint64_t tableOffset = kTableOffset;
-    bool writeBackFirst = false; // ACQUIRE_MEM also writes the L2 back (TC_WB_ACTION_ENA)
 
     void bind(uint32_t slot, uint64_t offset, uint32_t size) const {
         const uint64_t a = g.mc(offset);
@@ -1275,14 +1282,7 @@ struct Runner {
         const uint32_t groups = (threads + k.h.local[0] - 1) / k.h.local[0];
         g.publish();
         const uint64_t pgm = g.mc(kShaderOffset), table = g.mc(tableOffset);
-        ring.emit(packet3(PACKET3_ACQUIRE_MEM, 5));
-        ring.emit(COHER_SH_ICACHE_ACTION_ENA | COHER_SH_KCACHE_ACTION_ENA | COHER_TC_ACTION_ENA | COHER_TCL1_ACTION_ENA |
-                  (writeBackFirst ? COHER_TC_WB_ACTION_ENA : 0));
-        ring.emit(0xffffffff);
-        ring.emit(0xff);
-        ring.emit(0);
-        ring.emit(0);
-        ring.emit(0x0a);
+        emit_mem_sync(ring);
         set_sh_regs(ring, mmCOMPUTE_START_X, {0, 0, 0, k.h.local[0], k.h.local[1], k.h.local[2]});
         set_sh_regs(ring, mmCOMPUTE_PGM_LO, {uint32_t(pgm >> 8), uint32_t(pgm >> 40) & 0xff});
         set_sh_regs(ring, mmCOMPUTE_PGM_RSRC1, {k.h.rsrc1, k.h.rsrc2});
@@ -1394,17 +1394,12 @@ int gfx_run_kernel(const Bus &bus, const char *fwDir, const char *chip, bool dir
     for (uint32_t i = 0; i < k.h.code_dw; ++i) *g.cpu(kShaderOffset + 4u * i) = k.code[i];
     for (uint32_t i = 0; i < PACO_TABLE_SLOTS * PACO_TABLE_ENTRY_BYTES / 4; ++i) *g.cpu(kTableOffset + 4u * i) = 0;
     Runner r{g, ring, k};
-    // Three passes over the same cases, to tell cache problems apart:
-    // as Linux syncs (ACQUIRE_MEM invalidate, EOP write-back), with an L2
-    // write-back before each dispatch too, and with fresh table addresses.
+    // Pass 1 reuses one binding table and parameter block, so it fails if a
+    // GPU cache keeps an earlier case's values; pass 2 gives every case its own.
     int failures = 0;
-    printf("Running %s checks, pass 1 (invalidate before, write back after each dispatch):\n", check);
+    printf("Running %s checks, pass 1 (one binding table, rewritten for every case):\n", check);
     failures += check_fill_buffer(r, false);
-    printf("Pass 2 (also write the L2 back before each dispatch):\n");
-    r.writeBackFirst = true;
-    failures += check_fill_buffer(r, false);
-    r.writeBackFirst = false;
-    printf("Pass 3 (a fresh binding table and parameters for every case):\n");
+    printf("Pass 2 (a fresh binding table and parameters for every case):\n");
     failures += check_fill_buffer(r, true);
     printf(failures ? "%d check(s) failed\n" : "All checks passed: the Metal kernel ran on the GPU.\n", failures);
     return failures ? 1 : 0;
