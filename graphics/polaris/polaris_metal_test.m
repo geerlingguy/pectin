@@ -359,6 +359,27 @@ int main(int argc, char **argv) {
                       [NSString stringWithFormat:@"one command buffer: vadd, saxpy twice with different setBytes, then a "
                                                  @"fill (%lu wrong, %.1f ms)", (unsigned long)wrong, dt * 1e3]);
             }
+            if (pso[@"vadd"]) {
+                /* llama.cpp enqueues a command buffer first, then encodes into it */
+                for (uint32_t i = 0; i < n; ++i) cf[i] = -1.0f;
+                id<MTLCommandBuffer> cb = [q commandBufferWithUnretainedReferences];
+                [cb enqueue];
+                id<MTLComputeCommandEncoder> e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                [e setComputePipelineState:pso[@"vadd"]];
+                [e setBuffer:a offset:0 atIndex:0];
+                [e setBuffer:b offset:0 atIndex:1];
+                [e setBuffer:c offset:0 atIndex:2];
+                [e setBytes:&n length:4 atIndex:3];
+                [e dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [e endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                NSUInteger wrong = e ? 0 : n;
+                for (uint32_t i = 0; i < n; ++i) wrong += cf[i] != af[i] + bf[i];
+                check(cb.status == MTLCommandBufferStatusCompleted && !wrong,
+                      [NSString stringWithFormat:@"enqueue, then encode a concurrent compute encoder (%lu wrong)",
+                                                 (unsigned long)wrong]);
+            }
             if (pso[@"grid2d"]) {
                 const uint32_t w = 100, h = 37;
                 id<MTLBuffer> g = [dev newBufferWithLength:128 * 48 * 4 options:MTLResourceStorageModeShared];

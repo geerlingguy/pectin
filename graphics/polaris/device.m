@@ -1189,7 +1189,7 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
 - (CFTimeInterval)kernelEndTime { return _gpuEnd; }
 - (id)logs { return nil; }
 - (id)blitCommandEncoder {
-    if (_status != MTLCommandBufferStatusNotEnqueued || _encoding) return nil;
+    if (_status > MTLCommandBufferStatusEnqueued || _encoding) return nil; /* enqueue, then encode, is allowed */
     PectinPolarisBlitEncoder *e = [[PectinPolarisBlitEncoder alloc] init];
     e->_cb = self;
     _encoding = YES;
@@ -1197,7 +1197,7 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
 }
 - (id)blitCommandEncoderWithDescriptor:(id)desc { (void)desc; return [self blitCommandEncoder]; }
 - (id)computeCommandEncoder {
-    if (_status != MTLCommandBufferStatusNotEnqueued || _encoding) return nil;
+    if (_status > MTLCommandBufferStatusEnqueued || _encoding) return nil; /* enqueue, then encode, is allowed */
     PectinPolarisComputeEncoder *e = [[PectinPolarisComputeEncoder alloc] init];
     e->_cb = self;
     _encoding = YES;
