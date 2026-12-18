@@ -29,6 +29,7 @@ struct Handoff {
 
 // Prints the GRBM, CP, RLC and memory-controller state. Reads registers only.
 void gfx_status(const Bus &bus);
+void print_smc_clocks(const Bus &bus);
 
 // Loads the graphics microcode from `fwDir` (linux-firmware's amdgpu files:
 // `<chip>_rlc.bin`, `_pfp`, `_ce`, `_me`, `_mec` and the SMC image), starts

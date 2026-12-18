@@ -1031,6 +1031,45 @@ int play(const Device &d, const Video &v) {
     return 0;
 }
 
+// Engine and memory clocks through the VBIOS's own command tables, as
+// radeon_atom_set_engine_clock / radeon_atom_set_memory_clock (and ASIC_Init
+// itself) do. This is not power management: the voltage stays at the boot
+// level and nothing lowers the clocks again; the SMC's dynamic power
+// management (smu7_hwmgr) is not set up.
+constexpr int kSetEngineClock = 10, kSetMemoryClock = 11, kGetMemoryClock = 47, kGetEngineClock = 48;
+
+void show_clocks(atom::Context *ctx, const pectin::amdgpu::Bus &bus, const char *when) {
+    Args e, m;
+    const int re = atom::execute_table(ctx, kGetEngineClock, e.ps, 16);
+    const int rm = atom::execute_table(ctx, kGetMemoryClock, m.ps, 16);
+    printf("%s: VBIOS reports engine %s%u MHz, memory %s%u MHz\n", when, re ? "(failed) " : "",
+           (e.ps[0] & 0xffffff) / 100, rm ? "(failed) " : "", (m.ps[0] & 0xffffff) / 100);
+    pectin::amdgpu::print_smc_clocks(bus);
+}
+
+int set_clocks(atom::Context *ctx, const pectin::amdgpu::Bus &bus, uint32_t sclkMHz, uint32_t mclkMHz) {
+    uint32_t ds = 0, dm = 0;
+    atom::default_clocks(ctx, &ds, &dm);
+    printf("VBIOS defaults (FirmwareInfo): engine %u MHz, memory %u MHz\n", ds / 100, dm / 100);
+    show_clocks(ctx, bus, "Before");
+    int r = 0;
+    if (sclkMHz) {
+        Args a;
+        a.ps[0] = sclkMHz * 100; /* 10 kHz units; flags in the top byte stay 0 */
+        printf("SetEngineClock %u MHz\n", sclkMHz);
+        r |= run(ctx, kSetEngineClock, a);
+    }
+    if (mclkMHz) {
+        Args a;
+        a.ps[0] = mclkMHz * 100;
+        printf("SetMemoryClock %u MHz\n", mclkMHz);
+        r |= run(ctx, kSetMemoryClock, a);
+    }
+    if (sclkMHz || mclkMHz) show_clocks(ctx, bus, "After");
+    printf("\n===== Results =====\nRESULT: %s\n", r ? "a clock table failed" : "done");
+    return r ? 1 : 0;
+}
+
 void usage() {
     fprintf(stderr,
             "usage: sudo pectin-amdgpu [options] info|modeset|pattern|off\n"
@@ -1040,6 +1079,7 @@ void usage() {
             "       sudo pectin-amdgpu run-kernel FILE.paco [--check fill-buffer] [--fw DIR] [--chip NAME]\n"
             "       sudo pectin-amdgpu gfx-init [--fw DIR] [--chip NAME]   (start the GPU, give the ring to the kernel)\n"
             "       pectin-amdgpu client-run FILE.paco [--check fill-buffer]   (no sudo; after gfx-init)\n"
+            "       sudo pectin-amdgpu clocks [--sclk MHZ] [--mclk MHZ]   (show, or set through the VBIOS)\n"
             "       pectin-amdgpu --rom FILE info\n"
             "options:\n"
             "  --connector N   connector index from 'info' (default: first with a monitor, else 0)\n"
@@ -1067,6 +1107,7 @@ int main(int argc, char **argv) {
     bool directLoad = false;
     int connectorIndex = -1;
     bool hdmi = false, left = false;
+    uint32_t sclkMHz = 0, mclkMHz = 0;
     Video video;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -1079,6 +1120,8 @@ int main(int argc, char **argv) {
         else if (a == "--direct") directLoad = true;
         else if (a == "--check" && i + 1 < argc) check = argv[++i];
         else if (a == "--left") left = true;
+        else if (a == "--sclk" && i + 1 < argc) sclkMHz = uint32_t(strtoul(argv[++i], nullptr, 10));
+        else if (a == "--mclk" && i + 1 < argc) mclkMHz = uint32_t(strtoul(argv[++i], nullptr, 10));
         else if (a == "-v") verbose = g_atom_trace = true;
         else if (a == "--size" && i + 1 < argc) {
             if (sscanf(argv[++i], "%ux%u", &video.w, &video.h) != 2 || !video.w || !video.h) usage();
@@ -1094,7 +1137,7 @@ int main(int argc, char **argv) {
     const std::string cmd = command;
     if (cmd != "info" && cmd != "modeset" && cmd != "pattern" && cmd != "off" && cmd != "play" &&
         cmd != "desktop" && cmd != "gfx-status" && cmd != "gfx-test" && cmd != "run-kernel" && cmd != "gfx-init" &&
-        cmd != "client-run")
+        cmd != "client-run" && cmd != "clocks")
         usage();
     if ((cmd == "play" || cmd == "run-kernel" || cmd == "client-run") != (video.path != nullptr)) usage();
     if (cmd == "client-run") return client_run_kernel(video.path, check);
@@ -1126,6 +1169,12 @@ int main(int argc, char **argv) {
         printf("\n===== Results =====\nRESULT: the GPU is running and the kernel owns its ring. Without sudo, run:\n"
                "  ./pectin-amdgpu client-run fill.paco\n");
         return 0;
+    }
+    if (cmd == "clocks") {
+        const pectin::amdgpu::Bus bus{&dev, card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId, dev.revision};
+        const int r = set_clocks(ctx, bus, sclkMHz, mclkMHz);
+        atom::destroy(ctx);
+        return r;
     }
     if (cmd == "gfx-status" || cmd == "gfx-test" || cmd == "run-kernel") {
         const pectin::amdgpu::Bus bus{&dev, card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId, dev.revision};
