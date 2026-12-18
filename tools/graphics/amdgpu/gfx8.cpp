@@ -130,6 +130,10 @@ enum : uint32_t {
     mmPA_SC_LINE_STIPPLE_STATE = 0xc281,
     mmPA_SC_RASTER_CONFIG_1 = 0xa0d5,
     mmSQ_CONFIG = 0x2300,
+    mmSQC_CONFIG = 0x2301,
+    mmSQC_CACHES = 0xc348,
+    mmCP_COHER_BASE_HI = 0xc079,
+    mmCP_COHER_SIZE_HI = 0xc08c,
     mmTA_CNTL_AUX = 0x2542,
     mmTCC_CTRL = 0x2b80,
     mmTCP_ADDR_CONFIG = 0x2b05,
@@ -244,6 +248,7 @@ enum : uint32_t {
     PACKET3_DISPATCH_DIRECT = 0x15,
     PACKET3_SURFACE_SYNC = 0x43,
     PACKET3_COPY_DATA = 0x40,
+    PACKET3_ACQUIRE_MEM = 0x58,
     PACKET3_SET_SH_REG = 0x76,
     PACKET3_SET_SH_REG_START = 0x2c00,
     PACKET3_SET_UCONFIG_REG_START = 0xc000,
@@ -252,6 +257,8 @@ enum : uint32_t {
 constexpr uint32_t packet3_compute(uint32_t op, uint32_t count) { return packet3(op, count) | 1u << 1; }
 constexpr uint32_t COHER_TC_WB_ACTION_ENA = 1u << 18, COHER_TCL1_ACTION_ENA = 1u << 22, COHER_TC_ACTION_ENA = 1u << 23, COHER_SH_KCACHE_ACTION_ENA = 1u << 27,
                    COHER_SH_ICACHE_ACTION_ENA = 1u << 29;
+constexpr uint32_t SQC_CACHES_TARGET_INST = 1u << 0, SQC_CACHES_TARGET_DATA = 1u << 1, SQC_CACHES_INVALIDATE = 1u << 2,
+                   SQC_CACHES_COMPLETE = 1u << 16, SQC_CONFIG_PER_VMID_INV_DISABLE = 1u << 11;
 constexpr uint32_t MTYPE_UC = 3, SH_MEM_ALIGNMENT_MODE_UNALIGNED = 3; // gfx_8_0_enum.h
 constexpr uint32_t WRITE_DATA_DST_SEL_MEMORY = 5u << 8, WR_CONFIRM = 1u << 20; // ENGINE_SEL 0 (ME)
 constexpr uint32_t EOP_TC_WB_ACTION_EN = 1u << 15, EOP_TCL1_ACTION_EN = 1u << 16, EOP_TC_ACTION_EN = 1u << 17;
@@ -903,14 +910,31 @@ void set_sh_regs(Ring &ring, uint32_t reg, std::initializer_list<uint32_t> value
 // ACQUIRE_MEM, the compute rings' form, left the scalar cache stale here.
 // CP_COHER_SIZE counts 256-byte units, so 0xffffffff covers the 1 TiB the MC
 // addresses VRAM at.
+constexpr uint32_t kCoherAll = COHER_TCL1_ACTION_ENA | COHER_TC_ACTION_ENA | COHER_SH_KCACHE_ACTION_ENA |
+                               COHER_SH_ICACHE_ACTION_ENA | COHER_TC_WB_ACTION_ENA;
 void emit_mem_sync(Ring &ring) {
     ring.emit(packet3(PACKET3_SURFACE_SYNC, 3));
-    ring.emit(COHER_TCL1_ACTION_ENA | COHER_TC_ACTION_ENA | COHER_SH_KCACHE_ACTION_ENA | COHER_SH_ICACHE_ACTION_ENA |
-              COHER_TC_WB_ACTION_ENA);
+    ring.emit(kCoherAll);
     ring.emit(0xffffffff); // CP_COHER_SIZE
     ring.emit(0);          // CP_COHER_BASE
     ring.emit(0x0a);       // poll interval
 }
+
+// Ways to make the shader caches drop what an earlier dispatch read, for the
+// scalar-cache test in run-kernel. kSyncSurface is what dispatches use.
+enum SyncVariant : int {
+    kSyncNone,         // nothing (control)
+    kSyncSurface,      // SURFACE_SYNC, as gfx_v8_0_emit_mem_sync
+    kSyncSurfaceHi,    // the same, after setting CP_COHER_SIZE_HI / BASE_HI
+    kSyncAcquire,      // ACQUIRE_MEM (the compute rings' form)
+    kSyncSqcCaches,    // SURFACE_SYNC plus a direct SQC_CACHES invalidate from the CPU
+    kSyncSurfaceAnyVmid, // SURFACE_SYNC with SQC_CONFIG.PER_VMID_INV_DISABLE set
+    kSyncCount,
+};
+const char *const kSyncNames[kSyncCount] = {
+    "no invalidate", "SURFACE_SYNC", "SURFACE_SYNC + COHER_SIZE_HI", "ACQUIRE_MEM",
+    "SURFACE_SYNC + SQC_CACHES write", "SURFACE_SYNC, SQC per-VMID invalidate off",
+};
 
 void emit_fence(Ring &ring, uint64_t addr, uint32_t seq) { // gfx_v8_0_ring_emit_fence_gfx
     ring.emit(packet3(PACKET3_EVENT_WRITE_EOP, 4));
@@ -1268,6 +1292,48 @@ struct Runner {
     const Kernel &k;
     uint32_t seq = 0x7E570000;
     uint64_t tableOffset = kTableOffset;
+    int sync = kSyncSurface;
+    bool sqcTimedOut = false;
+
+    void emit_sync() {
+        switch (sync) {
+        case kSyncNone:
+            break;
+        case kSyncSurfaceHi:
+            ring.emit(packet3(PACKET3_SET_UCONFIG_REG, 1));
+            ring.emit(uint32_t(mmCP_COHER_SIZE_HI) - uint32_t(PACKET3_SET_UCONFIG_REG_START));
+            ring.emit(0xff);
+            ring.emit(packet3(PACKET3_SET_UCONFIG_REG, 1));
+            ring.emit(uint32_t(mmCP_COHER_BASE_HI) - uint32_t(PACKET3_SET_UCONFIG_REG_START));
+            ring.emit(0);
+            emit_mem_sync(ring);
+            break;
+        case kSyncAcquire:
+            ring.emit(packet3(PACKET3_ACQUIRE_MEM, 5));
+            ring.emit(kCoherAll);
+            ring.emit(0xffffffff); // CP_COHER_SIZE
+            ring.emit(0xff);       // CP_COHER_SIZE_HI
+            ring.emit(0);          // CP_COHER_BASE
+            ring.emit(0);          // CP_COHER_BASE_HI
+            ring.emit(0x0a);
+            break;
+        case kSyncSqcCaches: {
+            // The GPU is idle between dispatches here, so the CPU can do it.
+            g.wr(mmSQC_CACHES, SQC_CACHES_TARGET_INST | SQC_CACHES_TARGET_DATA | SQC_CACHES_INVALIDATE);
+            const uint64_t t0 = now_us();
+            while (!(g.rd(mmSQC_CACHES) & SQC_CACHES_COMPLETE))
+                if (now_us() - t0 > 100000) {
+                    sqcTimedOut = true;
+                    break;
+                }
+            emit_mem_sync(ring);
+            break;
+        }
+        default:
+            emit_mem_sync(ring);
+            break;
+        }
+    }
 
     void bind(uint32_t slot, uint64_t offset, uint32_t size) const {
         const uint64_t a = g.mc(offset);
@@ -1293,7 +1359,7 @@ struct Runner {
                       std::initializer_list<uint32_t> userData) {
         g.publish();
         const uint64_t pgm = g.mc(pgmOffset);
-        emit_mem_sync(ring);
+        emit_sync();
         set_sh_regs(ring, mmCOMPUTE_START_X, {0, 0, 0, local[0], local[1], local[2]});
         set_sh_regs(ring, mmCOMPUTE_PGM_LO, {uint32_t(pgm >> 8), uint32_t(pgm >> 40) & 0xff});
         set_sh_regs(ring, mmCOMPUTE_PGM_RSRC1, {rsrc1, rsrc2});
@@ -1400,6 +1466,52 @@ int cache_probe(Runner &r, bool busy, uint64_t wordOffset) {
     return stale;
 }
 
+// The single-group probes above can land on a different CU (and scalar cache)
+// each time, so a cache that is never invalidated can still look fresh. This
+// one dispatches 64 groups, enough to cover all 14 CUs, and each group
+// stores what s_load_dword and s_load_dword glc returned for the word at
+// s[0:1] into out[group] (user SGPRs s[0:1] word, s[2:3] out, TGID in s4).
+constexpr uint8_t kWideProbeShader[] = {
+    0x40, 0x01, 0x02, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x80, 0x01, 0x03, 0xc0, 0x00, 0x00, 0x00, 0x00,
+    0x04, 0x83, 0x07, 0x8e, 0x02, 0x07, 0x02, 0x80, 0x03, 0x80, 0x03, 0x82, 0x7f, 0x00, 0x8c, 0xbf,
+    0x02, 0x02, 0x00, 0x7e, 0x03, 0x02, 0x02, 0x7e, 0x05, 0x02, 0x04, 0x7e, 0x06, 0x02, 0x06, 0x7e,
+    0x00, 0x00, 0x74, 0xdc, 0x00, 0x02, 0x00, 0x00, 0x70, 0x00, 0x8c, 0xbf, 0x00, 0x00, 0x81, 0xbf,
+};
+static_assert(sizeof kWideProbeShader % 4 == 0);
+constexpr uint32_t kWideGroups = 64;
+
+// Warms every scalar cache with one value, rewrites the word from the CPU,
+// syncs with r.sync and counts the groups that still read the old value.
+// Returns the stale count for plain s_load (glc stale counts are printed).
+int wide_probe(Runner &r, uint64_t wordOffset) {
+    for (size_t i = 0; i < sizeof kWideProbeShader; i += 4)
+        *r.g.cpu(kProbeShaderOffset + i) = le32(kWideProbeShader + i);
+    const uint64_t word = r.g.mc(wordOffset), out = r.g.mc(kProbeOutOffset);
+    const uint32_t local[3] = {64, 1, 1};
+    // RSRC1: 8 VGPRs, 16 SGPRs, DX10_CLAMP; RSRC2: 4 user SGPRs, TGID_X_EN
+    const uint32_t rsrc1 = 1u << 0 | 1u << 6 | 1u << 21, rsrc2 = 4u << 1 | 1u << 7;
+    const uint32_t seed = uint32_t(now_us() << 8);
+    int staleS = 0, staleGlc = 0, missing = 0;
+    bool ran = true;
+    for (uint32_t it = 0; it < 4; ++it) {
+        const uint32_t want = seed + it;
+        *r.g.cpu(wordOffset) = want;
+        for (uint32_t j = 0; j < 2 * kWideGroups; ++j) *r.g.cpu(kProbeOutOffset + 4u * j) = 0xDEADDEAD;
+        ran &= r.dispatch_raw(kProbeShaderOffset, rsrc1, rsrc2, local, kWideGroups,
+                              {uint32_t(word), uint32_t(word >> 32), uint32_t(out), uint32_t(out >> 32)});
+        if (it == 0) continue; // the warm-up
+        for (uint32_t j = 0; j < kWideGroups; ++j) {
+            const uint32_t sv = *r.g.cpu(kProbeOutOffset + 8u * j), gv = *r.g.cpu(kProbeOutOffset + 8u * j + 4);
+            if (sv == 0xDEADDEAD) ++missing;
+            else if (sv != want) ++staleS;
+            if (gv != want && gv != 0xDEADDEAD) ++staleGlc;
+        }
+    }
+    printf("s_load stale in %d of %u groups, s_load glc stale in %d%s%s\n", staleS, 3 * kWideGroups, staleGlc,
+           missing ? " (some groups wrote nothing)" : "", ran ? "" : " [fence timed out]");
+    return staleS + missing;
+}
+
 // `isolate`: every case gets its own binding table and parameter block, so no
 // address the GPU read in an earlier case is read again.
 int check_fill_buffer(Runner &r, bool isolate) {
@@ -1483,19 +1595,39 @@ int gfx_run_kernel(const Bus &bus, const char *fwDir, const char *chip, bool dir
     // Pass 1 reuses one binding table and parameter block, so it fails if a
     // GPU cache keeps an earlier case's values; pass 2 gives every case its own.
     int failures = 0;
-    printf("Cache probe A (the CPU rewrites one word, the CP and the GPU read it six ways):\n");
-    failures += cache_probe(r, false, kProbeWordOffset) ? 1 : 0;
-    printf("Cache probe B (same, with a fill case's 128 KiB of CPU traffic before each rewrite):\n");
-    failures += cache_probe(r, true, kProbeWordOffset) ? 1 : 0;
-    printf("Cache probe C (as B, at the word the fill cases use for their parameters):\n");
-    failures += cache_probe(r, true, kParamOffset) ? 1 : 0;
-    printf("Running %s checks, pass 1 (one binding table, rewritten for every case):\n", check);
-    failures += check_fill_buffer(r, false);
+    printf("Cache probe (the CP and one group read a word the CPU rewrites):\n");
+    failures += cache_probe(r, false, kParamOffset) ? 1 : 0;
+    // Which invalidate actually clears the scalar caches of all CUs?
+    const uint32_t sqcConfig = g.rd(mmSQC_CONFIG);
+    int best = -1;
+    printf("Scalar cache test, %u groups per dispatch (SQC_CONFIG 0x%08x):\n", kWideGroups, sqcConfig);
+    for (int v = 0; v < kSyncCount; ++v) {
+        if (v == kSyncSurfaceAnyVmid) g.wr(mmSQC_CONFIG, sqcConfig | SQC_CONFIG_PER_VMID_INV_DISABLE);
+        r.sync = v;
+        printf("  %-42s ", kSyncNames[v]);
+        const int stale = wide_probe(r, kProbeWordOffset);
+        if (v == kSyncSqcCaches && r.sqcTimedOut) printf("    (SQC_CACHES never reported COMPLETE)\n");
+        if (!stale && v != kSyncNone && best < 0) best = v;
+        g.wr(mmSQC_CONFIG, sqcConfig);
+    }
+    // The fill test under each invalidate, one shared binding table.
+    for (int v = kSyncSurface; v < kSyncCount; ++v) {
+        if (v == kSyncSurfaceAnyVmid) g.wr(mmSQC_CONFIG, sqcConfig | SQC_CONFIG_PER_VMID_INV_DISABLE);
+        r.sync = v;
+        printf("Running %s checks, one binding table rewritten for every case, %s:\n", check, kSyncNames[v]);
+        const int f = check_fill_buffer(r, false);
+        g.wr(mmSQC_CONFIG, sqcConfig);
+        if (v == kSyncSurface) failures += f;
+        else if (f) printf("  (%d failed with this invalidate)\n", f);
+        if (!f && best < 0) best = v;
+    }
+    r.sync = kSyncSurface;
+    if (best >= 0) printf("First invalidate that kept every CU fresh: %s\n", kSyncNames[best]);
     // Clear the per-case slots first, so values left by an earlier run cannot
     // pass for ones written now.
     for (uint64_t off = kTableOffset; off < kParamOffset + 4096; off += 4) *g.cpu(off) = 0xFFFFFFFF;
     g.publish();
-    printf("Pass 2 (a fresh binding table and parameters for every case):\n");
+    printf("Fresh binding table and parameters for every case, SURFACE_SYNC:\n");
     failures += check_fill_buffer(r, true);
     printf(failures ? "%d check(s) failed\n" : "All checks passed: the Metal kernel ran on the GPU.\n", failures);
     return failures ? 1 : 0;
