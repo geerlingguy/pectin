@@ -901,7 +901,11 @@ unsigned dump_waves(const Gpu &g, unsigned maxShown) {
 void init_shader_memory(const Gpu &g) {
     g.wr(mmSH_STATIC_MEM_CONFIG, 1u << 0 | 1u << 1 | 3u << 3); // SWIZZLE_ENABLE, ELEMENT_SIZE 1, INDEX_STRIDE 3
     g.wr(mmSRBM_GFX_CNTL, 0);                                  // select ME 0, pipe 0, queue 0, VMID 0
-    g.wr(mmSH_MEM_CONFIG, MTYPE_UC << 5 | MTYPE_UC << 8 | SH_MEM_ALIGNMENT_MODE_UNALIGNED << 3);
+    // MTYPE NC, not the UC Linux gives VMID 0: with UC the L2 passed shader
+    // atomics on as plain writes (AND/OR left value & mask, ADD left 1) and an
+    // atomic waiting for its old value never got it, hanging the GPU. NC
+    // fixed both on hardware.
+    g.wr(mmSH_MEM_CONFIG, MTYPE_NC << 5 | MTYPE_NC << 8 | SH_MEM_ALIGNMENT_MODE_UNALIGNED << 3);
     g.wr(mmSH_MEM_BASES, 0);
     g.wr(mmSH_MEM_APE1_BASE, 1);
     g.wr(mmSH_MEM_APE1_LIMIT, 0);
