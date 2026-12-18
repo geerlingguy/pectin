@@ -901,9 +901,9 @@ void dump_cus(const Gpu &g) {
     for (uint32_t se = 0; se < num_se(g); ++se) {
         g.wr(mmGRBM_GFX_INDEX, se << 16 | 1u << 30); // this SE, SH 0, all instances
         const uint32_t cc = g.rd(mmCC_GC_SHADER_ARRAY_CONFIG), user = g.rd(mmGC_USER_SHADER_ARRAY_CONFIG);
-        const uint32_t active = ~((cc | user) >> 16) & 0xff;
-        printf("  SE%u: CC_GC_SHADER_ARRAY_CONFIG 0x%08x GC_USER_SHADER_ARRAY_CONFIG 0x%08x active CUs 0x%02x\n", se,
-               cc, user, active);
+        const uint32_t active = ~((cc | user) >> 16) & 0xffff; // INACTIVE_CUS is 16 bits
+        printf("  SE%u: CC_GC_SHADER_ARRAY_CONFIG 0x%08x GC_USER_SHADER_ARRAY_CONFIG 0x%08x active CUs 0x%04x (%d)\n",
+               se, cc, user, active, __builtin_popcount(active));
     }
     g.wr(mmGRBM_GFX_INDEX, GRBM_GFX_INDEX_BROADCAST);
     printf("  RLC_PG_ALWAYS_ON_CU_MASK 0x%08x SQ_CONFIG 0x%08x TCP_ADDR_CONFIG 0x%08x SPI_ARB_PRIORITY 0x%08x\n",
