@@ -2,7 +2,10 @@
 # Compiles every ggml Metal kernel for the RX 460 on the Mac, without running
 # anything, and lists the ones PectinPolaris can't translate yet.
 #
-#   graphics/polaris/llama.cpp/sweep.sh EMBED_DIR
+#   graphics/polaris/llama.cpp/sweep.sh EMBED_DIR|FILE.metal [--only TEXT] [--air-dir DIR]
+#
+# --only TEXT limits the run to kernels whose name contains TEXT; --air-dir DIR
+# also writes their AIR as LLVM text (DIR/NAME.ll), for reading what Metal emits.
 #
 # EMBED_DIR holds llama.cpp's self-contained kernel sources, as its build with
 # GGML_METAL_EMBED_LIBRARY writes them:
@@ -11,7 +14,9 @@
 # needed), then each kernel's AIR with paco_compile. Needs a built pectin-aco.
 set -euo pipefail
 
-EMBED="${1:?usage: sweep.sh DIR_WITH_ggml-metal-embed-*.metal}"
+EMBED="${1:?usage: sweep.sh DIR_WITH_ggml-metal-embed-*.metal|FILE.metal [--only TEXT] [--air-dir DIR]}"
+shift
+SWEEP_ARGS=("$@")
 PROJECT="$(cd "$(dirname "$0")/../../.." && pwd)"
 HERE="$PROJECT/graphics/polaris/llama.cpp"
 OUT="$PROJECT/build/ggml-sweep"
@@ -25,18 +30,21 @@ MESA_LIBS=($(cat "$PROJECT/build/pectin-aco/mesa.libs"))
 LLVM_LIBS=($("$LLVM_CONFIG" --link-static --libs core bitreader ipo instcombine scalaropts transformutils analysis target))
 xcrun clang -arch arm64 -O2 -c "$PROJECT/graphics/compiler/mfcs_zstd_stubs.c" -o "$OUT/zstd_stubs.o"
 xcrun clang -arch arm64 -mmacosx-version-min=15.0 -O2 -fobjc-arc -I"$PROJECT/tools/graphics/amdgpu" \
+    -I"$("$LLVM_CONFIG" --includedir)" \
     "$HERE/ggml_sweep.m" "$PACO" "${MESA_LIBS[@]}" "$OUT/zstd_stubs.o" \
     -L"$("$LLVM_CONFIG" --libdir)" "${LLVM_LIBS[@]}" \
     -framework Foundation -framework Metal -lc++ -lz -lexpat -o "$OUT/ggml-sweep"
 
 files=()
+case "$EMBED" in *.metal) files+=("$EMBED") ;; esac
 for f in "$EMBED"/ggml-metal-embed-*.metal; do
     [ -e "$f" ] || continue
     case "$f" in *_tensor.metal) continue ;; esac   # needs the tensor API, not offered by PectinPolaris
     files+=("$f")
 done
 [ ${#files[@]} -gt 0 ] || { echo "no ggml-metal-embed-*.metal in $EMBED" >&2; exit 1; }
-"$OUT/ggml-sweep" "${files[@]}" > "$OUT/sweep.log" 2>&1 || true
+"$OUT/ggml-sweep" "${SWEEP_ARGS[@]+"${SWEEP_ARGS[@]}"}" "${files[@]}" > "$OUT/sweep.log" 2>&1 || true
+grep '^AIR ' "$OUT/sweep.log" || true
 grep '^SKIP ' "$OUT/sweep.log" | cut -c1-300 || true
 grep '^FAIL ' "$OUT/sweep.log" > "$OUT/failures.txt" || true
 
