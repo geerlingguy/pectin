@@ -126,7 +126,7 @@ CFLAGS=("${ARCH[@]}" -O2 -g -std=gnu11 -Wall -Wno-unused-function -Wno-missing-f
     -c "$PROJECT/graphics/compiler/air2nir_passes.cpp" -o "$OBJ/air2nir_passes.o"
 "$CC" "${CFLAGS[@]}" -c "$MESA/src/amd/common/amdgpu_devices.c" -o "$OBJ/amdgpu_devices.o"
 "$CC" "${CFLAGS[@]}" -c "$HERE/paco_compile.c" -o "$OBJ/paco_compile.o"
-"$CC" "${CFLAGS[@]}" -c "$HERE/pectin_aco.c" -o "$OBJ/pectin_aco.o"
+"$CC" "${CFLAGS[@]}" -I"$LLVM_INC" -c "$HERE/pectin_aco.c" -o "$OBJ/pectin_aco.o"
 # libpaco.a: the compiler without its command line, for the PectinPolaris
 # Metal plug-in (graphics/polaris/build.sh), with the Mesa archives it needs
 # listed in mesa.libs.

@@ -18,6 +18,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <llvm-c/BitReader.h>
+#include <llvm-c/Core.h>
+
 #include "mfcs_copy_bytes_air.h"
 #include "mfcs_fill_buffer_air.h"
 #include "paco_compile.h"
@@ -41,11 +44,57 @@ read_file(const char *path, size_t *size)
    return p;
 }
 
+/* --all: compile every kernel listed in the file's !air.kernel, one line each.
+ * For finding what the compiler can't translate yet without running anything. */
+static int
+compile_all(const void *bitcode, size_t size, const unsigned local[3], const uint32_t *tg_len)
+{
+   LLVMContextRef ctx = LLVMContextCreate();
+   LLVMMemoryBufferRef mb = LLVMCreateMemoryBufferWithMemoryRangeCopy(bitcode, size, "air");
+   LLVMModuleRef mod;
+   if (LLVMParseBitcodeInContext2(ctx, mb, &mod)) {
+      fprintf(stderr, "not an AIR (LLVM bitcode) file\n");
+      return 1;
+   }
+   unsigned n = LLVMGetNamedMetadataNumOperands(mod, "air.kernel");
+   LLVMValueRef *nodes = calloc(n ? n : 1, sizeof(*nodes));
+   LLVMGetNamedMetadataOperands(mod, "air.kernel", nodes);
+   unsigned ok = 0, bad = 0;
+   for (unsigned i = 0; i < n; i++) {
+      if (LLVMGetMDNodeNumOperands(nodes[i]) < 1)
+         continue;
+      LLVMValueRef ops[8];
+      LLVMGetMDNodeOperands(nodes[i], ops);
+      size_t len;
+      const char *name = ops[0] ? LLVMGetValueName2(ops[0], &len) : NULL;
+      if (!name || !*name)
+         continue;
+      char err[512] = "";
+      struct paco_kernel k;
+      if (paco_compile(bitcode, size, name, local, tg_len, false, false, &k, err, sizeof(err))) {
+         printf("OK   %s: %u dwords, %u SGPRs, %u VGPRs, scratch %u\n", name, k.h.code_dw, k.h.num_sgprs,
+                k.h.num_vgprs, k.h.scratch_bytes_per_wave);
+         paco_kernel_free(&k);
+         ok++;
+      } else {
+         printf("FAIL %s: %s\n", name, err);
+         bad++;
+      }
+      fflush(stdout);
+   }
+   printf("%u kernels compiled, %u failed\n", ok, bad);
+   free(nodes);
+   LLVMDisposeModule(mod);
+   LLVMContextDispose(ctx);
+   return bad ? 1 : 0;
+}
+
 static void
 usage(void)
 {
    fprintf(stderr, "usage: pectin-aco [--air FILE --kernel NAME | --builtin fill_buffer|copy_bytes] [--local X,Y,Z] [--tg INDEX=BYTES] [--nir] "
-                   "[--disasm] -o OUT.paco\n");
+                   "[--disasm] -o OUT.paco\n"
+                   "       pectin-aco --air FILE --all   (compile every kernel in FILE, report each)\n");
    exit(2);
 }
 
@@ -54,7 +103,7 @@ main(int argc, char **argv)
 {
    const char *air_path = NULL, *kernel = NULL, *out = NULL, *builtin = NULL;
    unsigned local[3] = {64, 1, 1};
-   bool print_nir = false, disasm = false;
+   bool print_nir = false, disasm = false, all = false;
    uint32_t tg_len[PACO_MAX_TG_BUFFERS] = {0};
    for (int i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "--air") && i + 1 < argc)
@@ -77,8 +126,19 @@ main(int argc, char **argv)
          print_nir = true;
       else if (!strcmp(argv[i], "--disasm"))
          disasm = true;
+      else if (!strcmp(argv[i], "--all"))
+         all = true;
       else
          usage();
+   }
+   if (all && air_path) {
+      size_t size;
+      void *bitcode = read_file(air_path, &size);
+      if (!bitcode) {
+         perror(air_path);
+         return 1;
+      }
+      return compile_all(bitcode, size, local, tg_len);
    }
    if (!out || (!builtin && (!air_path || !kernel)))
       usage();
