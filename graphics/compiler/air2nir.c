@@ -108,6 +108,10 @@ struct ctx {
    struct util_dynarray phis;    /* struct phi_var: phi -> nir_variable */
    struct util_dynarray aggphis; /* struct phi_var: struct phi -> nir_variable *[members] */
    bool has_priv;               /* allocas were translated (indirect derefs to lower) */
+   /* pointers stored in thread memory (an array of buffer pointers): their kind, and the buffers
+    * any of them points into. Kept there as two words, offset and buffer number. */
+   enum aval_kind priv_ptr_kind;  /* AV_VALUE: none stored yet */
+   uint64_t priv_ptr_cand;
    bool has_subgroups;          /* subgroup ops emitted (lower reductions/scans/shuffles) */
    nir_load_const_instr *ib_base_const; /* patched to imageblock_shared_base after globals */
    nir_def *ib_size_def;        /* uvec2(imageblock_w, imageblock_h) from param UBO */
@@ -4549,6 +4553,29 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
          new_val(c, inst, AV_NULL_PTR)->res = ~0u;
          break;
       }
+      if (p && p->kind == AV_PTR_PRIV && LLVMGetTypeKind(LLVMTypeOf(inst)) == LLVMPointerTypeKind) {
+         /* a buffer pointer kept in thread memory (see LLVMStore) */
+         if (c->priv_ptr_kind == AV_VALUE) {
+            fail(c, "a pointer loaded from thread memory before any is stored there");
+            break;
+         }
+         nir_def *w = load_ptr(c, p, 2, 32, 4);
+         if (!w)
+            break;
+         struct aval *r = new_val(c, inst, c->priv_ptr_kind);
+         r->offset = nir_channel(b, w, 0);
+         const uint64_t cand = c->priv_ptr_cand;
+         r->res = cand ? (unsigned)__builtin_ctzll(cand) : 0;
+         if (cand & (cand - 1)) {
+            if (c->priv_ptr_kind != AV_PTR_SSBO) {
+               fail(c, "a pointer into one of several constant buffers kept in thread memory");
+               break;
+            }
+            r->cand = cand;
+            r->which = nir_channel(b, w, 1);
+         }
+         break;
+      }
       if (!is_mem_ptr(p) || !type_shape(LLVMTypeOf(inst), &n, &bits, &f) || bits < 8) {
          fail(c, "load from an unsupported pointer or of an unsupported type");
          break;
@@ -4571,6 +4598,21 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
       break;
    }
    case LLVMStore: {
+      struct aval *pv = get(c, LLVMGetOperand(inst, 0));
+      struct aval *pd = get(c, LLVMGetOperand(inst, 1));
+      if (pv && pd && pd->kind == AV_PTR_PRIV && is_mem_ptr(pv)) {
+         /* a buffer pointer kept in thread memory: its offset and buffer number */
+         if (pv->kind == AV_PTR_PRIV || pv->nn ||
+             (c->priv_ptr_kind != AV_VALUE && c->priv_ptr_kind != pv->kind) ||
+             (pv->kind == AV_PTR_UBO && pv->cand)) {
+            fail(c, "a pointer of this kind stored in thread memory");
+            break;
+         }
+         c->priv_ptr_kind = pv->kind;
+         c->priv_ptr_cand |= pv->kind == AV_PTR_SHARED ? 0 : pv->cand ? pv->cand : 1ull << (pv->res & 63);
+         store_ptr(c, pd, nir_vec2(b, pv->offset, ptr_which(b, pv)), 4);
+         break;
+      }
       nir_def *val = getd(c, LLVMGetOperand(inst, 0));
       struct aval *p = get(c, LLVMGetOperand(inst, 1));
       if (c->failed)
