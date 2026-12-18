@@ -148,6 +148,7 @@ enum : uint32_t {
     mmSRBM_GFX_CNTL = 0x391,
     mmPA_SC_RASTER_CONFIG = 0xa0d4,
     mmSCRATCH_REG0 = 0xc040,
+    mmSCRATCH_REG1 = 0xc041,
     mmRLC_CNTL = 0xec00,
     mmRLC_STAT = 0xec04,
     mmRLC_PG_CNTL = 0xec43,
@@ -242,6 +243,7 @@ enum : uint32_t {
     PACKET3_SET_UCONFIG_REG = 0x79,
     PACKET3_DISPATCH_DIRECT = 0x15,
     PACKET3_SURFACE_SYNC = 0x43,
+    PACKET3_COPY_DATA = 0x40,
     PACKET3_SET_SH_REG = 0x76,
     PACKET3_SET_SH_REG_START = 0x2c00,
     PACKET3_SET_UCONFIG_REG_START = 0xc000,
@@ -1344,29 +1346,54 @@ static_assert(sizeof kCacheProbeShader % 4 == 0);
 constexpr uint64_t kProbeShaderOffset = kShaderOffset + (128u << 10);
 constexpr uint64_t kProbeWordOffset = kParamOffset + 3072, kProbeOutOffset = kOutputOffset + (256u << 10);
 
-int cache_probe(Runner &r) {
-    static const char *const kPaths[] = {"s_load", "s_load glc", "flat_load", "flat_load glc", "flat_load glc slc"};
+// `busy`: before each rewrite, do what a fill case does to the CPU path
+// (write 128 KiB of the buffer, then read it back a byte at a time).
+// `wordOffset`: where the probed word lives. Values are seeded from the clock
+// so nothing left from an earlier run can pass for a fresh read. The CP also
+// copies the word into SCRATCH_REG1 (COPY_DATA), the GPU's view without any
+// shader cache.
+int cache_probe(Runner &r, bool busy, uint64_t wordOffset) {
+    static const char *const kPaths[] = {"s_load", "s_load glc", "flat", "flat glc", "flat glc slc"};
     for (size_t i = 0; i < sizeof kCacheProbeShader; i += 4)
         *r.g.cpu(kProbeShaderOffset + i) = le32(kCacheProbeShader + i);
-    const uint64_t word = r.g.mc(kProbeWordOffset), out = r.g.mc(kProbeOutOffset);
+    const uint64_t word = r.g.mc(wordOffset), out = r.g.mc(kProbeOutOffset);
     const uint32_t local[3] = {64, 1, 1};
+    const uint32_t seed = uint32_t(now_us() << 8);
     int stale = 0;
     for (uint32_t it = 0; it < 4; ++it) {
-        const uint32_t want = 0xC0C00000u | it;
-        *r.g.cpu(kProbeWordOffset) = want;
+        if (busy) {
+            for (uint32_t i = 0; i < (128u << 10); i += 4) *r.g.cpu(kBufferOffset + i) = seed + i;
+            r.g.publish();
+            r.g.invalidate();
+            uint32_t sum = 0;
+            for (uint32_t i = 0; i < (128u << 10); ++i) sum += vram_byte(r.g, kBufferOffset + i);
+            (void)sum;
+        }
+        const uint32_t want = seed + it;
+        *r.g.cpu(wordOffset) = want;
         for (uint32_t j = 0; j < 5; ++j) *r.g.cpu(kProbeOutOffset + 4u * j) = 0xDEADDEAD;
+        r.g.wr(mmSCRATCH_REG1, 0xDEADDEAD);
+        r.g.publish();
+        r.ring.emit(packet3(PACKET3_COPY_DATA, 4));
+        r.ring.emit(1u << 0 | 0u << 8 | 1u << 20); // SRC_SEL memory, DST_SEL register, WR_CONFIRM
+        r.ring.emit(uint32_t(word));
+        r.ring.emit(uint32_t(word >> 32));
+        r.ring.emit(mmSCRATCH_REG1);
+        r.ring.emit(0);
         // RSRC1: 8 VGPRs, 16 SGPRs, DX10_CLAMP; RSRC2: 4 user SGPRs, TGID_X_EN
         const bool ran = r.dispatch_raw(kProbeShaderOffset, 1u << 0 | 1u << 6 | 1u << 21, 4u << 1 | 1u << 7, local, 1,
                                         {uint32_t(word), uint32_t(word >> 32), uint32_t(out), uint32_t(out >> 32)});
-        printf("  write 0x%08x:", want);
+        const uint32_t cp = r.g.rd(mmSCRATCH_REG1);
+        printf("  0x%08x: CP %s", want, cp == want ? "ok" : "STALE");
+        if (cp != want) printf(" (0x%08x)", cp);
+        stale += cp != want;
         for (uint32_t j = 0; j < 5; ++j) {
             const uint32_t v = *r.g.cpu(kProbeOutOffset + 4u * j);
-            printf(" %s %s", kPaths[j], v == want ? "ok" : "STALE");
+            printf(", %s %s", kPaths[j], v == want ? "ok" : "STALE");
             if (v != want) {
                 printf(" (0x%08x)", v);
                 ++stale;
             }
-            printf(j < 4 ? "," : "");
         }
         printf("%s\n", ran ? "" : " [fence timed out]");
     }
@@ -1456,10 +1483,18 @@ int gfx_run_kernel(const Bus &bus, const char *fwDir, const char *chip, bool dir
     // Pass 1 reuses one binding table and parameter block, so it fails if a
     // GPU cache keeps an earlier case's values; pass 2 gives every case its own.
     int failures = 0;
-    printf("Cache probe (the CPU rewrites one word, the GPU reads it five ways):\n");
-    failures += cache_probe(r) ? 1 : 0;
+    printf("Cache probe A (the CPU rewrites one word, the CP and the GPU read it six ways):\n");
+    failures += cache_probe(r, false, kProbeWordOffset) ? 1 : 0;
+    printf("Cache probe B (same, with a fill case's 128 KiB of CPU traffic before each rewrite):\n");
+    failures += cache_probe(r, true, kProbeWordOffset) ? 1 : 0;
+    printf("Cache probe C (as B, at the word the fill cases use for their parameters):\n");
+    failures += cache_probe(r, true, kParamOffset) ? 1 : 0;
     printf("Running %s checks, pass 1 (one binding table, rewritten for every case):\n", check);
     failures += check_fill_buffer(r, false);
+    // Clear the per-case slots first, so values left by an earlier run cannot
+    // pass for ones written now.
+    for (uint64_t off = kTableOffset; off < kParamOffset + 4096; off += 4) *g.cpu(off) = 0xFFFFFFFF;
+    g.publish();
     printf("Pass 2 (a fresh binding table and parameters for every case):\n");
     failures += check_fill_buffer(r, true);
     printf(failures ? "%d check(s) failed\n" : "All checks passed: the Metal kernel ran on the GPU.\n", failures);
