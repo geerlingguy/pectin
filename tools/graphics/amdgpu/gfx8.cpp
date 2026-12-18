@@ -1018,12 +1018,15 @@ bool bring_up(Gpu &g, Ring &ring, const char *fwDir, const char *chip, bool dire
     g.wr(mmCP_MEC_CNTL, CP_MEC_CNTL__ME1_HALT | CP_MEC_CNTL__ME2_HALT); // compute stays halted for now
     g.mask(mmRLC_CNTL, RLC_CNTL__RLC_ENABLE_F32, 0);
     soft_reset_cp(g);
-    // gfx_v8_0_hw_init applies the golden registers before touching the RLC.
-    // They include RLC_CGCG_CGLS_CTRL with coarse-grain clock gating off;
-    // on a cold card the VBIOS leaves it on (0x0001003f), and stopping the
-    // RLC with it on hung the Pi right after the SMU had loaded the microcode.
-    printf("Applying Polaris11 golden registers\n");
-    apply_golden_registers(g);
+    // On a cold card the VBIOS leaves coarse-grain clock gating on
+    // (RLC_CGCG_CGLS_CTRL 0x0001003f); stopping the RLC with it on hung a
+    // register read right after the SMU had loaded the microcode. Linux's
+    // golden registers clear it before rlc_resume. Clear only those bits
+    // here: with the whole golden set applied this early, byte-masking
+    // atomics later zeroed their neighbours and a large dispatch hung.
+    printf("Turning coarse-grain clock gating off\n");
+    g.mask(mmRLC_CGCG_CGLS_CTRL, RLC_CGCG_CGLS_CTRL__CGCG_EN | RLC_CGCG_CGLS_CTRL__CGLS_EN, 0);
+    g.mask(mmRLC_CGCG_CGLS_CTRL_3D, 0x3, 0);
     if (direct) {
         printf("Loading RLC microcode and starting the RLC\n");
         rlc_resume(g, &rlc);
@@ -1052,10 +1055,7 @@ bool bring_up(Gpu &g, Ring &ring, const char *fwDir, const char *chip, bool dire
         rlc_resume(g, nullptr);
     }
 
-    // Again after the RLC restart: run with them applied only before it, the
-    // GPU ran plain stores correctly but byte-masking atomics zeroed their
-    // neighbours and a large dispatch hung. This order passed every test.
-    printf("Applying Polaris11 golden registers again\n");
+    printf("Applying Polaris11 golden registers\n");
     apply_golden_registers(g);
     // With per-VMID invalidation on (the reset value), SURFACE_SYNC and
     // ACQUIRE_MEM left the scalar caches holding what an earlier dispatch
