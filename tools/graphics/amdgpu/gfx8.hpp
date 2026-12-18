@@ -14,6 +14,17 @@ struct Bus {
     uint64_t vramSize;      // bytes visible through the BAR
     uint16_t deviceId;      // PCI device and revision IDs: pick the SMC firmware variant
     uint8_t revision;
+    // Set for a client of the kernel's PectinPolarisAccelerator, which needs
+    // no root: rd and wr are null, and work goes through the kernel's ring.
+    uint32_t (*submit)(void *cookie, uint64_t ib, uint32_t dwords) = nullptr; // fence value, 0 on failure
+    bool (*wait)(void *cookie, uint32_t fence) = nullptr;
+    uint64_t fbMc = 0; // MC address of aperture offset 0
+    uint64_t area = 0; // aperture offset of the 4 MiB client area
+};
+
+// What gfx_init hands to PectinPolarisAccelerator (its HANDOFF selector).
+struct Handoff {
+    uint64_t ringOffset, ringDwords, wptr, fenceOffset, fence, fbMc, clientOffset, clientBytes;
 };
 
 // Prints the GRBM, CP, RLC and memory-controller state. Reads registers only.
@@ -33,5 +44,13 @@ int gfx_ring_test(const Bus &bus, const char *fwDir, const char *chip, bool dire
 // several byte ranges and compares every byte. Returns 0 when all pass.
 int gfx_run_kernel(const Bus &bus, const char *fwDir, const char *chip, bool direct, const char *path,
                    const char *check);
+
+// Brings the GPU up as gfx_ring_test does (without the tests) and fills in
+// what the kernel needs to take over the ring. Returns 0 on success.
+int gfx_init(const Bus &bus, const char *fwDir, const char *chip, bool direct, Handoff &out);
+
+// Runs a PACO kernel's checks through the kernel's ring as an ordinary
+// client (bus.submit set). Returns 0 when all pass.
+int gfx_client_run_kernel(const Bus &bus, const char *path, const char *check);
 
 } // namespace pectin::amdgpu

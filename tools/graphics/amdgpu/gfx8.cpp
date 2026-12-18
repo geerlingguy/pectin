@@ -267,7 +267,8 @@ constexpr uint64_t kAreaSize = 4u << 20;
 constexpr uint32_t kRingBytes = 16u << 10; // 4096 dwords
 constexpr uint64_t kRingOffset = 0;        // 256-byte aligned (CP_RB0_BASE is addr >> 8)
 constexpr uint64_t kWritebackOffset = 64u << 10;
-constexpr uint64_t kRptrSlot = 0, kWptrPollSlot = 8, kWriteDataSlot = 64, kFenceSlot = 128; // bytes into writeback
+constexpr uint64_t kRptrSlot = 0, kWptrPollSlot = 8, kWriteDataSlot = 64, kFenceSlot = 128,
+                   kKernelFenceSlot = 192; // bytes into writeback; the last is PectinPolarisAccelerator's
 constexpr uint64_t kScratchPageOffset = 128u << 10; // MC_VM_SYSTEM_APERTURE_DEFAULT_ADDR target
 constexpr uint64_t kShaderOffset = 256u << 10;      // 256-byte aligned (COMPUTE_PGM_LO is addr >> 8)
 constexpr uint64_t kOutputOffset = 512u << 10;
@@ -338,12 +339,14 @@ struct Gpu {
 #else
         __sync_synchronize();
 #endif
+        if (!bus.wr) return; // a kernel client: SUBMIT flushes the HDP
         wr(mmHDP_MEM_COHERENCY_FLUSH_CNTL, 1);
         (void)rd(mmHDP_MEM_COHERENCY_FLUSH_CNTL);
     }
     // Before reading what the GPU wrote: drop stale lines in the HDP read cache
     // (vi_invalidate_hdp).
     void invalidate() const {
+        if (!bus.wr) return; // a kernel client: WAIT invalidates the HDP
         wr(mmHDP_DEBUG0, 1);
         (void)rd(mmHDP_DEBUG0);
     }
@@ -731,8 +734,13 @@ void cp_gfx_halt(const Gpu &g, bool halt) {
 struct Ring {
     const Gpu &g;
     uint32_t wptr = 0; // dwords
+    bool ib = false;   // kernel client: build an indirect buffer at kRingOffset instead
     static constexpr uint32_t kMask = kRingBytes / 4 - 1;
     void emit(uint32_t v) {
+        if (ib && wptr > kMask) {
+            fprintf(stderr, "indirect buffer overflow\n");
+            exit(1);
+        }
         *g.cpu(kRingOffset + 4u * (wptr & kMask)) = v;
         ++wptr;
     }
@@ -1315,6 +1323,15 @@ struct Runner {
         ring.emit(1);
         ring.emit(1);
         ring.emit(1u << 0 | 1u << 2); // COMPUTE_SHADER_EN, FORCE_START_AT_000
+        if (ring.ib) {
+            while (ring.wptr & 7) ring.emit(packet3(PACKET3_NOP, 0x3fff));
+            g.publish();
+            const uint32_t done = g.bus.submit(g.bus.cookie, g.mc(kRingOffset), ring.wptr);
+            ring.wptr = 0;
+            const bool ok = done && g.bus.wait(g.bus.cookie, done);
+            if (!ok) printf("  %s failed\n", done ? "waiting for the fence" : "SUBMIT");
+            return ok;
+        }
         const uint64_t fence = g.mc(kWritebackOffset + kFenceSlot);
         emit_fence(ring, fence, ++seq);
         ring.commit();
@@ -1398,6 +1415,10 @@ int check_fill_buffer(Runner &r, bool isolate) {
 
 } // namespace
 
+namespace {
+int run_checks(Gpu &g, Ring &ring, const Kernel &k);
+}
+
 int gfx_run_kernel(const Bus &bus, const char *fwDir, const char *chip, bool direct, const char *path,
                    const char *check) {
     if (strcmp(check, "fill-buffer") != 0) {
@@ -1413,6 +1434,39 @@ int gfx_run_kernel(const Bus &bus, const char *fwDir, const char *chip, bool dir
     Gpu g{bus};
     Ring ring{g};
     if (!bring_up(g, ring, fwDir, chip, direct)) return 1;
+    return run_checks(g, ring, k);
+}
+
+int gfx_client_run_kernel(const Bus &bus, const char *path, const char *check) {
+    if (strcmp(check, "fill-buffer") != 0) {
+        fprintf(stderr, "unknown check %s (have: fill-buffer)\n", check);
+        return 2;
+    }
+    Kernel k;
+    if (!load_paco(path, k)) return 1;
+    Gpu g{bus};
+    g.fbStart = bus.fbMc;
+    g.area = bus.area;
+    Ring ring{g};
+    ring.ib = true;
+    printf("Client area at aperture offset 0x%llx (MC 0x%llx); work goes through the kernel's ring\n",
+           (unsigned long long)g.area, (unsigned long long)g.mc(0));
+    return run_checks(g, ring, k);
+}
+
+int gfx_init(const Bus &bus, const char *fwDir, const char *chip, bool direct, Handoff &out) {
+    Gpu g{bus};
+    Ring ring{g};
+    if (!bring_up(g, ring, fwDir, chip, direct)) return 1;
+    *g.cpu(kWritebackOffset + kKernelFenceSlot) = 0;
+    g.publish();
+    out = {g.area + kRingOffset, kRingBytes / 4, ring.wptr & Ring::kMask, g.area + kWritebackOffset + kKernelFenceSlot,
+           0, g.fbStart, g.area - kAreaSize, kAreaSize};
+    return 0;
+}
+
+namespace {
+int run_checks(Gpu &g, Ring &ring, const Kernel &k) {
     for (uint32_t i = 0; i < k.h.code_dw; ++i) *g.cpu(kShaderOffset + 4u * i) = k.code[i];
     for (uint32_t i = 0; i < PACO_TABLE_SLOTS * PACO_TABLE_ENTRY_BYTES / 4; ++i) *g.cpu(kTableOffset + 4u * i) = 0;
     Runner r{g, ring, k};
@@ -1430,5 +1484,6 @@ int gfx_run_kernel(const Bus &bus, const char *fwDir, const char *chip, bool dir
     printf(failures ? "\nRESULT: %d check(s) failed\n" : "\nRESULT: all checks passed, the Metal kernel ran on the GPU.\n", failures);
     return failures ? 1 : 0;
 }
+} // namespace
 
 } // namespace pectin::amdgpu

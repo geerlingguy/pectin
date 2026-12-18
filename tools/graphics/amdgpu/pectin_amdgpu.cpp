@@ -298,8 +298,75 @@ void open_hardware(Device &dev) {
     printf("Mapped BAR%d registers (%llu KiB) and BAR%d VRAM aperture (%llu MiB)\n", regsBar,
            (unsigned long long)dev.regsSize >> 10, vramBar, (unsigned long long)dev.vramSize >> 20);
 }
+
+// PectinPolarisAccelerator (drivers/pci/polaris_accel.hpp): any user can open it.
+io_connect_t open_accelerator() {
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PectinPolarisAccelerator"));
+    if (!svc) die("no PectinPolarisAccelerator (needs a kernel with it, booted with the card posted)");
+    io_connect_t conn = 0;
+    const kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &conn);
+    IOObjectRelease(svc);
+    if (kr != KERN_SUCCESS) die("could not open PectinPolarisAccelerator (0x%x)", kr);
+    return conn;
+}
+io_connect_t g_accel = 0;
+uint32_t accel_submit(void *, uint64_t ib, uint32_t dwords) {
+    const uint64_t in[2] = {ib, dwords};
+    uint64_t fence = 0;
+    uint32_t n = 1;
+    const kern_return_t kr = IOConnectCallScalarMethod(g_accel, 1, in, 2, &fence, &n);
+    if (kr != KERN_SUCCESS) fprintf(stderr, "SUBMIT returned 0x%x\n", kr);
+    return kr == KERN_SUCCESS ? uint32_t(fence) : 0;
+}
+bool accel_wait(void *, uint32_t fence) {
+    const uint64_t in[2] = {fence, 2000000};
+    uint64_t last = 0;
+    uint32_t n = 1;
+    const kern_return_t kr = IOConnectCallScalarMethod(g_accel, 2, in, 2, &last, &n);
+    if (kr != KERN_SUCCESS) fprintf(stderr, "WAIT for fence %u returned 0x%x (last fence %llu)\n", fence, kr,
+                                    (unsigned long long)last);
+    return kr == KERN_SUCCESS;
+}
+
+// Root: gives the GFX ring that gfx_init started to the kernel.
+void hand_off(const pectin::amdgpu::Handoff &h) {
+    const io_connect_t conn = open_accelerator();
+    const uint64_t in[8] = {h.ringOffset, h.ringDwords, h.wptr, h.fenceOffset, h.fence, h.fbMc, h.clientOffset,
+                            h.clientBytes};
+    const kern_return_t kr = IOConnectCallScalarMethod(conn, 3, in, 8, nullptr, nullptr);
+    IOServiceClose(conn);
+    if (kr != KERN_SUCCESS) die("HANDOFF failed (0x%x)", kr);
+}
+
+// No root needed: maps the VRAM aperture through the accelerator and runs a
+// PACO kernel's checks through the kernel's ring.
+int client_run_kernel(const char *path, const char *check) {
+    g_accel = open_accelerator();
+    uint64_t info[7] = {};
+    uint32_t n = 7;
+    if (IOConnectCallScalarMethod(g_accel, 0, nullptr, 0, info, &n) != KERN_SUCCESS) die("INFO failed");
+    if (!info[0]) die("the GPU is not running yet: run 'sudo pectin-amdgpu gfx-init' first");
+    mach_vm_address_t addr = 0;
+    mach_vm_size_t size = 0;
+    if (IOConnectMapMemory64(g_accel, 0, mach_task_self(), &addr, &size, kIOMapAnywhere) != KERN_SUCCESS)
+        die("could not map the VRAM aperture");
+    printf("Running as uid %u through PectinPolarisAccelerator: %llu MiB VRAM, aperture %llu MiB mapped, "
+           "last fence %llu\n", unsigned(getuid()), (unsigned long long)info[2], (unsigned long long)size >> 20,
+           (unsigned long long)info[6]);
+    if (info[4] + info[5] > size) die("the client area lies outside the aperture");
+    pectin::amdgpu::Bus bus{};
+    bus.vram = reinterpret_cast<volatile uint8_t *>(addr);
+    bus.vramSize = size;
+    bus.submit = accel_submit;
+    bus.wait = accel_wait;
+    bus.fbMc = info[3];
+    bus.area = info[4];
+    return pectin::amdgpu::gfx_client_run_kernel(bus, path, check);
+}
 #else
 void open_hardware(Device &) { die("hardware access needs macOS; use --rom FILE"); }
+void hand_off(const pectin::amdgpu::Handoff &) { die("needs macOS"); }
+int client_run_kernel(const char *, const char *) { die("needs macOS"); }
 #endif
 
 void load_rom(Device &dev, const char *path) {
@@ -971,6 +1038,8 @@ void usage() {
             "       sudo pectin-amdgpu desktop [--fps N] [--left]   (macOS: extend the desktop onto the card)\n"
             "       sudo pectin-amdgpu gfx-status | gfx-test [--fw DIR] [--chip NAME]\n"
             "       sudo pectin-amdgpu run-kernel FILE.paco [--check fill-buffer] [--fw DIR] [--chip NAME]\n"
+            "       sudo pectin-amdgpu gfx-init [--fw DIR] [--chip NAME]   (start the GPU, give the ring to the kernel)\n"
+            "       pectin-amdgpu client-run FILE.paco [--check fill-buffer]   (no sudo; after gfx-init)\n"
             "       pectin-amdgpu --rom FILE info\n"
             "options:\n"
             "  --connector N   connector index from 'info' (default: first with a monitor, else 0)\n"
@@ -1024,9 +1093,11 @@ int main(int argc, char **argv) {
     if (!command) usage();
     const std::string cmd = command;
     if (cmd != "info" && cmd != "modeset" && cmd != "pattern" && cmd != "off" && cmd != "play" &&
-        cmd != "desktop" && cmd != "gfx-status" && cmd != "gfx-test" && cmd != "run-kernel")
+        cmd != "desktop" && cmd != "gfx-status" && cmd != "gfx-test" && cmd != "run-kernel" && cmd != "gfx-init" &&
+        cmd != "client-run")
         usage();
-    if ((cmd == "play" || cmd == "run-kernel") != (video.path != nullptr)) usage();
+    if ((cmd == "play" || cmd == "run-kernel" || cmd == "client-run") != (video.path != nullptr)) usage();
+    if (cmd == "client-run") return client_run_kernel(video.path, check);
 
     Device dev;
     if (romPath) {
@@ -1045,6 +1116,17 @@ int main(int argc, char **argv) {
         if (!memsize || memsize == 0xffffffffu) die("the GPU is not posted; boot a kernel with AtomBIOS post support");
     }
 
+    if (cmd == "gfx-init") {
+        const pectin::amdgpu::Bus bus{&dev, card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId, dev.revision};
+        pectin::amdgpu::Handoff h{};
+        const int r = pectin::amdgpu::gfx_init(bus, fwDir, chip, directLoad, h);
+        atom::destroy(ctx);
+        if (r) return r;
+        hand_off(h);
+        printf("\n===== Results =====\nRESULT: the GPU is running and the kernel owns its ring. Without sudo, run:\n"
+               "  ./pectin-amdgpu client-run fill.paco\n");
+        return 0;
+    }
     if (cmd == "gfx-status" || cmd == "gfx-test" || cmd == "run-kernel") {
         const pectin::amdgpu::Bus bus{&dev, card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId, dev.revision};
         int r = 0;

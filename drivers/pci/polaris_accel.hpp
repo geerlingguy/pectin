@@ -1,0 +1,36 @@
+#pragma once
+/* PectinPolarisAccelerator: the kernel side of Metal compute on an AMD Polaris
+ * (GFX8) card behind PCIe1.
+ *
+ * pectin-amdgpu gfx-init (root, user space) loads the GPU firmware and starts
+ * the GFX ring in VRAM, then hands the ring to this service. From then on any
+ * process can open PectinPolarisUserClient, map the VRAM aperture and submit
+ * indirect buffers (IBs) it wrote there. The kernel owns the ring and the
+ * register BAR: apps never map registers. Bus mastering stays off, so the GPU
+ * can reach only its own VRAM, but any client can still hang the GPU.
+ *
+ * externalMethod selectors (scalars only):
+ *   0 INFO:    out[0] ring ready, [1] VRAM aperture bytes, [2] VRAM MiB,
+ *              [3] MC address of aperture offset 0, [4] client area offset,
+ *              [5] client area bytes, [6] last fence value
+ *   1 SUBMIT:  in[0] IB MC address, in[1] IB dwords -> out[0] fence value
+ *   2 WAIT:    in[0] fence value, in[1] timeout in microseconds -> out[0] last fence
+ *              (kIOReturnTimeout when not reached). Invalidates the HDP read
+ *              cache, so CPU reads of VRAM afterwards see what the GPU wrote.
+ *   3 HANDOFF: root only. in[0] ring aperture offset, [1] ring dwords (power of
+ *              two), [2] current write pointer, [3] fence aperture offset,
+ *              [4] last fence value, [5] MC address of aperture offset 0,
+ *              [6] client area offset, [7] client area bytes
+ * clientMemoryForType(0): the VRAM aperture, write-combined.
+ */
+
+#include "vma2_kpi.hpp"
+
+namespace pectin::pci::polaris {
+
+// Publishes the accelerator under `nub` (the GPU's PCIe1 nub). `vramCpu` and
+// `regsCpu` are CPU physical addresses of the VRAM aperture and register BAR.
+void publish(IOService *nub, uint64_t vramCpu, uint64_t vramBytes, uint64_t regsCpu, uint32_t regsBytes,
+             uint32_t vramMiB) noexcept;
+
+} // namespace pectin::pci::polaris

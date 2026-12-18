@@ -48,6 +48,7 @@ SOURCES = [
     "sdhci_bcm2712.cpp",
     "nvme_bcm2712.cpp",
     "pcie1_devices.cpp",
+    "polaris_accel.cpp",
     "atom_bios.cpp",
     "v3d71_hw.cpp",
     "v3d_service.cpp",
@@ -387,7 +388,7 @@ def main() -> None:
         "hdmi_audio_bcm2712.cpp", "hdmi_audio_iokit.cpp", "atom_bios.cpp",
         # Cold paths (boot, mode set, sensors, keystore) also use -Oz so the
         # AtomBIOS interpreter fits in the RX budget.
-        "pcie1_devices.cpp", "nvstore_ean.cpp", "smc_pi5.cpp", "hdmi_kms_bcm2712.cpp", "fan_rp1.cpp",
+        "pcie1_devices.cpp", "polaris_accel.cpp", "nvstore_ean.cpp", "smc_pi5.cpp", "hdmi_kms_bcm2712.cpp", "fan_rp1.cpp",
         "rtc_bcm2712.cpp",
     }
     size_opt_sources = {

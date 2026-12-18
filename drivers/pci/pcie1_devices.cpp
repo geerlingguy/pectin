@@ -1,5 +1,6 @@
 #include "pcie1_devices.hpp"
 #include "atom_bios.hpp"
+#include "polaris_accel.hpp"
 #include "pcie.hpp"
 #include "pcie_bars.hpp"
 #include "platform.hpp"
@@ -456,6 +457,18 @@ void probe_display(State *state, MmioRegion &rc, const Function &f, IOService *d
             post_amd(state, f, dev, regs, reinterpret_cast<const uint8_t *>(rom), length);
         else if (!post)
             klog("[pectin:pci] 01:00.%u ASIC_Init skipped (pectin_gpu_post=0)\n", f.fn);
+        // A posted card gets the compute service (pectin_polaris=0 leaves it out).
+        const uint32_t posted = gpu_rd(&regs, kConfigMemsize);
+        uint32_t accel = 1;
+        kpi_PE_parse_boot_argn("pectin_polaris", &accel, sizeof accel);
+        const platform::pcie::Bar *vram = nullptr;
+        for (unsigned i = 0; i < state->barCount; ++i) {
+            const auto &bar = state->bars[i];
+            if (bar.function == f.fn && bar.address && bar.prefetch && (!vram || bar.size > vram->size)) vram = &bar;
+        }
+        if (accel && vram && posted && posted != 0xffffffffu)
+            polaris::publish(dev, kWinCpu + (vram->address - kWinPci), vram->size,
+                             kWinCpu + (bar5->address - kWinPci), regs.size, posted);
     }
     if (rom) kpi_IOFreeData(rom, length);
 }
