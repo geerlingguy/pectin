@@ -1052,6 +1052,11 @@ bool bring_up(Gpu &g, Ring &ring, const char *fwDir, const char *chip, bool dire
         rlc_resume(g, nullptr);
     }
 
+    // Again after the RLC restart: run with them applied only before it, the
+    // GPU ran plain stores correctly but byte-masking atomics zeroed their
+    // neighbours and a large dispatch hung. This order passed every test.
+    printf("Applying Polaris11 golden registers again\n");
+    apply_golden_registers(g);
     // With per-VMID invalidation on (the reset value), SURFACE_SYNC and
     // ACQUIRE_MEM left the scalar caches holding what an earlier dispatch
     // read: a binding table the CPU rewrote kept its old contents on the CUs
