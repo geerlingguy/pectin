@@ -261,6 +261,11 @@ int pectin_pm_enable(const struct pectin_pm_host *host, int verbose) {
     r |= psm_set_performance_states(hwmgr);
     if (r) { printf("pm: thermal controller / performance state setup failed (%d)\n", r); return r; }
     g_adev.pm.dpm_enabled = true;
+    hwmgr->pm_en = true;
+    /* amdgpu's pp_late_init: leave the boot state for the performance
+     * state, which enables every engine and memory level in the SMC. */
+    r = hwmgr_handle_task(hwmgr, AMD_PP_TASK_COMPLETE_INIT, NULL);
+    if (r) { printf("pm: switching to the performance state failed (%d)\n", r); return r; }
     if (verbose) pectin_pm_dump(hwmgr);
     printf("pm: DPM enabled\n");
     return 0;

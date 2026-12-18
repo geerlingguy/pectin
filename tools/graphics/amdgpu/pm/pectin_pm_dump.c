@@ -56,4 +56,7 @@ void pectin_pm_dump(struct pp_hwmgr *hwmgr) {
     }
     printf("\n  temperature limit %u..%u C, VRConfig 0x%x, SystemFlags 0x%x\n", BE16(t->TemperatureLimitLow) / 256,
            BE16(t->TemperatureLimitHigh) / 256, BE32(t->VRConfig), BE32(t->SystemFlags));
+    if (data)
+        printf("  enabled levels: engine mask 0x%x, memory mask 0x%x\n", data->dpm_level_enable_mask.sclk_dpm_enable_mask,
+               data->dpm_level_enable_mask.mclk_dpm_enable_mask);
 }
