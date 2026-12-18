@@ -712,6 +712,7 @@ bool wait_rlc_serdes(const Gpu &g) {
 void rlc_resume(const Gpu &g, const Firmware *rlc) { // rlc == nullptr: the SMU loaded it
     g.mask(mmRLC_CNTL, RLC_CNTL__RLC_ENABLE_F32, 0);
     g.mask(mmCP_INT_CNTL_RING0, CP_INT_CNTL_RING0__IDLE_BITS, 0);
+    printf("  RLC stopped\n");
     if (!wait_rlc_serdes(g)) printf("  RLC serdes still busy after stop\n");
     g.mask(mmRLC_CGCG_CGLS_CTRL, RLC_CGCG_CGLS_CTRL__CGCG_EN | RLC_CGCG_CGLS_CTRL__CGLS_EN, 0);
     g.mask(mmRLC_CGCG_CGLS_CTRL_3D, 0x3, 0);
@@ -720,9 +721,11 @@ void rlc_resume(const Gpu &g, const Firmware *rlc) { // rlc == nullptr: the SMU 
     sleep_us(50);
     g.mask(mmGRBM_SOFT_RESET, GRBM_SOFT_RESET__SOFT_RESET_RLC, 0);
     sleep_us(50);
+    printf("  RLC reset\n");
     if (rlc) upload(g, *rlc, mmRLC_GPM_UCODE_ADDR, mmRLC_GPM_UCODE_DATA);
     g.mask(mmRLC_CNTL, 0, RLC_CNTL__RLC_ENABLE_F32);
     sleep_us(50);
+    printf("  RLC started\n");
 }
 
 void cp_gfx_halt(const Gpu &g, bool halt) {
@@ -1015,6 +1018,12 @@ bool bring_up(Gpu &g, Ring &ring, const char *fwDir, const char *chip, bool dire
     g.wr(mmCP_MEC_CNTL, CP_MEC_CNTL__ME1_HALT | CP_MEC_CNTL__ME2_HALT); // compute stays halted for now
     g.mask(mmRLC_CNTL, RLC_CNTL__RLC_ENABLE_F32, 0);
     soft_reset_cp(g);
+    // gfx_v8_0_hw_init applies the golden registers before touching the RLC.
+    // They include RLC_CGCG_CGLS_CTRL with coarse-grain clock gating off;
+    // on a cold card the VBIOS leaves it on (0x0001003f), and stopping the
+    // RLC with it on hung the Pi right after the SMU had loaded the microcode.
+    printf("Applying Polaris11 golden registers\n");
+    apply_golden_registers(g);
     if (direct) {
         printf("Loading RLC microcode and starting the RLC\n");
         rlc_resume(g, &rlc);
@@ -1043,8 +1052,6 @@ bool bring_up(Gpu &g, Ring &ring, const char *fwDir, const char *chip, bool dire
         rlc_resume(g, nullptr);
     }
 
-    printf("Applying Polaris11 golden registers\n");
-    apply_golden_registers(g);
     // With per-VMID invalidation on (the reset value), SURFACE_SYNC and
     // ACQUIRE_MEM left the scalar caches holding what an earlier dispatch
     // read: a binding table the CPU rewrote kept its old contents on the CUs
