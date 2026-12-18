@@ -10,6 +10,7 @@
 #   ops OP [ENV=VAL ...] test-backend-ops -b MTL0 -o OP: failures and the summary
 #   air                 polaris-metal-test --system with MFCS_DUMP_AIR: simdgroup lines of its kernels' AIR
 #   opsair OP NAME      test-backend-ops -o OP with MFCS_DUMP_AIR; allocas and their uses in kernels named *NAME*
+#   airgrep NAME        allocas, memcpy/memset and matrix loads/stores/phis in /tmp/pectin-air/NAME.ll
 #   llama-mm            patch ~/llama.cpp for GGML_METAL_SIMDGROUP_MM (once) and rebuild it
 # MODEL defaults to the Llama 3.2 1B Q8_0 file in ~/llama.cpp. Any argument of
 # the form NAME=VALUE is exported first (e.g. GGML_METAL_SIMDGROUP_MM=1).
@@ -90,6 +91,11 @@ opsair)
         done
         break
     done
+    ;;
+airgrep)
+    f=/tmp/pectin-air/$1.ll
+    echo "===== $f: $(wc -l < $f) lines ====="
+    grep -nE "alloca|llvm\.mem(cpy|set|move)|load <64|store <64|phi <64|load %\"struct.metal::simdgroup|store %\"struct.metal::simdgroup|select .*<64|insertelement <64|shufflevector <64" $f | head -60 | cut -c1-260
     ;;
 llama-mm)
     f=ggml/src/ggml-metal/ggml-metal-device.m
