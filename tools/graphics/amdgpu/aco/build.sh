@@ -47,6 +47,8 @@ if command -v xcrun >/dev/null; then
     CXX="$(xcrun -f clang++)"
     export SDKROOT="$SDK"
     ARCH=(-arch arm64 -mmacosx-version-min=15.0 -isysroot "$SDK")
+    # HAVE_TSERVER: addrlib's portable build. Without it, __APPLE__ selects
+    # headers from Apple's own AMD driver (addrExtDef.h) that Mesa doesn't ship.
     NATIVE="$ROOT/macos-arm64.native"
     cat > "$NATIVE" <<EOF
 [binaries]
@@ -56,8 +58,8 @@ objc = '$CC'
 ar = '$(xcrun -f ar)'
 pkg-config = '/usr/bin/false'
 [built-in options]
-c_args = ['-arch', 'arm64', '-mmacosx-version-min=15.0', '-isysroot', '$SDK', '-I$DEPS/compat/include']
-cpp_args = ['-arch', 'arm64', '-mmacosx-version-min=15.0', '-isysroot', '$SDK', '-I$DEPS/compat/include']
+c_args = ['-arch', 'arm64', '-mmacosx-version-min=15.0', '-isysroot', '$SDK', '-I$DEPS/compat/include', '-DHAVE_TSERVER']
+cpp_args = ['-arch', 'arm64', '-mmacosx-version-min=15.0', '-isysroot', '$SDK', '-I$DEPS/compat/include', '-DHAVE_TSERVER']
 c_link_args = ['-arch', 'arm64', '-mmacosx-version-min=15.0', '-isysroot', '$SDK']
 cpp_link_args = ['-arch', 'arm64', '-mmacosx-version-min=15.0', '-isysroot', '$SDK']
 objc_args = ['-arch', 'arm64', '-mmacosx-version-min=15.0', '-isysroot', '$SDK']
@@ -73,7 +75,9 @@ else
     COMPAT=()
 fi
 
-if [ ! -f "$BUILD/build.ninja" ] || [ "${1:-}" = "--reconfigure" ]; then
+# Reconfigure when the native file (compiler flags) changed since the last setup.
+config="$(cat "${NATIVE:-/dev/null}" 2>/dev/null; echo "$revision")"
+if [ ! -f "$BUILD/build.ninja" ] || [ "${1:-}" = "--reconfigure" ] || [ "$(cat "$BUILD/.pectin-config" 2>/dev/null)" != "$config" ]; then
     rm -rf "$BUILD"
     meson setup "$BUILD" "$MESA" "${NATIVE_ARGS[@]}" --wrap-mode=nodownload \
         -Dbuildtype=debugoptimized -Db_ndebug=true -Damd-compiler=true -Damd-use-llvm=false \
@@ -82,6 +86,7 @@ if [ ! -f "$BUILD/build.ninja" ] || [ "${1:-}" = "--reconfigure" ]; then
         -Dvulkan-layers= -Dtools= -Dzstd=disabled -Dexpat=enabled -Dxmlconfig=disabled \
         -Dlibunwind=disabled -Dlmsensors=disabled -Dvalgrind=disabled -Dbuild-tests=false \
         -Dvideo-codecs= -Dperfetto=false
+    printf '%s' "$config" > "$BUILD/.pectin-config"
 fi
 LIBS=(
     src/amd/compiler/libaco.a
