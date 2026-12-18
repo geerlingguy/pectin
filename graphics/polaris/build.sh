@@ -85,11 +85,15 @@ MESA_LIBS=($(cat "$PROJECT/build/pectin-aco/mesa.libs"))
 LLVM_LIBS=($("$LLVM_CONFIG" --link-static --libs core bitreader ipo instcombine scalaropts transformutils analysis target))
 # _MTLDevice is Metal's private device base class: not in the SDK's stubs,
 # so it is looked up when the bundle loads into a process that has Metal.
+# Only the device class is exported. Metal loads PectinMetal into the same
+# process, with its own static LLVM and Mesa: exported weak C++ definitions
+# would be coalesced across the two bundles by dyld.
 "$LD64_LLD" -arch arm64 -platform_version macos 15.0 15.0 -fixup_chains -bundle -syslibroot "$SDK" \
     "$OUT/device.o" "$PACO" "${MESA_LIBS[@]}" "$OUT/zstd_stubs.o" -L"$("$LLVM_CONFIG" --libdir)" "${LLVM_LIBS[@]}" \
     -framework Foundation -framework Metal -framework IOKit -framework CoreFoundation \
     -lc++ -lz -lexpat -lSystem "$RT" \
     -U '_OBJC_CLASS_$__MTLDevice' -U '_OBJC_METACLASS_$__MTLDevice' \
+    -exported_symbol '_OBJC_CLASS_$_PectinPolarisDevice' -exported_symbol '_OBJC_METACLASS_$_PectinPolarisDevice' \
     -o "$OUT/PectinPolaris.arm64"
 xcrun clang++ -std=c++20 -Wall -Wextra -Werror "$PROJECT/graphics/metal/packaging/slice.cpp" -o "$OUT/prepare-slice"
 "$OUT/prepare-slice" "$OUT/PectinPolaris.arm64" "$OUT/PectinPolaris.arm64e"

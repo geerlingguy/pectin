@@ -13,6 +13,10 @@
 #include <mach/mach_time.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <signal.h>
+#include <unistd.h>
 
 static int failures = 0;
 
@@ -90,7 +94,38 @@ static NSString *const kComputeSource = @
     "    t.write(float4(1), p);\n"
     "}\n";
 
+/* A crash prints its stack (image and offset; symbolize the bundle's frames
+ * with atos -o build/polaris-metal/PectinPolaris.arm64 -l 0) rather than
+ * dying silently over ssh. */
+static void on_crash(int sig, siginfo_t *info, void *ctx) {
+    (void)ctx;
+    char line[160];
+    int n = snprintf(line, sizeof line, "\n*** signal %d at address %p; stack:\n", sig, info->si_addr);
+    write(2, line, (size_t)n);
+    void *frames[48];
+    const int count = backtrace(frames, 48);
+    for (int i = 0; i < count; ++i) {
+        Dl_info d;
+        if (dladdr(frames[i], &d) && d.dli_fname) {
+            const char *base = strrchr(d.dli_fname, '/');
+            n = snprintf(line, sizeof line, "frame %2d %s 0x%lx %s\n", i, base ? base + 1 : d.dli_fname,
+                         (unsigned long)((uintptr_t)frames[i] - (uintptr_t)d.dli_fbase), d.dli_sname ? d.dli_sname : "");
+        } else {
+            n = snprintf(line, sizeof line, "frame %2d %p\n", i, frames[i]);
+        }
+        write(2, line, (size_t)n);
+    }
+    _exit(128 + sig);
+}
+
 int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    struct sigaction sa = {0};
+    sa.sa_sigaction = on_crash;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+    sigaction(SIGILL, &sa, NULL);
     @autoreleasepool {
         id<MTLDevice> dev = nil;
         if (argc > 1 && !strcmp(argv[1], "--system")) {
