@@ -21,9 +21,12 @@
  *              two), [2] current write pointer, [3] fence aperture offset,
  *              [4] last fence value, [5] MC address of aperture offset 0,
  *              [6] client area offset, [7] client area bytes
- *   4 ALLOC:   in[0] bytes -> out[0] aperture offset of a block of the client
- *              area (64 KiB granules), the client's until FREE or it closes
- *   5 FREE:    in[0] aperture offset ALLOC returned
+ *   4 ALLOC:   in[0] bytes, optional in[1] flags -> out[0] VRAM offset of a
+ *              block (64 KiB granules), the client's until FREE or it closes.
+ *              Without flags the block is in the client area (CPU-visible
+ *              through the aperture); flag 1 puts it in the VRAM above the
+ *              aperture, up to 16 MiB below the top: GPU-only memory
+ *   5 FREE:    in[0] VRAM offset ALLOC returned
  * A new HANDOFF forgets all allocations.
  * clientMemoryForType(0): the VRAM aperture, write-combined.
  */

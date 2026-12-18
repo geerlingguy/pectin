@@ -35,6 +35,12 @@ threadgroup count times the threadgroup size, also for `dispatchThreads:`.
   uses a buffer, the copy goes to VRAM with aligned stores if its hash changed
   since the two last matched. After the GPU writes a range, that range is read
   back. Stage 5 (GART, system-memory buffers) removes the copies.
+- **All of VRAM, not just the aperture.** The CPU sees only the first
+  256 MiB of VRAM through the BAR. Private buffers, host-backed buffers over
+  32 MiB and read-only client memory (a mmap'd model file) live in the VRAM
+  above it (the kernel's ALLOC with flag 1, up to 16 MiB below the top). Host
+  copies of those move through an 8 MiB staging area in the aperture, one GPU
+  copy per chunk. `recommendedMaxWorkingSetSize` counts both.
 - **Pipelines compile per threadgroup size.** `paco_compile`
   (tools/graphics/amdgpu/aco, linked in as `libpaco.a` with Mesa and a static
   LLVM) turns the function's AIR into gfx803 code through air2nir, NIR and

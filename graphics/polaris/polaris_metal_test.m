@@ -16,6 +16,7 @@
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 static int failures = 0;
@@ -527,6 +528,95 @@ int main(int argc, char **argv) {
                     const double s = now_s() - t;
                     printf("  vadd of 8M floats in VRAM: %.2f ms (%.1f GB/s of loads and stores)\n", s * 1e3,
                            3.0 * 4 * big / s / 1e9);
+                }
+            }
+            printf("VRAM beyond the CPU's 256 MiB aperture (%llu MiB in all):\n",
+                   (unsigned long long)(dev.recommendedMaxWorkingSetSize >> 20));
+            @autoreleasepool {
+                /* 1 GiB of private buffers: more than the aperture holds */
+                const NSUInteger quarter = 256u << 20, len = 40u << 20, at = (200u << 20) + 3;
+                NSMutableArray<id<MTLBuffer>> *huge = [NSMutableArray array];
+                for (int i = 0; i < 4; ++i) {
+                    id<MTLBuffer> h = [dev newBufferWithLength:quarter options:MTLResourceStorageModePrivate];
+                    if (h) [huge addObject:h];
+                }
+                check(huge.count == 4, [NSString stringWithFormat:@"allocate 4 private buffers of 256 MiB (got %lu)",
+                                                                  (unsigned long)huge.count]);
+                uint8_t *pat = malloc(len);
+                for (NSUInteger i = 0; i < len; ++i) pat[i] = pattern(i * 13 + 5);
+                t = now_s();
+                id<MTLBuffer> src = [dev newBufferWithBytes:pat length:len options:MTLResourceStorageModePrivate];
+                const double upS = now_s() - t;
+                id<MTLBuffer> out = [dev newBufferWithLength:len options:MTLResourceStorageModeShared];
+                if (huge.count == 4 && src && out) {
+                    memset(out.contents, 0, len);
+                    t = now_s();
+                    const BOOL ran = run(q, ^(id<MTLBlitCommandEncoder> e) {
+                        [e fillBuffer:huge[3] range:NSMakeRange(0, quarter) value:0x6b];
+                        [e copyFromBuffer:src sourceOffset:0 toBuffer:huge[3] destinationOffset:at size:len];
+                        [e copyFromBuffer:huge[3] sourceOffset:at toBuffer:out destinationOffset:0 size:len];
+                    });
+                    const double rtS = now_s() - t;
+                    check(ran && !memcmp(out.contents, pat, len),
+                          [NSString stringWithFormat:@"40 MiB uploaded to a private buffer, copied to an odd offset "
+                                                     @"200 MiB into the 4th 256 MiB buffer and back to a shared buffer "
+                                                     @"(upload %.0f MB/s, fill + copies + readback %.0f ms)",
+                                                     len / upS / 1e6, rtS * 1e3]);
+                } else {
+                    check(NO, @"allocate the 40 MiB buffers");
+                }
+                free(pat);
+                /* read-only client memory, as llama.cpp's mmap'd model file */
+                const NSUInteger roLen = 20u << 20;
+                uint8_t *ro = mmap(NULL, roLen, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+                if (ro != MAP_FAILED) {
+                    for (NSUInteger i = 0; i < roLen; ++i) ro[i] = pattern(i * 3 + 1);
+                    mprotect(ro, roLen, PROT_READ);
+                    id<MTLBuffer> rb = [dev newBufferWithBytesNoCopy:ro length:roLen options:MTLResourceStorageModeShared
+                                                         deallocator:nil];
+                    id<MTLBuffer> back = [dev newBufferWithLength:roLen options:MTLResourceStorageModeShared];
+                    memset(back.contents, 0, roLen);
+                    const BOOL ran = rb && back && huge.count == 4 && run(q, ^(id<MTLBlitCommandEncoder> e) {
+                        [e copyFromBuffer:rb sourceOffset:0 toBuffer:huge[1] destinationOffset:4096 size:roLen];
+                        [e copyFromBuffer:huge[1] sourceOffset:4096 toBuffer:back destinationOffset:0 size:roLen];
+                    });
+                    check(ran && !memcmp(back.contents, ro, roLen),
+                          @"read-only newBufferWithBytesNoCopy: memory (20 MiB) through a private buffer and back");
+                    rb = nil;
+                    back = nil;
+                    munmap(ro, roLen);
+                }
+            }
+            if (pso[@"vadd"]) {
+                /* shared buffers larger than 32 MiB live above the aperture too */
+                const uint32_t m = 12u << 20; /* 48 MiB per buffer */
+                id<MTLBuffer> a2 = [dev newBufferWithLength:m * 4 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> b2 = [dev newBufferWithLength:m * 4 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> c2 = [dev newBufferWithLength:m * 4 options:MTLResourceStorageModeShared];
+                if (a2 && b2 && c2) {
+                    float *x = a2.contents, *y = b2.contents, *z = c2.contents;
+                    for (uint32_t i = 0; i < m; ++i) {
+                        x[i] = (float)(i & 0xffff);
+                        y[i] = (float)(i >> 16);
+                        z[i] = -1.0f;
+                    }
+                    t = now_s();
+                    const BOOL ran = run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+                        [e setComputePipelineState:pso[@"vadd"]];
+                        [e setBuffer:a2 offset:0 atIndex:0];
+                        [e setBuffer:b2 offset:0 atIndex:1];
+                        [e setBuffer:c2 offset:0 atIndex:2];
+                        [e setBytes:&m length:4 atIndex:3];
+                        [e dispatchThreads:MTLSizeMake(m, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    });
+                    const double s = now_s() - t;
+                    NSUInteger wrong = 0;
+                    for (uint32_t i = 0; i < m; ++i) wrong += z[i] != x[i] + y[i];
+                    check(ran && !wrong, [NSString stringWithFormat:@"vadd on three 48 MiB shared buffers, uploaded "
+                                                                    @"and read back through staging (%lu wrong, %.0f ms)",
+                                                                    (unsigned long)wrong, s * 1e3]);
+                } else {
+                    check(NO, @"allocate three 48 MiB shared buffers");
                 }
             }
             id<MTLFunction> tex = [lib newFunctionWithName:@"uses_texture"];

@@ -158,14 +158,24 @@ enum {
 /* ------------------------------------------------------------------------- */
 enum {
     /* Each process's own block of the client area (selector 4 ALLOC):
-     * indirect buffer, the built-in kernels, then the scratch arena that
-     * binding tables and setBytes: data of a batch are placed in. */
+     * indirect buffer, the built-in kernels, the scratch arena that binding
+     * tables and setBytes: data of a batch are placed in, then the staging
+     * area that host copies of buffers in GPU-only VRAM pass through. */
     kIbOffset = 0,
     kIbBytes = 64u << 10,
     kCodeOffset = 64u << 10,
     kArenaOffset = 128u << 10,
     kArenaBytes = 1u << 20,
-    kPrivateBytes = kArenaOffset + kArenaBytes,
+    kStageOffset = kArenaOffset + kArenaBytes,
+    kStageBytes = 8u << 20,
+    kPrivateBytes = kStageOffset + kStageBytes,
+    /* VRAM above the CPU's aperture that the kernel hands out (ALLOC flag 1):
+     * all of it but the top 16 MiB (drivers/pci/polaris_accel.cpp) */
+    kTopReserve = 16u << 20,
+    /* Host-backed buffers up to this size go in the aperture when there is
+     * room (the CPU copies them directly); larger ones, and read-only client
+     * memory (a mmap'd model file), go above it and pass through staging. */
+    kDirectMaxBytes = 32u << 20,
     kInlineBytes = 4096, /* Metal's limit for setBytes:length:atIndex: */
     kAlign = 4096,
 };
@@ -182,6 +192,8 @@ static struct {
     volatile uint8_t *vram;   /* aperture mapping */
     uint64_t apertureBytes;
     uint64_t vramBytes, fbMc, clientOffset, clientBytes;
+    uint64_t vramTotal;       /* all VRAM; vramBytes is the aperture's share */
+    uint64_t highBytes;       /* GPU-only VRAM above the aperture, 0 with an older kernel */
     uint64_t priv;            /* this process's block: IB, code, arena */
     char model[64];           /* the accelerator's model property */
     os_unfair_lock heapLock;  /* allocated */
@@ -288,15 +300,34 @@ static void vram_read_any(void *dst, uint64_t offset, uint64_t n) {
 /* --- VRAM: the kernel allocates (PectinPolarisAccelerator ALLOC/FREE), so
  * processes using the GPU at once get separate ranges; a process's blocks
  * are freed when it exits. --- */
-static int heap_alloc(uint64_t size, uint64_t *offset) {
+static int heap_alloc_in(uint64_t size, int high, uint64_t *offset) {
+    const uint64_t in[2] = {size, high ? 1u : 0u};
     uint64_t out = 0;
     uint32_t n = 1;
-    if (IOConnectCallScalarMethod(gPol.conn, 4, &size, 1, &out, &n) != KERN_SUCCESS) return 0;
+    if (IOConnectCallScalarMethod(gPol.conn, 4, in, 2, &out, &n) != KERN_SUCCESS) return 0;
     *offset = out;
     os_unfair_lock_lock(&gPol.heapLock);
     gPol.allocated += size;
     os_unfair_lock_unlock(&gPol.heapLock);
     return 1;
+}
+/* CPU-visible VRAM (in the aperture) */
+static int heap_alloc(uint64_t size, uint64_t *offset) { return heap_alloc_in(size, 0, offset); }
+/* Anywhere, the preferred kind first; *high says which it got. */
+static int heap_alloc_any(uint64_t size, int preferHigh, uint64_t *offset, int *high) {
+    if (preferHigh && gPol.highBytes && heap_alloc_in(size, 1, offset)) {
+        *high = 1;
+        return 1;
+    }
+    if (heap_alloc_in(size, 0, offset)) {
+        *high = 0;
+        return 1;
+    }
+    if (!preferHigh && gPol.highBytes && heap_alloc_in(size, 1, offset)) {
+        *high = 1;
+        return 1;
+    }
+    return 0;
 }
 static void heap_free(uint64_t offset, uint64_t size) {
     IOConnectCallScalarMethod(gPol.conn, 5, &offset, 1, NULL, NULL);
@@ -347,15 +378,15 @@ static void ib_sh_regs(uint32_t reg, const uint32_t *v, uint32_t count) {
 /* PECTIN_POLARIS_STATS: where a process's GPU time went, printed at exit */
 static struct {
     double prepare, record, gpu, finish;
-    uint64_t commits, submits, dispatches, uploaded;
+    uint64_t commits, submits, dispatches, uploaded, staged;
 } gStats;
 static void print_stats(void) {
     fprintf(stderr,
-            "[PectinPolaris] %llu commits, %llu submissions, %llu dispatches; upload %.1f ms (%.1f MiB), "
-            "record %.1f ms, GPU wait %.1f ms, readback %.1f ms\n",
+            "[PectinPolaris] %llu commits, %llu submissions, %llu dispatches; upload %.1f ms (%.1f MiB, %.1f MiB "
+            "of it staged), record %.1f ms, GPU wait %.1f ms, readback %.1f ms\n",
             (unsigned long long)gStats.commits, (unsigned long long)gStats.submits,
             (unsigned long long)gStats.dispatches, gStats.prepare * 1e3, gStats.uploaded / 1048576.0,
-            gStats.record * 1e3, gStats.gpu * 1e3, gStats.finish * 1e3);
+            gStats.staged / 1048576.0, gStats.record * 1e3, gStats.gpu * 1e3, gStats.finish * 1e3);
 }
 static double now_s(void) {
     struct timespec ts;
@@ -454,6 +485,56 @@ static void batch_dispatch(uint64_t codeOffset, const struct paco_header *h, con
     ib_emit(1u << 0 | (partial[0] | partial[1] | partial[2] ? 1u << 1 : 0) | 1u << 2);
 }
 
+/* Adds a GPU copy of length bytes from VRAM offset src to dst (any
+ * alignment); dstEnd and srcEnd bound the buffers they are in. */
+static int batch_copy(uint64_t dst, uint64_t dstEnd, uint64_t src, uint64_t srcEnd, uint64_t length) {
+    static const uint32_t kFull[3] = {0, 0, 0};
+    if (!batch_reserve(arena_need(PACO_TABLE_SLOTS * PACO_TABLE_ENTRY_BYTES) + arena_need(32))) return 0;
+    PolarisBinding table[PACO_TABLE_SLOTS];
+    memset(table, 0, sizeof table);
+    const uint64_t dw = dst & ~3ull, sw = src & ~3ull;
+    const uint32_t threadsPerRow = (uint32_t)(((dst & 3) + length + 3) / 4), local = gPol.copy.h.local[0];
+    const uint32_t params[8] = {(uint32_t)(dst & 3), (uint32_t)(src & 3), (uint32_t)length, 1, 0, 0, threadsPerRow, 0};
+    table[0] = (PolarisBinding){vram_mc(dw), (uint32_t)(dstEnd - dw)};
+    table[1] = (PolarisBinding){vram_mc(sw), (uint32_t)(srcEnd - sw)};
+    table[2] = (PolarisBinding){arena_put(params, sizeof params), sizeof params};
+    const uint32_t groups[3] = {(threadsPerRow + local - 1) / local, 1, 1};
+    batch_dispatch(gPol.copy.codeOffset, &gPol.copy.h, table, groups, kFull);
+    return 1;
+}
+
+/* --- staging: buffers above the aperture (GPU-only VRAM) are filled and
+ * read through this process's staging area, one GPU copy per chunk. Hold
+ * gpuLock, outside a batch. --- */
+static int stage_upload(uint64_t dst, const void *src, uint64_t n) {
+    const uint64_t stage = gPol.priv + kStageOffset;
+    if (!batch_flush()) return 0;
+    for (uint64_t done = 0; done < n;) {
+        const uint64_t len = n - done < kStageBytes ? n - done : kStageBytes;
+        vram_write_any(stage, (const uint8_t *)src + done, len);
+        vram_barrier();
+        if (!batch_copy(dst + done, dst + done + ((len + 7) & ~7ull), stage, stage + kStageBytes, len) ||
+            !batch_flush())
+            return 0;
+        done += len;
+    }
+    gStats.staged += n;
+    return 1;
+}
+static int stage_download(void *dst, uint64_t src, uint64_t n) {
+    const uint64_t stage = gPol.priv + kStageOffset;
+    if (!batch_flush()) return 0;
+    for (uint64_t done = 0; done < n;) {
+        const uint64_t len = n - done < kStageBytes ? n - done : kStageBytes;
+        if (!batch_copy(stage, stage + kStageBytes, src + done, src + done + ((len + 7) & ~7ull), len) ||
+            !batch_flush())
+            return 0;
+        vram_read_any((uint8_t *)dst + done, stage, len);
+        done += len;
+    }
+    return 1;
+}
+
 static int load_kernel(PolarisKernel *k, const uint32_t *file, size_t words, uint64_t *codeOffset) {
     if (words * 4 < sizeof(struct paco_header)) return 0;
     memcpy(&k->h, file, sizeof k->h);
@@ -492,6 +573,14 @@ static int polaris_open(io_service_t service) {
     gPol.fbMc = info[3];
     gPol.clientOffset = info[4];
     gPol.clientBytes = info[5];
+    gPol.vramTotal = info[2] << 20;
+    /* GPU-only VRAM above the aperture, if this kernel hands it out (an
+     * older one ignores the flag and returns an aperture block) */
+    uint64_t probe = 0;
+    if (gPol.vramTotal > gPol.vramBytes + kTopReserve && heap_alloc_in(1u << 16, 1, &probe)) {
+        if (probe >= gPol.vramBytes) gPol.highBytes = gPol.vramTotal - kTopReserve - gPol.vramBytes;
+        heap_free(probe, 1u << 16);
+    }
     if (!heap_alloc(kPrivateBytes, &gPol.priv)) {
         fprintf(stderr, "PectinPolaris: no VRAM for the command area (a kernel without ALLOC, or VRAM is full)\n");
         IOServiceClose(gPol.conn);
@@ -516,9 +605,11 @@ static int polaris_open(io_service_t service) {
     gPol.ready = 1;
     polaris_trace_crashes();
     if (getenv("PECTIN_POLARIS_STATS")) atexit(print_stats);
-    polaris_log("opened: VRAM %llu MiB, client area %llu MiB at aperture offset 0x%llx",
-                (unsigned long long)(gPol.vramBytes >> 20), (unsigned long long)(gPol.clientBytes >> 20),
-                (unsigned long long)gPol.clientOffset);
+    polaris_log("opened: VRAM %llu MiB (aperture %llu MiB), client area %llu MiB at aperture offset 0x%llx, "
+                "%llu MiB GPU-only above the aperture",
+                (unsigned long long)(gPol.vramTotal >> 20), (unsigned long long)(gPol.vramBytes >> 20),
+                (unsigned long long)(gPol.clientBytes >> 20), (unsigned long long)gPol.clientOffset,
+                (unsigned long long)(gPol.highBytes >> 20));
     return 1;
 }
 
@@ -536,7 +627,8 @@ static int polaris_open(io_service_t service) {
     id _deallocator;     /* newBufferWithBytesNoCopy: _host is the client's; this block (or nil) frees it */
     BOOL _clientHost;    /* newBufferWithBytesNoCopy: _host is the client's, never freed here */
     BOOL _readOnlyHost;  /* ...and mapped read-only (a mmap'd file): it can't change, so no rehashing */
-    uint64_t _length, _allocLength, _offset; /* aperture offset */
+    uint64_t _length, _allocLength, _offset; /* VRAM offset */
+    BOOL _high;          /* above the aperture: the CPU reaches it only through staging */
     NSUInteger _options;
     uint64_t _syncedHash; /* hash of the host copy when it last matched VRAM */
     BOOL _synced;
@@ -594,8 +686,15 @@ static int polaris_open(io_service_t service) {
     if (_synced && _readOnlyHost) return;
     const uint64_t h = hash_bytes(_host, _hostBytes);
     if (_synced && h == _syncedHash) return;
-    vram_write_any(_offset, _host, _hostBytes);
-    vram_barrier();
+    if (_high) {
+        if (!stage_upload(_offset, _host, _hostBytes)) {
+            polaris_log("staged upload of %llu bytes failed", (unsigned long long)_hostBytes);
+            return;
+        }
+    } else {
+        vram_write_any(_offset, _host, _hostBytes);
+        vram_barrier();
+    }
     gStats.uploaded += _hostBytes;
     _syncedHash = h;
     _synced = YES;
@@ -625,7 +724,15 @@ static int polaris_open(io_service_t service) {
     end = (end + 7) & ~7ull;
     if (end > _hostBytes) end = _hostBytes;
     if (end <= start) return;
-    vram_read_any(_host + start, _offset + start, end - start);
+    if (_high) {
+        if (!stage_download(_host + start, _offset + start, end - start)) {
+            polaris_log("staged readback of %llu bytes failed", (unsigned long long)(end - start));
+            _synced = NO;
+            return;
+        }
+    } else {
+        vram_read_any(_host + start, _offset + start, end - start);
+    }
     _syncedHash = hash_bytes(_host, _hostBytes);
     _synced = YES;
 }
@@ -653,16 +760,20 @@ static BOOL host_range_writable(const void *p, uint64_t n) {
     return NO;
 }
 
-static PectinPolarisBuffer *new_buffer(id device, NSUInteger length, NSUInteger options) {
+/* preferHigh: GPU-only VRAM above the aperture first (private buffers, big
+ * or read-only host-backed ones), else the aperture first. */
+static PectinPolarisBuffer *new_buffer(id device, NSUInteger length, NSUInteger options, int preferHigh) {
     if (!length || !gPol.ready) return nil;
     const uint64_t alloc = ((uint64_t)length + kAlign - 1) & ~(uint64_t)(kAlign - 1);
     uint64_t offset = 0;
-    if (!heap_alloc(alloc, &offset)) return nil;
+    int high = 0;
+    if (!heap_alloc_any(alloc, preferHigh, &offset, &high)) return nil;
     PectinPolarisBuffer *b = [[PectinPolarisBuffer alloc] init];
     b->_device = [device retain];
     b->_length = length;
     b->_allocLength = alloc;
     b->_offset = offset;
+    b->_high = (BOOL)high;
     b->_options = options;
     const NSUInteger mode = (options >> MTLResourceStorageModeShift) & 0xf;
     if (mode != MTLStorageModePrivate) {
@@ -1150,16 +1261,9 @@ static int record_op(const PolarisOp *op) {
         table[1] = (PolarisBinding){arena_put(params, sizeof params), sizeof params};
         const uint32_t groups[3] = {(uint32_t)((threads + local - 1) / local), 1, 1};
         batch_dispatch(gPol.fill.codeOffset, &gPol.fill.h, table, groups, kFull);
-    } else {
-        const uint64_t d = op->dst->_offset + op->dstOffset, s = op->src->_offset + op->srcOffset;
-        const uint64_t dw = d & ~3ull, sw = s & ~3ull;
-        const uint32_t threadsPerRow = (uint32_t)(((d & 3) + op->length + 3) / 4), local = gPol.copy.h.local[0];
-        const uint32_t params[8] = {(uint32_t)(d & 3), (uint32_t)(s & 3), (uint32_t)op->length, 1, 0, 0, threadsPerRow, 0};
-        table[0] = (PolarisBinding){vram_mc(dw), (uint32_t)(op->dst->_allocLength - (dw - op->dst->_offset))};
-        table[1] = (PolarisBinding){vram_mc(sw), (uint32_t)(op->src->_allocLength - (sw - op->src->_offset))};
-        table[2] = (PolarisBinding){arena_put(params, sizeof params), sizeof params};
-        const uint32_t groups[3] = {(threadsPerRow + local - 1) / local, 1, 1};
-        batch_dispatch(gPol.copy.codeOffset, &gPol.copy.h, table, groups, kFull);
+    } else if (!batch_copy(op->dst->_offset + op->dstOffset, op->dst->_offset + op->dst->_allocLength,
+                           op->src->_offset + op->srcOffset, op->src->_offset + op->src->_allocLength, op->length)) {
+        return 0;
     }
     [op->dst willWriteFrom:op->dstOffset to:op->dstOffset + op->length];
     return 1;
@@ -1445,10 +1549,13 @@ POLARIS_FORWARDING("MTLCompiler")
 - (uint64_t)peerGroupID { return 0; }
 - (uint32_t)peerCount { return 0; }
 - (uint32_t)peerIndex { return 0; }
-- (uint64_t)recommendedMaxWorkingSetSize { return gPol.clientBytes - kPrivateBytes; }
-- (uint64_t)dedicatedMemorySize { return gPol.vramBytes; }
+- (uint64_t)recommendedMaxWorkingSetSize { return gPol.highBytes + gPol.clientBytes - kPrivateBytes; }
+- (uint64_t)dedicatedMemorySize { return gPol.vramTotal; }
 - (NSUInteger)currentAllocatedSize { return (NSUInteger)gPol.allocated; }
-- (NSUInteger)maxBufferLength { return (NSUInteger)(gPol.clientBytes - kPrivateBytes); }
+- (NSUInteger)maxBufferLength {
+    const uint64_t direct = gPol.clientBytes - kPrivateBytes;
+    return (NSUInteger)(gPol.highBytes > direct ? gPol.highBytes : direct);
+}
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 1024); }
 - (NSUInteger)maxThreadgroupMemoryLength { return kMaxLds; }
 - (BOOL)supportsFamily:(MTLGPUFamily)family { return family == MTLGPUFamilyCommon1; }
@@ -1532,8 +1639,11 @@ POLARIS_FORWARDING("MTLCompiler")
     return q;
 }
 - (id)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)n { (void)n; return [self newCommandQueue]; }
+static int is_private(NSUInteger options) {
+    return ((options >> MTLResourceStorageModeShift) & 0xf) == MTLStorageModePrivate;
+}
 - (id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
-    return new_buffer(self, length, options);
+    return new_buffer(self, length, options, is_private(options) || length > kDirectMaxBytes);
 }
 /* The client's memory is the buffer's contents, so it is uploaded before
  * and read back after the GPU uses it, like any host copy. */
@@ -1541,21 +1651,30 @@ POLARIS_FORWARDING("MTLCompiler")
                    deallocator:(id)deallocator {
     const NSUInteger mode = (options >> MTLResourceStorageModeShift) & 0xf;
     if (!ptr || mode == MTLStorageModePrivate) return nil;
-    PectinPolarisBuffer *b = new_buffer(self, length, MTLResourceStorageModePrivate);
+    const BOOL readOnly = !host_range_writable(ptr, length);
+    PectinPolarisBuffer *b = new_buffer(self, length, MTLResourceStorageModePrivate, readOnly || length > kDirectMaxBytes);
     if (!b) return nil;
     b->_options = options;
     b->_host = ptr;
     b->_hostBytes = length;
     b->_clientHost = YES;
-    b->_readOnlyHost = !host_range_writable(ptr, length);
+    b->_readOnlyHost = readOnly;
     b->_deallocator = [deallocator copy];
     return b;
 }
 - (id)newBufferWithBytes:(const void *)ptr length:(NSUInteger)length options:(MTLResourceOptions)options {
-    PectinPolarisBuffer *b = new_buffer(self, length, options);
+    PectinPolarisBuffer *b = new_buffer(self, length, options, is_private(options) || length > kDirectMaxBytes);
     if (!b) return nil;
     if (b->_host) {
         memcpy(b->_host, ptr, length);
+    } else if (b->_high) {
+        os_unfair_lock_lock(&gPol.gpuLock);
+        const int ok = stage_upload(b->_offset, ptr, length);
+        os_unfair_lock_unlock(&gPol.gpuLock);
+        if (!ok) {
+            [b release];
+            return nil;
+        }
     } else {
         /* private: straight to VRAM through a padded copy */
         uint8_t *tmp = calloc(1, b->_allocLength);

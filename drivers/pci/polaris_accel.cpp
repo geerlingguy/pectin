@@ -63,14 +63,22 @@ void client_dtor_d0(void *self) {
     client_dtor_d1(self);
     kpi_IOFreeData(self, kClientBytes);
 }
-// First fit in the client area; 64 KiB granules.
-IOReturn alloc(Accel *a, const void *client, uint64_t bytes, uint64_t *offset) {
+// VRAM the VBIOS may keep for itself at the top (ATOM firmware scratch).
+constexpr uint64_t kTopReserve = 16u << 20;
+// First fit in the client area, or with `high` in the VRAM above the CPU's
+// aperture (GPU-only); 64 KiB granules.
+IOReturn alloc(Accel *a, const void *client, uint64_t bytes, bool high, uint64_t *offset) {
     const uint64_t size = (bytes + 0xffff) & ~uint64_t(0xffff);
-    if (!bytes || size > a->clientBytes || a->blockCount == kMaxBlocks) return kIOReturnNoMemory;
-    uint64_t at = a->clientOffset;
+    const uint64_t vramEnd = uint64_t(a->vramMiB) << 20;
+    const uint64_t lo = high ? a->vramBytes : a->clientOffset;
+    const uint64_t hi = high ? (vramEnd > lo + kTopReserve ? vramEnd - kTopReserve : lo) : lo + a->clientBytes;
+    if (!bytes || size > hi - lo || a->blockCount == kMaxBlocks) return kIOReturnNoMemory;
+    uint64_t at = lo;
     unsigned i = 0;
-    for (; i < a->blockCount && a->blocks[i].offset - at < size; ++i) at = a->blocks[i].offset + a->blocks[i].size;
-    if (i == a->blockCount && a->clientOffset + a->clientBytes - at < size) return kIOReturnNoMemory;
+    while (i < a->blockCount && a->blocks[i].offset < lo) ++i;
+    for (; i < a->blockCount && a->blocks[i].offset < hi && a->blocks[i].offset - at < size; ++i)
+        at = a->blocks[i].offset + a->blocks[i].size;
+    if (hi - at < size) return kIOReturnNoMemory;
     for (unsigned j = a->blockCount++; j > i; --j) a->blocks[j] = a->blocks[j - 1];
     a->blocks[i] = {at, size, client};
     *offset = at;
@@ -187,7 +195,7 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
     } else if (selector == 1) {
         r = submit(a, in[0], in[1], out);
     } else if (selector == 4) {
-        r = alloc(a, self, in[0], out);
+        r = alloc(a, self, in[0], args->scalarInputCount > 1 && (in[1] & 1), out);
     } else if (selector == 5) {
         release(a, self, in[0], false);
     } else {
