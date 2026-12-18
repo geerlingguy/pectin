@@ -111,6 +111,170 @@ lower_buffers(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/*
+ * Metal SIMD-groups are 32 threads wide, and Metal code is written for that
+ * (llama.cpp's kernels hard-code it). GCN runs 64-lane waves, so each wave
+ * holds two SIMD-groups: lane l of a wave is lane l % 32 of SIMD-group
+ * l / 32. Threadgroups are linear in waves (thread i is lane i % 64 of wave
+ * i / 64), so the SIMD-group of thread i is i / 32, as Metal numbers them.
+ * Every subgroup operation air2nir emits is rewritten here to stay inside its
+ * own half of the wave; nir_lower_subgroups then lowers them for wave64.
+ */
+struct simd32_state {
+   unsigned wg; /* threads per threadgroup */
+};
+
+static nir_def *
+lane64(nir_builder *b)
+{
+   return nir_iand_imm(b, nir_load_local_invocation_index(b), 63);
+}
+
+/* bit i: lane i of this thread's 32-lane half has 'cond' (active lanes only) */
+static nir_def *
+ballot32(nir_builder *b, nir_def *cond)
+{
+   nir_def *all = nir_ballot(b, 1, 64, cond);
+   return nir_u2u32(b, nir_ushr(b, all, nir_iand_imm(b, lane64(b), 32)));
+}
+
+static nir_def *
+first_lane32(nir_builder *b)
+{
+   return nir_find_lsb(b, ballot32(b, nir_imm_true(b)));
+}
+
+/* the value of 'v' in lane 'lane' (0..31) of this thread's SIMD-group */
+static nir_def *
+shuffle32(nir_builder *b, nir_def *v, nir_def *lane)
+{
+   nir_def *src = nir_ior(b, nir_iand_imm(b, lane64(b), 32), nir_iand_imm(b, lane, 31));
+   return nir_shuffle(b, v, src);
+}
+
+/* Hillis-Steele scan inside a SIMD-group (Metal's simd_prefix_*) */
+static nir_def *
+scan32(nir_builder *b, nir_def *v, nir_op op, bool exclusive)
+{
+   nir_def *l = nir_iand_imm(b, lane64(b), 31);
+   nir_def *ident = nir_build_imm(b, 1, v->bit_size, (nir_const_value[]){nir_alu_binop_identity(op, v->bit_size)});
+   nir_def *x = v;
+   for (unsigned d = 1; d < 32; d *= 2) {
+      nir_def *y = shuffle32(b, x, nir_iadd_imm(b, l, -(int)d));
+      y = nir_bcsel(b, nir_uge_imm(b, l, d), y, ident);
+      x = nir_build_alu2(b, op, x, y);
+   }
+   if (!exclusive)
+      return x;
+   nir_def *y = shuffle32(b, x, nir_iadd_imm(b, l, -1));
+   return nir_bcsel(b, nir_uge_imm(b, l, 1), y, ident);
+}
+
+static bool
+lower_simd32(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   struct simd32_state *st = data;
+   b->cursor = nir_before_instr(&in->instr);
+   nir_def *res = NULL;
+   switch (in->intrinsic) {
+   case nir_intrinsic_load_subgroup_size:
+      res = nir_imm_intN_t(b, 32, in->def.bit_size);
+      break;
+   case nir_intrinsic_load_subgroup_invocation:
+      res = nir_iand_imm(b, nir_load_local_invocation_index(b), 31);
+      break;
+   case nir_intrinsic_load_subgroup_id:
+      res = nir_ushr_imm(b, nir_load_local_invocation_index(b), 5);
+      break;
+   case nir_intrinsic_load_num_subgroups:
+      res = nir_imm_int(b, (int)((st->wg + 31) / 32));
+      break;
+   case nir_intrinsic_reduce: {
+      const unsigned cl = nir_intrinsic_cluster_size(in);
+      if (cl && cl <= 32)
+         return false;
+      nir_intrinsic_set_cluster_size(in, 32);
+      return true;
+   }
+   case nir_intrinsic_inclusive_scan:
+   case nir_intrinsic_exclusive_scan:
+      if (in->def.num_components != 1)
+         return false; /* air2nir scans scalars */
+      res = scan32(b, in->src[0].ssa, nir_intrinsic_reduction_op(in), in->intrinsic == nir_intrinsic_exclusive_scan);
+      break;
+   case nir_intrinsic_shuffle:
+      res = shuffle32(b, in->src[0].ssa, in->src[1].ssa);
+      break;
+   case nir_intrinsic_shuffle_xor:
+      res = shuffle32(b, in->src[0].ssa, nir_ixor(b, nir_iand_imm(b, lane64(b), 31), in->src[1].ssa));
+      break;
+   case nir_intrinsic_shuffle_down:
+   case nir_intrinsic_shuffle_up: {
+      /* a source lane outside the SIMD-group: the thread keeps its own value */
+      nir_def *l = nir_iand_imm(b, lane64(b), 31);
+      nir_def *d = in->src[1].ssa;
+      nir_def *t = in->intrinsic == nir_intrinsic_shuffle_down ? nir_iadd(b, l, d) : nir_isub(b, l, d);
+      nir_def *ok = in->intrinsic == nir_intrinsic_shuffle_down ? nir_ult_imm(b, t, 32) : nir_uge(b, l, d);
+      res = shuffle32(b, in->src[0].ssa, nir_bcsel(b, ok, t, l));
+      break;
+   }
+   case nir_intrinsic_read_invocation:
+      res = shuffle32(b, in->src[0].ssa, in->src[1].ssa);
+      break;
+   case nir_intrinsic_read_first_invocation:
+      res = shuffle32(b, in->src[0].ssa, first_lane32(b));
+      break;
+   case nir_intrinsic_elect:
+      res = nir_ieq(b, nir_iand_imm(b, lane64(b), 31), first_lane32(b));
+      break;
+   case nir_intrinsic_ballot:
+      res = ballot32(b, in->src[0].ssa);
+      if (in->def.bit_size != 32)
+         res = nir_u2uN(b, res, in->def.bit_size);
+      break;
+   case nir_intrinsic_vote_any:
+      res = nir_ine_imm(b, ballot32(b, in->src[0].ssa), 0);
+      break;
+   case nir_intrinsic_vote_all:
+      res = nir_ieq(b, ballot32(b, in->src[0].ssa), ballot32(b, nir_imm_true(b)));
+      break;
+   default:
+      return false;
+   }
+   nir_def_replace(&in->def, res);
+   return true;
+}
+
+/* [[threadgroup(n)]] buffers: air2nir reads buffer n's offset in shared
+ * memory from MF_AIR_TG_PARAM_OFF + 4n of MF_AIR_IB_PARAM_UBO. They are laid
+ * out after the kernel's own threadgroup memory at the lengths this variant
+ * is compiled for, so the offsets are constants. */
+struct tg_place {
+   uint32_t off[MF_AIR_MAX_TG_BUFFERS];
+   unsigned left;
+};
+
+static bool
+place_tg_buffers(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   struct tg_place *tp = data;
+   if (in->intrinsic != nir_intrinsic_load_ubo || !nir_src_is_const(in->src[0]) ||
+       nir_src_as_uint(in->src[0]) != MF_AIR_IB_PARAM_UBO)
+      return false;
+   const uint64_t o = nir_src_is_const(in->src[1]) ? nir_src_as_uint(in->src[1]) : 0;
+   if (in->def.bit_size != 32 || !nir_src_is_const(in->src[1]) || o < MF_AIR_TG_PARAM_OFF || (o - MF_AIR_TG_PARAM_OFF) % 4u ||
+       o + 4u * in->def.num_components > MF_AIR_TG_PARAM_OFF + 4u * MF_AIR_MAX_TG_BUFFERS) {
+      tp->left++;
+      return false;
+   }
+   b->cursor = nir_before_instr(&in->instr);
+   nir_def *c[4];
+   for (unsigned i = 0; i < in->def.num_components; i++)
+      c[i] = nir_imm_int(b, (int)tp->off[(o - MF_AIR_TG_PARAM_OFF) / 4u + i]);
+   nir_def_replace(&in->def, nir_vec(b, c, in->def.num_components));
+   return true;
+}
+
 static void
 optimize(nir_shader *s)
 {
@@ -177,8 +341,8 @@ aco_done(void **priv, const aco_callback_params *p)
 }
 
 bool
-paco_compile(const void *air_bytes, size_t air_size, const char *kernel, const unsigned local[3], bool print_nir,
-             bool disasm, struct paco_kernel *out, char *err, size_t errlen)
+paco_compile(const void *air_bytes, size_t air_size, const char *kernel, const unsigned local[3],
+             const uint32_t *tg_len, bool print_nir, bool disasm, struct paco_kernel *out, char *err, size_t errlen)
 {
    static struct radeon_info info;
    static bool ready;
@@ -189,6 +353,7 @@ paco_compile(const void *air_bytes, size_t air_size, const char *kernel, const u
          return false;
       }
       ac_nir_set_options(&info.compiler_info, false, &g_nir_options);
+      mf_air_keep_subgroup_ops(true); /* lower_simd32 */
       ready = true;
    }
    memset(out, 0, sizeof(*out));
@@ -204,8 +369,8 @@ paco_compile(const void *air_bytes, size_t air_size, const char *kernel, const u
       ralloc_free(s);
       return false;
    }
-   if (air.texture_mask || air.sampler_mask || air.tg_buffer_mask || air.imageblock_pixel_bytes) {
-      snprintf(err, errlen, "%s uses textures, samplers, threadgroup buffers or imageblocks, not supported yet", kernel);
+   if (air.texture_mask || air.sampler_mask || air.imageblock_pixel_bytes) {
+      snprintf(err, errlen, "%s uses textures, samplers or imageblocks, not supported yet", kernel);
       ralloc_free(s);
       return false;
    }
@@ -230,8 +395,56 @@ paco_compile(const void *air_bytes, size_t air_size, const char *kernel, const u
    NIR_PASS(_, s, nir_lower_vars_to_ssa);
    NIR_PASS(_, s, nir_remove_dead_variables, nir_var_function_temp, NULL);
    optimize(s);
+   out->tg_mask = air.tg_buffer_mask;
+   if (air.tg_buffer_mask) {
+      struct tg_place tp = {0};
+      uint32_t off = (s->info.shared_size + 15u) & ~15u;
+      for (unsigned n = 0; n < MF_AIR_MAX_TG_BUFFERS; n++) {
+         tp.off[n] = off;
+         if (air.tg_buffer_mask & (1u << n)) {
+            uint32_t len = tg_len ? tg_len[n] : 0;
+            if (len < air.tg_buffer_size[n])
+               len = air.tg_buffer_size[n];
+            off += (len + 15u) & ~15u;
+         }
+      }
+      s->info.shared_size = off;
+      s->info.shared_memory_explicit_layout = true;
+      NIR_PASS(_, s, nir_shader_intrinsics_pass, place_tg_buffers, nir_metadata_control_flow, &tp);
+      if (tp.left) {
+         snprintf(err, errlen, "%s: a threadgroup buffer offset was not resolved", kernel);
+         ralloc_free(s);
+         return false;
+      }
+   }
+   if (s->info.shared_size > 65536) {
+      snprintf(err, errlen, "%s needs %u bytes of threadgroup memory; the RX 460 has 64 KiB", kernel,
+               s->info.shared_size);
+      ralloc_free(s);
+      return false;
+   }
+   struct simd32_state ss = {.wg = wg};
+   NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_simd32, nir_metadata_control_flow, &ss);
+   NIR_PASS(_, s, nir_lower_subgroups,
+            &(nir_lower_subgroups_options){
+               .subgroup_size = 64,
+               .ballot_bit_size = 64,
+               .ballot_components = 1,
+               .lower_to_scalar = 1,
+               .lower_subgroup_masks = 1,
+               .lower_relative_shuffle = 1,
+               .lower_shuffle_to_32bit = 1,
+               .lower_vote_feq = 1,
+               .lower_vote_ieq = 1,
+               .lower_vote_bool_eq = 1,
+               .lower_quad_broadcast_dynamic = 1,
+               .lower_shuffle_to_swizzle_amd = 1,
+               .lower_ballot_bit_count_to_mbcnt_amd = 1,
+               .lower_boolean_reduce = 1,
+               .lower_boolean_shuffle = true,
+            });
    NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_buffers, nir_metadata_control_flow, &st);
-   nir_lower_compute_system_values_options csv = {0};
+   nir_lower_compute_system_values_options csv = {.lower_local_invocation_index = true};
    NIR_PASS(_, s, nir_lower_compute_system_values, &csv);
    NIR_PASS(_, s, nir_lower_system_values);
    NIR_PASS(_, s, nir_lower_memory_model);

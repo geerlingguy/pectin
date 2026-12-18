@@ -5318,6 +5318,14 @@ unresolved_calls(struct ctx *c)
 
 /* ---- entry ----------------------------------------------------------------- */
 
+/* see air2nir.h */
+static bool g_keep_subgroup_ops;
+void
+mf_air_keep_subgroup_ops(bool keep)
+{
+   g_keep_subgroup_ops = keep;
+}
+
 struct nir_shader *
 mf_air_to_nir(struct mf_device *dev, const void *bitcode, size_t size, const char *name,
               const struct mf_air_constants *constants, struct mf_air_varyings *varyings,
@@ -5573,7 +5581,7 @@ mf_air_to_nir_linked(struct mf_device *dev, const void *bitcode, size_t size, co
       NIR_PASS(_, c.b.shader, nir_lower_indirect_derefs_to_if_else_trees, nir_var_function_temp, UINT32_MAX);
       NIR_PASS(_, c.b.shader, nir_lower_vars_to_ssa);
    }
-   if (!c.failed && c.has_subgroups) {
+   if (!c.failed && c.has_subgroups && !g_keep_subgroup_ops) {
       /* Lower subgroup reductions and scans (nir_reduce / inclusive_scan /
        * exclusive_scan) to V3D's native 16-lane shuffle + ballot instructions. */
       const nir_lower_subgroups_options sg_opts = {

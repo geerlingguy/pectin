@@ -44,7 +44,7 @@ read_file(const char *path, size_t *size)
 static void
 usage(void)
 {
-   fprintf(stderr, "usage: pectin-aco [--air FILE --kernel NAME | --builtin fill_buffer|copy_bytes] [--local X,Y,Z] [--nir] "
+   fprintf(stderr, "usage: pectin-aco [--air FILE --kernel NAME | --builtin fill_buffer|copy_bytes] [--local X,Y,Z] [--tg INDEX=BYTES] [--nir] "
                    "[--disasm] -o OUT.paco\n");
    exit(2);
 }
@@ -55,6 +55,7 @@ main(int argc, char **argv)
    const char *air_path = NULL, *kernel = NULL, *out = NULL, *builtin = NULL;
    unsigned local[3] = {64, 1, 1};
    bool print_nir = false, disasm = false;
+   uint32_t tg_len[PACO_MAX_TG_BUFFERS] = {0};
    for (int i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "--air") && i + 1 < argc)
          air_path = argv[++i];
@@ -65,6 +66,11 @@ main(int argc, char **argv)
       else if (!strcmp(argv[i], "--local") && i + 1 < argc) {
          if (sscanf(argv[++i], "%u,%u,%u", &local[0], &local[1], &local[2]) != 3)
             usage();
+      } else if (!strcmp(argv[i], "--tg") && i + 1 < argc) {
+         unsigned n, len;
+         if (sscanf(argv[++i], "%u=%u", &n, &len) != 2 || n >= PACO_MAX_TG_BUFFERS)
+            usage();
+         tg_len[n] = len;
       } else if (!strcmp(argv[i], "-o") && i + 1 < argc)
          out = argv[++i];
       else if (!strcmp(argv[i], "--nir"))
@@ -103,7 +109,7 @@ main(int argc, char **argv)
 
    char err[512] = "";
    struct paco_kernel k;
-   if (!paco_compile(bitcode, size, kernel, local, print_nir, disasm, &k, err, sizeof(err))) {
+   if (!paco_compile(bitcode, size, kernel, local, tg_len, print_nir, disasm, &k, err, sizeof(err))) {
       fprintf(stderr, "%s: %s\n", kernel, err);
       return 1;
    }

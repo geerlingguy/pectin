@@ -125,6 +125,12 @@ struct mf_air_info {
    bool writes_point_size, reads_point_coord;
 };
 
+/* By default air2nir lowers SIMD-group reductions, scans and relative
+ * shuffles itself, for V3D's 16-lane subgroups. A back end with its own
+ * subgroup lowering (PectinPolaris: 32-lane SIMD-groups in 64-lane waves)
+ * calls this with true to receive them as NIR subgroup intrinsics. */
+void mf_air_keep_subgroup_ops(bool keep);
+
 /* Translate function 'name' of one AIR bitcode module. Returns NULL and a
  * message in 'err' when the function uses something the prototype does not
  * handle yet. */

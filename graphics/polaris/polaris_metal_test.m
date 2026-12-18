@@ -90,6 +90,27 @@ static NSString *const kComputeSource = @
     "                      constant uint &n [[buffer(2)]], uint i [[thread_position_in_grid]]) {\n"
     "    if (i < n && (uint(v[i]) & 1)) atomic_fetch_add_explicit(count, 1, memory_order_relaxed);\n"
     "}\n"
+    "kernel void simd_ops(device const float *in [[buffer(0)]], device uint *out [[buffer(1)]],\n"
+    "                     threadgroup float *shm [[threadgroup(0)]], uint i [[thread_position_in_grid]],\n"
+    "                     ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]],\n"
+    "                     ushort w [[threads_per_simdgroup]], ushort nsg [[simdgroups_per_threadgroup]]) {\n"
+    "    float v = in[i];\n"
+    "    float s = simd_sum(v);\n"
+    "    float mx = simd_max(v);\n"
+    "    float dn = simd_shuffle_down(v, 1);\n"
+    "    float x = simd_shuffle_xor(v, 16);\n"
+    "    float bc = simd_broadcast(v, 5);\n"
+    "    uint pf = simd_prefix_exclusive_sum(uint(lane));\n"
+    "    simd_vote::vote_t bal = (simd_vote::vote_t)simd_ballot((i & 1) != 0);\n"
+    "    if (lane == 0) shm[sg] = s;\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    float tot = 0;\n"
+    "    for (ushort k = 0; k < nsg; ++k) tot += shm[k];\n"
+    "    device uint *o = out + i * 10;\n"
+    "    o[0] = as_type<uint>(s); o[1] = as_type<uint>(mx); o[2] = as_type<uint>(dn); o[3] = as_type<uint>(x);\n"
+    "    o[4] = as_type<uint>(bc); o[5] = pf; o[6] = uint(bal); o[7] = as_type<uint>(tot); o[8] = w;\n"
+    "    o[9] = uint(nsg) | uint(sg) << 8 | uint(lane) << 16;\n"
+    "}\n"
     "kernel void uses_texture(texture2d<float, access::write> t [[texture(0)]], uint2 p [[thread_position_in_grid]]) {\n"
     "    t.write(float4(1), p);\n"
     "}\n";
@@ -246,7 +267,7 @@ int main(int argc, char **argv) {
             check(lib != nil, [NSString stringWithFormat:@"compile Metal source to AIR (%.0f ms)%s%s", libS * 1e3,
                                                          lib ? "" : ": ", lib ? "" : err.description.UTF8String]);
             NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pso = [NSMutableDictionary dictionary];
-            for (NSString *name in @[ @"vadd", @"saxpy", @"grid2d", @"group_sum", @"count_odd" ]) {
+            for (NSString *name in @[ @"vadd", @"saxpy", @"grid2d", @"group_sum", @"count_odd", @"simd_ops" ]) {
                 id<MTLFunction> fn = [lib newFunctionWithName:name];
                 NSError *perr = nil;
                 t = now_s();
@@ -393,6 +414,76 @@ int main(int argc, char **argv) {
                 });
                 const uint32_t got = *(uint32_t *)counter.contents;
                 check(ran && got == want, [NSString stringWithFormat:@"count_odd, device atomics (%u, want %u)", got, want]);
+            }
+            if (pso[@"simd_ops"]) {
+                const uint32_t tg = 128, total = 4 * tg;
+                id<MTLBuffer> in = [dev newBufferWithLength:total * 4 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> out = [dev newBufferWithLength:total * 40 options:MTLResourceStorageModeShared];
+                float *iv = in.contents;
+                for (uint32_t i = 0; i < total; ++i) iv[i] = (float)((i * 7) % 13) - 3.0f;
+                const BOOL ran = run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+                    [e setComputePipelineState:pso[@"simd_ops"]];
+                    [e setBuffer:in offset:0 atIndex:0];
+                    [e setBuffer:out offset:0 atIndex:1];
+                    [e setThreadgroupMemoryLength:16 atIndex:0];
+                    [e dispatchThreads:MTLSizeMake(total, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+                });
+                const uint32_t *ov = out.contents;
+                static const char *const kWhat[10] = {"simd_sum", "simd_max", "simd_shuffle_down", "simd_shuffle_xor",
+                                                      "simd_broadcast", "simd_prefix_exclusive_sum", "simd_ballot",
+                                                      "threadgroup buffer", "threads_per_simdgroup", "simdgroup ids"};
+                NSUInteger wrong[10] = {0};
+                for (uint32_t i = 0; i < total; ++i) {
+                    const uint32_t l = i % tg, lane = l % 32, sg = l / 32, base = i - lane, g0 = i - l;
+                    float sum = 0, mx = -1e30f, tot = 0;
+                    for (uint32_t j = 0; j < 32; ++j) {
+                        sum += iv[base + j];
+                        if (iv[base + j] > mx) mx = iv[base + j];
+                    }
+                    for (uint32_t j = 0; j < tg; ++j) tot += iv[g0 + j];
+                    union { float f; uint32_t u; } w[10];
+                    w[0].f = sum; w[1].f = mx; w[2].f = iv[i + 1]; w[3].f = iv[base + (lane ^ 16)]; w[4].f = iv[base + 5];
+                    w[5].u = lane * (lane - 1) / 2; w[6].u = 0xaaaaaaaau; w[7].f = tot; w[8].u = 32;
+                    w[9].u = 4u | sg << 8 | lane << 16;
+                    for (int k = 0; k < 10; ++k) {
+                        if (k == 2 && lane == 31) continue; /* past the SIMD-group: not checked */
+                        wrong[k] += ov[i * 10 + k] != w[k].u;
+                    }
+                }
+                for (int k = 0; k < 10; ++k)
+                    check(ran && !wrong[k], [NSString stringWithFormat:@"%s, 32-wide SIMD-groups in a 128-thread "
+                                                                       @"threadgroup (%lu of %u wrong)", kWhat[k],
+                                                                       (unsigned long)wrong[k], total]);
+            }
+            {
+                /* newBufferWithBytesNoCopy: odd lengths and an odd address, as llama.cpp's staging buffers */
+                const NSUInteger len = 40003;
+                uint8_t *srcMem = malloc(len + 16), *dstMem = malloc(len + 16);
+                uint8_t *src = srcMem + 3, *dst = dstMem + 5;
+                for (NSUInteger i = 0; i < len; ++i) src[i] = pattern(i + 11);
+                memset(dst, 0xee, len);
+                __block int freed = 0;
+                id<MTLBuffer> bs = [dev newBufferWithBytesNoCopy:src length:len options:MTLResourceStorageModeShared
+                                                     deallocator:^(void *ptr, NSUInteger n) { (void)ptr; (void)n; ++freed; }];
+                id<MTLBuffer> bd = [dev newBufferWithBytesNoCopy:dst length:len options:MTLResourceStorageModeShared
+                                                     deallocator:nil];
+                id<MTLBuffer> mid = [dev newBufferWithLength:len options:MTLResourceStorageModePrivate];
+                const BOOL ran = bs && bd && mid && run(q, ^(id<MTLBlitCommandEncoder> e) {
+                    [e copyFromBuffer:bs sourceOffset:0 toBuffer:mid destinationOffset:0 size:len];
+                    [e copyFromBuffer:mid sourceOffset:0 toBuffer:bd destinationOffset:0 size:len];
+                });
+                NSUInteger wrong = 0;
+                for (NSUInteger i = 0; i < len; ++i) wrong += dst[i] != src[i];
+                const BOOL contentsOk = bs.contents == src && bd.contents == dst;
+                bs = nil;
+                bd = nil;
+                mid = nil;
+                check(ran && !wrong && contentsOk && freed == 1,
+                      [NSString stringWithFormat:@"newBufferWithBytesNoCopy: %lu bytes at an odd address through a "
+                                                 @"private buffer and back (%lu wrong, deallocator ran %d times)",
+                                                 (unsigned long)len, (unsigned long)wrong, freed]);
+                free(srcMem);
+                free(dstMem);
             }
             if (pso[@"vadd"]) {
                 const uint32_t big = 8u << 20;
