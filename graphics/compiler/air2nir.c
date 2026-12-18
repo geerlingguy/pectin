@@ -4246,6 +4246,32 @@ icmp(nir_builder *b, LLVMIntPredicate p, nir_def *x, nir_def *y)
    }
 }
 
+/* A pointer's 64-bit address (null is 0): only with 64-bit integers kept
+ * (mf_air_keep_int64), where buffer addresses are real. NULL if this kind of
+ * pointer has none. */
+static nir_def *
+ptr_address64(nir_builder *b, const struct aval *p)
+{
+   if (p && p->kind == AV_NULL_PTR)
+      return nir_imm_int64(b, 0);
+   if (p && p->kind == AV_PTR_SHARED)
+      return nir_u2u64(b, p->offset);
+   if (!p || (p->kind != AV_PTR_SSBO && p->kind != AV_PTR_UBO) || !g_keep_int64)
+      return NULL;
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *base = nir_load_ssbo_address(b, 1, 64, nir_imm_int(b, (int)p->res), zero);
+   if (p->cand) {
+      u_foreach_bit64(r, p->cand) {
+         base = nir_bcsel(b, nir_ieq_imm(b, p->which, r),
+                          nir_load_ssbo_address(b, 1, 64, nir_imm_int(b, (int)r), zero), base);
+      }
+   }
+   nir_def *v = nir_iadd(b, base, nir_u2u64(b, p->offset));
+   if (p->nn)
+      v = nir_bcsel(b, p->nn, v, nir_imm_int64(b, 0));
+   return v;
+}
+
 static void
 emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
 {
@@ -4319,24 +4345,8 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
          break;
       }
       const unsigned bits = LLVMGetIntTypeWidth(dt);
-      nir_def *v = NULL;
-      if (p && p->kind == AV_NULL_PTR) {
-         v = nir_imm_int64(b, 0);
-      } else if (p && p->kind == AV_PTR_SHARED) {
-         v = nir_u2u64(b, p->offset);
-      } else if (p && (p->kind == AV_PTR_SSBO || p->kind == AV_PTR_UBO) && g_keep_int64) {
-         nir_def *zero = nir_imm_int(b, 0);
-         nir_def *base = nir_load_ssbo_address(b, 1, 64, nir_imm_int(b, (int)p->res), zero);
-         if (p->cand) {
-            u_foreach_bit64(r, p->cand) {
-               base = nir_bcsel(b, nir_ieq_imm(b, p->which, r),
-                                nir_load_ssbo_address(b, 1, 64, nir_imm_int(b, (int)r), zero), base);
-            }
-         }
-         v = nir_iadd(b, base, nir_u2u64(b, p->offset));
-         if (p->nn)
-            v = nir_bcsel(b, p->nn, v, nir_imm_int64(b, 0));
-      } else {
+      nir_def *v = ptr_address64(b, p);
+      if (!v) {
          fail(c, "ptrtoint of a %s pointer", p ? aval_kind_name(p) : "unknown");
          break;
       }
@@ -4382,6 +4392,16 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
       struct aval *a1 = get(c, LLVMGetOperand(inst, 1));
       if (c->failed)
          break;
+      if (g_keep_int64 && a0 && a1 &&
+          (a0->kind == AV_PTR_SSBO || a0->kind == AV_PTR_UBO || a1->kind == AV_PTR_SSBO || a1->kind == AV_PTR_UBO)) {
+         /* with real addresses, two buffer slots can hold the same memory
+          * (llama.cpp binds src0 again for "no mask" and tests src1 != src0) */
+         nir_def *p0 = ptr_address64(b, a0), *p1 = ptr_address64(b, a1);
+         if (p0 && p1) {
+            set_def(c, inst, icmp(b, LLVMGetICmpPredicate(inst), p0, p1));
+            break;
+         }
+      }
       if (a0 && a1 && a0->kind == AV_PTR_SSBO && a1->kind == AV_PTR_SSBO && (a0->cand || a1->cand)) {
          const LLVMIntPredicate pred = LLVMGetICmpPredicate(inst);
          if (pred != LLVMIntEQ && pred != LLVMIntNE) {
