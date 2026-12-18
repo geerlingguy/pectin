@@ -67,7 +67,11 @@ cat > "$BUNDLE/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-COMMON=(-arch arm64 -mmacosx-version-min=15.0 -O2 -g -Wall -Wextra -Wno-unused-parameter)
+# Minimum macOS: 26, the version Homebrew's static LLVM libraries are built
+# for (with 15 here, ld64.lld warned once per LLVM object file). The code may
+# well run on older macOS versions, but it is only tested on macOS 27.
+MACOS_MIN=26.0
+COMMON=(-arch arm64 -mmacosx-version-min=$MACOS_MIN -O2 -g -Wall -Wextra -Wno-unused-parameter)
 LD64_LLD="${PECTIN_LD64_LLD:-/opt/homebrew/opt/lld/bin/ld64.lld}"
 test -x "$LD64_LLD" || { echo "Missing $LD64_LLD (brew install lld)" >&2; exit 1; }
 SDK="$(xcrun --sdk macosx --show-sdk-path)"
@@ -88,7 +92,7 @@ LLVM_LIBS=($("$LLVM_CONFIG" --link-static --libs core bitreader ipo instcombine 
 # Only the device class is exported. Metal loads PectinMetal into the same
 # process, with its own static LLVM and Mesa: exported weak C++ definitions
 # would be coalesced across the two bundles by dyld.
-"$LD64_LLD" -arch arm64 -platform_version macos 15.0 15.0 -fixup_chains -bundle -syslibroot "$SDK" \
+"$LD64_LLD" -arch arm64 -platform_version macos $MACOS_MIN $MACOS_MIN -fixup_chains -bundle -syslibroot "$SDK" \
     "$OUT/device.o" "$PACO" "${MESA_LIBS[@]}" "$OUT/zstd_stubs.o" -L"$("$LLVM_CONFIG" --libdir)" "${LLVM_LIBS[@]}" \
     -framework Foundation -framework Metal -framework IOKit -framework CoreFoundation \
     -lc++ -lz -lexpat -lSystem "$RT" \

@@ -24,6 +24,10 @@ MFCS_LIB = OUT / "lib/libair2nir.a"
 MFCS_ZSTD = OUT / "obj/mfcs_zstd_stubs.o"
 MFCS_LLVM_LIST = OUT / "llvm-static.libs"
 LLVM_CONFIG = os.environ.get("LLVM_CONFIG", "/opt/homebrew/opt/llvm/bin/llvm-config")
+# Minimum macOS: 26, the version Homebrew's static LLVM libraries are built
+# for (with 15 here, ld64.lld warned once per LLVM object file). The code may
+# well run on older macOS versions, but it is only tested on macOS 27.
+MACOS_MIN = "26.0"
 for required in [*MFWS_LIBS, MFCS_LIB, MFCS_ZSTD, MFCS_LLVM_LIST]:
     if not required.is_file():
         raise FileNotFoundError(required)
@@ -221,7 +225,7 @@ size_t strlen(const char *s);
     arm64_bin = WORK / "device.arm64"
 
     subprocess.run([
-        CLANG, "-target", "arm64-apple-macos15.0", "-mcpu=cortex-a76", "-x", "objective-c",
+        CLANG, "-target", "arm64-apple-macos" + MACOS_MIN, "-mcpu=cortex-a76", "-x", "objective-c",
         "-nostdinc", "-I", str(INC), "-I", str(SRC_M.parent), "-isystem", res_inc,
         "-I", str(SRC_M.parent / "freestanding"),
         "-I", str(OUT / "generated"),
@@ -229,7 +233,7 @@ size_t strlen(const char *s);
         "-I", str(OUT.parent / "mesa/src"),
         "-O2", "-fno-stack-protector", "-fno-builtin",
         "-DPECTIN_GRAPHICS_DIAGNOSTICS=" + os.environ.get("PECTIN_GRAPHICS_DIAGNOSTICS", "0"),
-        "-fobjc-runtime=macosx-15.0", "-fno-objc-arc",
+        "-fobjc-runtime=macosx-" + MACOS_MIN, "-fno-objc-arc",
         # LLVM 22+ emits objc_msgSend$sel / objc_msgSendClass$sel$cls stubs; lld can't
         # synthesize the class variant. Disable both to get plain objc_msgSend calls.
         "-fno-objc-msgsend-selector-stubs", "-fno-objc-msgsend-class-selector-stubs",
@@ -242,7 +246,7 @@ size_t strlen(const char *s);
               hevc / "plugin" / "hook.c", *(hevc / "src" / (n + ".c") for n in ("provider", "engine", "kept", "software", "sand", "kern_v3d")),
               *(hevc / "lib" / (n + ".c") for n in ("params", "slice", "decoder", "emit"))]:
         o = WORK / f"hevc_{c.stem}.arm64.o"
-        subprocess.run(["xcrun", "clang", "-std=gnu11", "-target", "arm64-apple-macos15.0", "-mcpu=cortex-a76", "-O2",
+        subprocess.run(["xcrun", "clang", "-std=gnu11", "-target", "arm64-apple-macos" + MACOS_MIN, "-mcpu=cortex-a76", "-O2",
             "-I", str(webkit),
             "-Wall", "-Wextra", "-Werror", "-fvisibility=hidden", "-fno-stack-protector", "-c", str(c), "-o", str(o)], check=True)
         hevc_objs.append(str(o))
@@ -267,7 +271,7 @@ size_t strlen(const char *s);
         str(rt / "lib" / "darwin" / "libclang_rt.osx.a")]
     print(f"[METAL] linking the V3D back end from {GRAPHICS}")
     subprocess.run([
-        LD64_LLD, "-arch", "arm64", "-platform_version", "macos", "15.0", "15.0",
+        LD64_LLD, "-arch", "arm64", "-platform_version", "macos", MACOS_MIN, MACOS_MIN,
         "-fixup_chains", "-bundle", "-adhoc_codesign",
         str(obj), *hevc_objs,
         *link_libs, "-framework", "CoreFoundation",
