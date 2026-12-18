@@ -611,7 +611,9 @@ static int polaris_open(io_service_t service) {
     /* GPU-only VRAM above the aperture, if this kernel hands it out (an
      * older one ignores the flag and returns an aperture block) */
     uint64_t probe = 0;
-    if (gPol.vramTotal > gPol.vramBytes + kTopReserve && heap_alloc_in(1u << 16, 1, &probe)) {
+    const char *highEnv = getenv("PECTIN_POLARIS_HIGH"); /* 0: aperture only, for comparisons */
+    if ((!highEnv || atoi(highEnv)) && gPol.vramTotal > gPol.vramBytes + kTopReserve &&
+        heap_alloc_in(1u << 16, 1, &probe)) {
         if (probe >= gPol.vramBytes) gPol.highBytes = gPol.vramTotal - kTopReserve - gPol.vramBytes;
         heap_free(probe, 1u << 16);
     }

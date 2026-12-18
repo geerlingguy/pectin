@@ -41,6 +41,7 @@ threadgroup count times the threadgroup size, also for `dispatchThreads:`.
   above it (the kernel's ALLOC with flag 1, up to 16 MiB below the top). Host
   copies of those move through an 8 MiB staging area in the aperture, one GPU
   copy per chunk. `recommendedMaxWorkingSetSize` counts both.
+  `PECTIN_POLARIS_HIGH=0` keeps everything in the aperture, for comparisons.
 - **Pipelines compile per threadgroup size.** `paco_compile`
   (tools/graphics/amdgpu/aco, linked in as `libpaco.a` with Mesa and a static
   LLVM) turns the function's AIR into gfx803 code through air2nir, NIR and
