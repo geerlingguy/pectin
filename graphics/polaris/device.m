@@ -909,10 +909,10 @@ static int record_dispatch(const PolarisOp *op) {
     for (uint32_t s = 0; s < kSlots; ++s) {
         if (d->buf[s]) {
             table[s] = (PolarisBinding){vram_mc(d->buf[s]->_offset + d->off[s]), (uint32_t)(d->buf[s]->_length - d->off[s])};
-            /* The kernel may write any buffer it was given: paco_header's
-             * buffer_mask has every buffer slot the kernel declares, device
-             * and constant alike. */
-            [d->buf[s] willWriteFrom:d->off[s] to:d->buf[s]->_length];
+            /* Read back only what the kernel may store to: a read-only
+             * slot can be the client's read-only memory (llama.cpp wraps
+             * its mmap'd model file with newBufferWithBytesNoCopy:). */
+            if (d->variant->h.write_mask & (1u << s)) [d->buf[s] willWriteFrom:d->off[s] to:d->buf[s]->_length];
         } else if (d->bytes[s]) {
             table[s] = (PolarisBinding){arena_put(d->bytes[s], d->len[s]), d->len[s]};
         }

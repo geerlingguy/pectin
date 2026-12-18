@@ -47,7 +47,18 @@ mf_nir_options(struct mf_device *dev)
 struct lower_state {
    struct ac_shader_args *args;
    struct ac_arg table;
+   uint32_t written; /* slots stored to (all, if a slot index isn't constant) */
 };
+
+static void
+note_write(struct lower_state *st, nir_def *index)
+{
+   nir_scalar s = nir_get_scalar(index, 0);
+   if (nir_scalar_is_const(s) && nir_scalar_as_uint(s) < 32)
+      st->written |= 1u << nir_scalar_as_uint(s);
+   else
+      st->written = ~0u;
+}
 
 /* VRAM address of the buffer bound at Metal slot 'index' */
 static nir_def *
@@ -88,16 +99,19 @@ lower_buffers(nir_builder *b, nir_intrinsic_instr *intr, void *data)
                             .align_offset = nir_intrinsic_align_offset(intr), .access = nir_intrinsic_access(intr));
       break;
    case nir_intrinsic_store_ssbo:
+      note_write(st, intr->src[1].ssa);
       nir_store_global(b, intr->src[0].ssa, slot_address(b, st, intr->src[1].ssa, intr->src[2].ssa),
                        .align_mul = nir_intrinsic_align_mul(intr), .align_offset = nir_intrinsic_align_offset(intr),
                        .write_mask = nir_intrinsic_write_mask(intr), .access = nir_intrinsic_access(intr));
       nir_instr_remove(&intr->instr);
       return true;
    case nir_intrinsic_ssbo_atomic:
+      note_write(st, intr->src[0].ssa);
       res = nir_global_atomic(b, intr->def.bit_size, slot_address(b, st, intr->src[0].ssa, intr->src[1].ssa),
                               intr->src[2].ssa, .atomic_op = nir_intrinsic_atomic_op(intr));
       break;
    case nir_intrinsic_ssbo_atomic_swap:
+      note_write(st, intr->src[0].ssa);
       res = nir_global_atomic_swap(b, intr->def.bit_size, slot_address(b, st, intr->src[0].ssa, intr->src[1].ssa),
                                    intr->src[2].ssa, intr->src[3].ssa, .atomic_op = nir_intrinsic_atomic_op(intr));
       break;
@@ -500,6 +514,7 @@ paco_compile(const void *air_bytes, size_t air_size, const char *kernel, const u
       .local = {local[0], local[1], local[2]},
       .user_sgprs = PACO_USER_SGPRS,
       .buffer_mask = air.buffer_mask,
+      .write_mask = st.written,
       .lds_bytes = s->info.shared_size,
    };
    struct aco_compiler_options o = {

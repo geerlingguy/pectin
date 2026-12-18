@@ -35,7 +35,8 @@ struct paco_header {
    uint32_t scratch_bytes_per_wave;
    uint32_t num_sgprs;
    uint32_t num_vgprs;
-   uint32_t reserved[2];
+   uint32_t write_mask;     /* buffer slots the kernel may store to or atomically update */
+   uint32_t reserved;
 };
 
 #endif
