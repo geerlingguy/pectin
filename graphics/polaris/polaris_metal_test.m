@@ -53,6 +53,21 @@ static NSString *const kScanSource = @
     "                       device atomic_uint *bad [[buffer(2)]], uint i [[thread_position_in_grid]]) {\n"
     "    if (buf[i] != scan_hash(p.base + i + p.seed * 0x9e3779b9u))\n"
     "        atomic_fetch_add_explicit(&bad[i >> 21], 1u, memory_order_relaxed);\n"
+    "}\n"
+    /* aliasing pass: every word holds its own VRAM word address, so a wrong
+     * word names the address whose write landed there */
+    "kernel void alias_fill(device uint *buf [[buffer(0)]], constant ScanParams &p [[buffer(1)]],\n"
+    "                       uint i [[thread_position_in_grid]]) {\n"
+    "    buf[i] = p.base + i;\n"
+    "}\n"
+    "kernel void alias_check(device const uint *buf [[buffer(0)]], constant ScanParams &p [[buffer(1)]],\n"
+    "                        device atomic_uint *bad [[buffer(2)]], device uint *seen [[buffer(3)]],\n"
+    "                        uint i [[thread_position_in_grid]]) {\n"
+    "    uint v = buf[i];\n"
+    "    if (v == p.base + i) return;\n"
+    "    atomic_fetch_add_explicit(&bad[i >> 21], 1u, memory_order_relaxed);\n"
+    "    uint n = atomic_fetch_add_explicit(&bad[32], 1u, memory_order_relaxed);\n"
+    "    if (n < 8) { seen[2 * n] = p.base + i; seen[2 * n + 1] = v; }\n"
     "}\n";
 static uint32_t scan_hash(uint32_t x) {
     x ^= x >> 16;
@@ -243,6 +258,54 @@ static int vram_scan(id<MTLDevice> dev, id<MTLCommandQueue> q) {
         }
     }
     free(host);
+
+    /* Aliasing: fill every buffer first, then check every buffer, so a write
+     * that lands at another address shows up (the passes above check each
+     * buffer right after filling it). */
+    id<MTLFunction> af = [lib newFunctionWithName:@"alias_fill"], ac = [lib newFunctionWithName:@"alias_check"];
+    id<MTLComputePipelineState> afill = af ? [dev newComputePipelineStateWithFunction:af error:&err] : nil;
+    id<MTLComputePipelineState> acheck = ac ? [dev newComputePipelineStateWithFunction:ac error:&err] : nil;
+    id<MTLBuffer> abad = [dev newBufferWithLength:64 * 4 options:MTLResourceStorageModeShared];
+    if (!afill || !acheck) {
+        printf("alias kernels did not compile: %s\n", err.localizedDescription.UTF8String);
+        return 1;
+    }
+    printf("Aliasing (every buffer filled with its own word addresses, then every buffer checked):\n");
+    for (NSUInteger k = 0; k < bufs.count; ++k) {
+        id<MTLBuffer> b = bufs[k];
+        struct { uint32_t seed, base; } params = {0, (uint32_t)b.gpuAddress / 4};
+        totalBad += !run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+            [e setComputePipelineState:afill];
+            [e setBuffer:b offset:0 atIndex:0];
+            [e setBytes:&params length:sizeof params atIndex:1];
+            [e dispatchThreads:MTLSizeMake(words, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        });
+    }
+    for (NSUInteger k = 0; k < bufs.count; ++k) {
+        id<MTLBuffer> b = bufs[k];
+        struct { uint32_t seed, base; } params = {0, (uint32_t)b.gpuAddress / 4};
+        memset(abad.contents, 0, 64 * 4);
+        const BOOL ok = run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+            [e setComputePipelineState:acheck];
+            [e setBuffer:b offset:0 atIndex:0];
+            [e setBytes:&params length:sizeof params atIndex:1];
+            [e setBuffer:abad offset:0 atIndex:2];
+            [e setBuffer:abad offset:40 * 4 atIndex:3];
+            [e dispatchThreads:MTLSizeMake(words, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        });
+        const uint32_t *c = abad.contents;
+        totalBad += c[32] + !ok;
+        printf("  buffer %2lu at VRAM 0x%08x: %s, %u wrong words", (unsigned long)k, (uint32_t)b.gpuAddress,
+               ok ? "ran" : "FAILED TO RUN", c[32]);
+        if (c[32]) {
+            printf(" in 8 MiB chunks:");
+            for (int j = 0; j < 32; ++j)
+                if (c[j]) printf(" %d:%u", j, c[j]);
+            for (uint32_t j = 0; j < c[32] && j < 4; ++j)
+                printf("\n    VRAM 0x%08x holds what was written to 0x%08x", c[40 + 2 * j] * 4, c[41 + 2 * j] * 4);
+        }
+        printf("\n");
+    }
     if (totalBad)
         printf("\nRESULT: VRAM scan found %lu problem(s)\n", totalBad);
     else
