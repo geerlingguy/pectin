@@ -4,6 +4,7 @@
 #   watch RANGES        llama-eval-callback with PECTIN_POLARIS_WATCH=RANGES
 #   nan [ENV=VAL ...]   llama-eval-callback; NaN tensor count and the first one
 #   text [MODEL]        llama-simple, 24 tokens, GPU then CPU
+#   simple [ENV=VAL ...] llama-simple on the GPU with those variables; text and driver lines
 #   bench [MODEL]       llama-bench pp128/tg64 on the GPU
 # MODEL defaults to the Llama 3.2 1B Q8_0 file in ~/llama.cpp.
 cd ~/llama.cpp || exit 1
@@ -32,6 +33,13 @@ text)
     echo "===== CPU ====="
     ./build/bin/llama-simple -m $model -n 24 -ngl 0 "The capital of France is" 2>/dev/null
     echo
+    ;;
+simple)
+    for kv in "$@"; do export "$kv"; done
+    ./build/bin/llama-simple -m $model -n 16 -ngl 99 "The capital of France is" > /tmp/round-simple.log 2>&1
+    echo "exit $?"
+    grep -a "France" /tmp/round-simple.log | head -2 | cut -c1-200
+    grep -a "PectinPolaris\] " /tmp/round-simple.log | head -24 | cut -c1-300
     ;;
 bench)
     [ -n "$1" ] && model=$1
