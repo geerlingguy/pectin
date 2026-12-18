@@ -3914,6 +3914,22 @@ emit_call(struct ctx *c, LLVMValueRef inst)
       set_def(c, inst, nir_fsin(b, x));
       return;
    }
+   if ((starts(name, "air.frexp.") || starts(name, "air.fast_frexp.")) && nargs == 2) {
+      /* T frexp(T x, thread int *exp): significand in [0.5, 1) returned, the
+       * exponent stored through the pointer (ggml's fp8 conversions use it) */
+      nir_def *x = getd(c, LLVMGetOperand(inst, 0));
+      struct aval *ep = get(c, LLVMGetOperand(inst, 1));
+      if (c->failed)
+         return;
+      if (!ep || (!is_mem_ptr(ep) && ep->kind != AV_NULL_PTR)) {
+         fail(c, "frexp with an unsupported exponent pointer");
+         return;
+      }
+      if (ep->kind != AV_NULL_PTR)
+         store_ptr(c, ep, nir_frexp_exp(b, x), 0);
+      set_def(c, inst, nir_frexp_sig(b, x));
+      return;
+   }
    if ((starts(name, "air.modf.") || starts(name, "air.fast_modf.")) && nargs == 2) {
       /* T modf(T x, thread T *intpart): trunc stored through pointer, x - trunc returned */
       nir_def *x = getd(c, LLVMGetOperand(inst, 0));
