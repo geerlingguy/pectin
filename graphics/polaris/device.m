@@ -1315,6 +1315,51 @@ static void finish_op(const PolarisOp *op) {
     [op->dst finishCommit];
 }
 
+/* PECTIN_POLARIS_NANCHECK=1: after each command buffer, scans the first MiB
+ * each dispatch stored to for NaN/Inf floats and names the first few
+ * dispatches that made any (kernel, grid, setBytes arguments). Slow; for
+ * finding a kernel that goes wrong on real data. Holds gpuLock. */
+static int gNanCheck = -1, gNanReports;
+static void nan_check_op(const PolarisOp *op) {
+    if (gNanCheck < 0) gNanCheck = getenv("PECTIN_POLARIS_NANCHECK") != NULL;
+    if (!gNanCheck || op->kind != OpDispatch || gNanReports >= 6) return;
+    const struct PolarisDispatch *d = op->dispatch;
+    static uint32_t *tmp;
+    if (!tmp) tmp = malloc(1u << 20);
+    for (uint32_t s = 0; s < kSlots && tmp; ++s) {
+        PectinPolarisBuffer *b = d->buf[s];
+        if (!b || !(d->variant->h.write_mask & (1u << s)) || d->off[s] >= b->_length) continue;
+        uint64_t n = b->_length - d->off[s];
+        if (n > (1u << 20)) n = 1u << 20;
+        n &= ~7ull;
+        const uint64_t at = b->_offset + d->off[s];
+        if (!n || (at & 7)) continue;
+        if (b->_high ? !stage_download(tmp, at, n) : (vram_read_any(tmp, at, n), 0)) continue;
+        uint32_t bad = 0, first = 0;
+        for (uint32_t i = 0; i < n / 4; ++i)
+            if ((tmp[i] & 0x7f800000u) == 0x7f800000u && !bad++) first = i;
+        if (!bad) continue;
+        ++gNanReports;
+        fprintf(stderr, "[PectinPolaris] NaN/Inf: %s grid %ux%ux%u local %ux%ux%u, slot %u: %u of %llu words, first at %u\n",
+                d->pso->_name, d->groups[0], d->groups[1], d->groups[2], d->variant->h.local[0], d->variant->h.local[1],
+                d->variant->h.local[2], s, bad, (unsigned long long)(n / 4), first);
+        for (uint32_t a = 0; a < kSlots; ++a) {
+            if (!d->bytes[a]) continue;
+            fprintf(stderr, "[PectinPolaris]   setBytes slot %u (%u bytes):", a, d->len[a]);
+            for (uint32_t w = 0; w < d->len[a] / 4 && w < 24; ++w) fprintf(stderr, " %x", ((const uint32_t *)d->bytes[a])[w]);
+            fprintf(stderr, "\n");
+        }
+        uint32_t shown = 0;
+        fprintf(stderr, "[PectinPolaris]   bad word indexes:");
+        for (uint32_t i = 0; i < n / 4 && shown < 16; ++i)
+            if ((tmp[i] & 0x7f800000u) == 0x7f800000u) {
+                fprintf(stderr, " %u(%08x)", i, tmp[i]);
+                ++shown;
+            }
+        fprintf(stderr, "\n");
+    }
+}
+
 /* the command buffer's turn on its queue: wait for every one enqueued before it */
 static void queue_take_seq(PectinPolarisCommandBuffer *cb) {
     PectinPolarisCommandQueue *q = cb->_queue;
@@ -1452,6 +1497,7 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
     }
     const double t2 = now_s();
     for (uint32_t i = 0; i < _opCount && ok; ++i) finish_op(&_ops[i]);
+    for (uint32_t i = 0; i < _opCount && ok; ++i) nan_check_op(&_ops[i]);
     gStats.prepare += t1 - t0;
     gStats.record += (t2 - t1) - (gStats.gpu - gpu0);
     gStats.finish += now_s() - t2;
