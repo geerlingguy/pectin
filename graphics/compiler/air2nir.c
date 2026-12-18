@@ -1910,6 +1910,90 @@ ptr_root_all_null(struct ctx *c, LLVMValueRef v)
 
 /* ---- instructions ---------------------------------------------------------- */
 
+/* Sizes and member offsets of a type as this translator lays it out in memory:
+ * LLVM's, except that a simdgroup_matrix's <64 x T> takes only the thread's two
+ * elements (see emit_sgmat_call), so that arrays of matrices in thread memory
+ * (indexed at run time, as in ggml's mul_mv_mma) need 8 bytes per matrix, not 256. */
+static bool
+has_sgmat(LLVMTypeRef t)
+{
+   switch (LLVMGetTypeKind(t)) {
+   case LLVMVectorTypeKind:
+      return g_keep_subgroup_ops && LLVMGetVectorSize(t) == 64;
+   case LLVMArrayTypeKind:
+      return has_sgmat(LLVMGetElementType(t));
+   case LLVMStructTypeKind:
+      for (unsigned i = 0, n = LLVMCountStructElementTypes(t); i < n; i++)
+         if (has_sgmat(LLVMStructGetTypeAtIndex(t, i)))
+            return true;
+      return false;
+   default:
+      return false;
+   }
+}
+
+static uint64_t ty_align(struct ctx *c, LLVMTypeRef t);
+
+static uint64_t
+ty_size(struct ctx *c, LLVMTypeRef t)
+{
+   if (!has_sgmat(t))
+      return LLVMABISizeOfType(c->td, t);
+   switch (LLVMGetTypeKind(t)) {
+   case LLVMVectorTypeKind:
+      return 2 * LLVMABISizeOfType(c->td, LLVMGetElementType(t));
+   case LLVMArrayTypeKind:
+      return LLVMGetArrayLength2(t) * ty_size(c, LLVMGetElementType(t));
+   default: { /* struct */
+      uint64_t off = 0;
+      for (unsigned i = 0, n = LLVMCountStructElementTypes(t); i < n; i++) {
+         LLVMTypeRef et = LLVMStructGetTypeAtIndex(t, i);
+         const uint64_t a = ty_align(c, et);
+         off = (off + a - 1) / a * a + ty_size(c, et);
+      }
+      const uint64_t a = ty_align(c, t);
+      return (off + a - 1) / a * a;
+   }
+   }
+}
+
+static uint64_t
+ty_align(struct ctx *c, LLVMTypeRef t)
+{
+   if (!has_sgmat(t))
+      return LLVMABIAlignmentOfType(c->td, t);
+   switch (LLVMGetTypeKind(t)) {
+   case LLVMVectorTypeKind:
+      return 2 * LLVMABISizeOfType(c->td, LLVMGetElementType(t));
+   case LLVMArrayTypeKind:
+      return ty_align(c, LLVMGetElementType(t));
+   default: {
+      uint64_t a = 1;
+      for (unsigned i = 0, n = LLVMCountStructElementTypes(t); i < n; i++) {
+         const uint64_t ea = ty_align(c, LLVMStructGetTypeAtIndex(t, i));
+         a = ea > a ? ea : a;
+      }
+      return a;
+   }
+   }
+}
+
+static uint64_t
+ty_offset(struct ctx *c, LLVMTypeRef st, unsigned field)
+{
+   if (!has_sgmat(st))
+      return LLVMOffsetOfElement(c->td, st, field);
+   uint64_t off = 0;
+   for (unsigned i = 0; i <= field; i++) {
+      LLVMTypeRef et = LLVMStructGetTypeAtIndex(st, i);
+      const uint64_t a = ty_align(c, et);
+      off = (off + a - 1) / a * a;
+      if (i < field)
+         off += ty_size(c, et);
+   }
+   return off;
+}
+
 static nir_def *
 gep_offset(struct ctx *c, LLVMValueRef inst)
 {
@@ -1920,7 +2004,7 @@ gep_offset(struct ctx *c, LLVMValueRef inst)
    for (unsigned i = 0; i < nidx && !c->failed; i++) {
       LLVMValueRef idx = LLVMGetOperand(inst, i + 1);
       if (i == 0) {
-         uint64_t sz = LLVMABISizeOfType(c->td, t);
+         uint64_t sz = ty_size(c, t);
          if (LLVMIsAConstantInt(idx))
             off = nir_iadd_imm(b, off, (int64_t)sz * LLVMConstIntGetSExtValue(idx));
          else {
@@ -1934,14 +2018,14 @@ gep_offset(struct ctx *c, LLVMValueRef inst)
       switch (LLVMGetTypeKind(t)) {
       case LLVMStructTypeKind: {
          unsigned field = (unsigned)LLVMConstIntGetZExtValue(idx);
-         off = nir_iadd_imm(b, off, LLVMOffsetOfElement(c->td, t, field));
+         off = nir_iadd_imm(b, off, ty_offset(c, t, field));
          t = LLVMStructGetTypeAtIndex(t, field);
          break;
       }
       case LLVMArrayTypeKind:
       case LLVMVectorTypeKind: {
          LLVMTypeRef et = LLVMGetElementType(t);
-         uint64_t sz = LLVMABISizeOfType(c->td, et);
+         uint64_t sz = LLVMGetTypeKind(t) == LLVMVectorTypeKind ? LLVMABISizeOfType(c->td, et) : ty_size(c, et);
          if (LLVMIsAConstantInt(idx))
             off = nir_iadd_imm(b, off, (int64_t)sz * LLVMConstIntGetSExtValue(idx));
          else {
@@ -4810,7 +4894,7 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
    }
    case LLVMAlloca: {
       LLVMValueRef cnt = LLVMGetOperand(inst, 0);
-      uint64_t size = LLVMABISizeOfType(c->td, LLVMGetAllocatedType(inst));
+      uint64_t size = ty_size(c, LLVMGetAllocatedType(inst));
       if (!LLVMIsAConstantInt(cnt)) {
          fail(c, "alloca with a run-time size");
          break;
