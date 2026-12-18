@@ -279,18 +279,17 @@ int pectin_pm_enable(const struct pectin_pm_host *host, int verbose) {
         else
             printf("pm: compute power profile (engine on its top two levels)\n");
     }
-    /* Memory DPM decides from memory-controller activity, and on the RX 580
-     * (256-bit bus) a whole llama.cpp run never moved it off 300 MHz:
-     * token generation, which only streams weights, ran at about a seventh
-     * of the bandwidth. Compute wants the top memory level, so pin it there
-     * (amdgpu: pp_dpm_mclk). PECTIN_PM_MCLK_AUTO=1 leaves it to the SMC. */
+    /* PECTIN_PM_MCLK_HIGH=1 pins memory to its top DPM level (amdgpu:
+     * pp_dpm_mclk). Off by default: on the RX 580 it gave no speedup for
+     * llama.cpp, and the card dropped off the bus during the first long run
+     * with it set (75 C+, cause not yet known). */
     {
         const struct smu7_hwmgr *data = (const struct smu7_hwmgr *)hwmgr->backend;
         const uint32_t count = data->dpm_table.mclk_table.count;
-        const char *autoEnv = getenv("PECTIN_PM_MCLK_AUTO");
-        if (count && !(autoEnv && atoi(autoEnv)) && hwmgr->hwmgr_func->force_clock_level &&
+        const char *highEnv = getenv("PECTIN_PM_MCLK_HIGH");
+        if (count && highEnv && atoi(highEnv) && hwmgr->hwmgr_func->force_clock_level &&
             !hwmgr->hwmgr_func->force_clock_level(hwmgr, PP_MCLK, 1u << (count - 1)))
-            printf("pm: memory pinned to its top level (%u MHz); PECTIN_PM_MCLK_AUTO=1 lets it follow load\n",
+            printf("pm: memory pinned to its top level (%u MHz)\n",
                    data->dpm_table.mclk_table.dpm_levels[count - 1].value / 100);
     }
     if (verbose) pectin_pm_dump(hwmgr);
