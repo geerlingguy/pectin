@@ -127,7 +127,9 @@ llama-mm)
 final)
     ngl=${1:-99}
     log=/tmp/final-ngl$ngl.log
-    nohup ./build/bin/llama-bench -m models/Llama-3.2-3B-Instruct-Q4_K_M.gguf -n 128 -p 512,4096 -pg 4096,128 -ngl $ngl -r 2 > $log 2>&1 < /dev/null &
+    # ngl 0: -dev none keeps every op (incl. big-batch matmul offload) on the CPU
+    dev=(); [ "$ngl" = 0 ] && dev=(-dev none)
+    nohup ./build/bin/llama-bench -m models/Llama-3.2-3B-Instruct-Q4_K_M.gguf -n 128 -p 512,4096 -pg 4096,128 -ngl $ngl "${dev[@]}" -r 2 > $log 2>&1 < /dev/null &
     echo "started pid $! -> $log"
     ;;
 finallog)
