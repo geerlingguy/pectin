@@ -475,7 +475,7 @@ typedef struct {
  * partial[i], if not 0, is the size of the last threadgroup in dimension i
  * (dispatchThreads: with a grid that isn't a multiple of the threadgroup
  * size). */
-static void batch_dispatch(uint64_t codeOffset, const struct paco_header *h, const PolarisBinding table[PACO_TABLE_SLOTS],
+static uint64_t batch_dispatch(uint64_t codeOffset, const struct paco_header *h, const PolarisBinding table[PACO_TABLE_SLOTS],
                            const uint32_t groups[3], const uint32_t partial[3]) {
     uint32_t entries[PACO_TABLE_SLOTS * 4];
     for (uint32_t s = 0; s < PACO_TABLE_SLOTS; ++s) {
@@ -519,6 +519,7 @@ static void batch_dispatch(uint64_t codeOffset, const struct paco_header *h, con
     ib_emit(groups[2]);
     /* COMPUTE_SHADER_EN, PARTIAL_TG_EN, FORCE_START_AT_000 */
     ib_emit(1u << 0 | (partial[0] | partial[1] | partial[2] ? 1u << 1 : 0) | 1u << 2);
+    return tableMc;
 }
 
 /* Adds a GPU copy of length bytes from VRAM offset src to dst (any
@@ -542,13 +543,16 @@ static int batch_copy(uint64_t dst, uint64_t dstEnd, uint64_t src, uint64_t srcE
 /* PECTIN_POLARIS_WATCH=<VRAM byte offset>[:<bytes>] (debug): after every
  * command buffer, reads that VRAM range (128 KiB by default) and reports the
  * first commits that change it, with the commit's operations and the VRAM
- * addresses they bind. For finding what overwrites a buffer. */
-static int gWatchInit, gWatchHaveSnap, gWatchReports;
-static uint64_t gWatchAt, gWatchLen;
-static uint8_t *gWatchSnap, *gWatchNow;
-static uint32_t gWatchUploads;
+ * addresses they bind. For finding what overwrites a buffer. Up to four
+ * ranges, separated by commas. */
+enum { kWatchMax = 4 };
+static int gWatchInit, gWatchCount, gWatchHaveSnap, gWatchReports;
+static uint64_t gWatchAt[kWatchMax], gWatchLen[kWatchMax];
+static uint8_t *gWatchSnap[kWatchMax], *gWatchNow[kWatchMax];
+static uint32_t gWatchUploads[kWatchMax];
 static void watch_note_upload(uint64_t dst, uint64_t n) {
-    if (gWatchLen && dst < gWatchAt + gWatchLen && dst + n > gWatchAt) ++gWatchUploads;
+    for (int w = 0; w < gWatchCount; ++w)
+        if (dst < gWatchAt[w] + gWatchLen[w] && dst + n > gWatchAt[w]) ++gWatchUploads[w];
 }
 
 /* --- staging: buffers above the aperture (GPU-only VRAM) are filled and
@@ -1099,6 +1103,7 @@ struct PolarisDispatch {
     uint64_t off[kSlots];
     uint8_t *bytes[kSlots];           /* setBytes: copies */
     uint32_t len[kSlots];
+    uint64_t tableMc; /* binding table of the last recording (debug output) */
 };
 static void free_dispatch(struct PolarisDispatch *d) {
     if (!d) return;
@@ -1136,7 +1141,7 @@ static int record_dispatch(const PolarisOp *op) {
         }
     }
     const uint32_t *partial = d->partial[0] | d->partial[1] | d->partial[2] ? d->partial : kNone;
-    batch_dispatch(d->variant->codeOffset, &d->variant->h, table, d->groups, partial);
+    ((struct PolarisDispatch *)d)->tableMc = batch_dispatch(d->variant->codeOffset, &d->variant->h, table, d->groups, partial);
     return 1;
 }
 
@@ -1362,53 +1367,77 @@ static void watch_check(const PolarisOp *ops, uint32_t count) {
     if (!gWatchInit) {
         gWatchInit = 1;
         const char *e = getenv("PECTIN_POLARIS_WATCH");
-        if (e) {
+        while (e && *e && gWatchCount < kWatchMax) {
             char *end = NULL;
-            gWatchAt = strtoull(e, &end, 0) & ~7ull;
-            uint64_t len = (end && *end == ':') ? strtoull(end + 1, NULL, 0) : (128u << 10);
+            const uint64_t at = strtoull(e, &end, 0) & ~7ull;
+            uint64_t len = (end && *end == ':') ? strtoull(end + 1, &end, 0) : (128u << 10);
             len = (len + 7) & ~7ull;
             if (len > kStageBytes) len = kStageBytes;
-            gWatchSnap = malloc(len);
-            gWatchNow = malloc(len);
-            if (gWatchSnap && gWatchNow) gWatchLen = len;
-            fprintf(stderr, "[PectinPolaris] WATCH VRAM 0x%llx, %llu bytes\n", (unsigned long long)gWatchAt,
-                    (unsigned long long)gWatchLen);
+            const int w = gWatchCount;
+            gWatchSnap[w] = malloc(len);
+            gWatchNow[w] = malloc(len);
+            if (!gWatchSnap[w] || !gWatchNow[w] || !len) break;
+            gWatchAt[w] = at;
+            gWatchLen[w] = len;
+            ++gWatchCount;
+            fprintf(stderr, "[PectinPolaris] WATCH %d: VRAM 0x%llx, %llu bytes\n", w, (unsigned long long)at,
+                    (unsigned long long)len);
+            e = (end && *end == ',') ? end + 1 : NULL;
         }
     }
-    if (!gWatchLen || gWatchReports >= 8) return;
-    const uint32_t uploads = gWatchUploads;
-    gWatchUploads = 0;
-    if (gWatchAt >= gPol.vramBytes) {
-        if (!stage_download(gWatchNow, gWatchAt, gWatchLen)) return;
-    } else {
-        vram_read_any(gWatchNow, gWatchAt, gWatchLen);
+    if (!gWatchCount || gWatchReports >= 12) return;
+    /* the binding tables as the GPU read them, before the reads below reuse the arena */
+    static uint32_t tables[24][PACO_TABLE_SLOTS * 4];
+    for (uint32_t i = 0; i < count && i < 24; ++i)
+        if (ops[i].kind == OpDispatch && ops[i].dispatch->tableMc)
+            vram_read_any(tables[i], ops[i].dispatch->tableMc - gPol.fbMc, sizeof tables[i]);
+    int any = 0, printedOps = 0;
+    for (int w = 0; w < gWatchCount; ++w) {
+        const uint32_t uploads = gWatchUploads[w];
+        gWatchUploads[w] = 0;
+        if (gWatchAt[w] >= gPol.vramBytes) {
+            if (!stage_download(gWatchNow[w], gWatchAt[w], gWatchLen[w])) return;
+        } else {
+            vram_read_any(gWatchNow[w], gWatchAt[w], gWatchLen[w]);
+        }
+        if (!gWatchHaveSnap) {
+            memcpy(gWatchSnap[w], gWatchNow[w], gWatchLen[w]);
+            continue;
+        }
+        uint64_t first = UINT64_MAX, last = 0, changed = 0;
+        for (uint64_t i = 0; i < gWatchLen[w]; ++i) {
+            if (gWatchSnap[w][i] == gWatchNow[w][i]) continue;
+            if (first == UINT64_MAX) first = i;
+            last = i;
+            ++changed;
+        }
+        if (!changed) continue;
+        any = 1;
+        fprintf(stderr, "[PectinPolaris] WATCH %d changed in commit %llu (%u ops): %llu bytes in +0x%llx..+0x%llx%s\n", w,
+                (unsigned long long)gPol.commitGen, count, (unsigned long long)changed, (unsigned long long)first,
+                (unsigned long long)last, uploads ? ", an upload covered it" : "");
+        const uint64_t at = first & ~15ull;
+        fprintf(stderr, "[PectinPolaris]   was:");
+        for (uint64_t i = at; i < at + 32 && i < gWatchLen[w]; ++i) fprintf(stderr, " %02x", gWatchSnap[w][i]);
+        fprintf(stderr, "\n[PectinPolaris]   now:");
+        for (uint64_t i = at; i < at + 32 && i < gWatchLen[w]; ++i) fprintf(stderr, " %02x", gWatchNow[w][i]);
+        fprintf(stderr, "\n");
+        memcpy(gWatchSnap[w], gWatchNow[w], gWatchLen[w]);
+        if (uploads || printedOps) continue;
+        printedOps = 1;
+        for (uint32_t i = 0; i < count && i < 24; ++i) {
+            print_op(i, &ops[i]);
+            if (ops[i].kind != OpDispatch || !ops[i].dispatch->tableMc) continue;
+            fprintf(stderr, "[PectinPolaris]   table at MC 0x%llx as the GPU read it:",
+                    (unsigned long long)ops[i].dispatch->tableMc);
+            for (uint32_t t = 0; t < PACO_TABLE_SLOTS; ++t)
+                if (tables[i][4 * t] | tables[i][4 * t + 1])
+                    fprintf(stderr, " [%u] 0x%x%08x+0x%x", t, tables[i][4 * t + 1], tables[i][4 * t], tables[i][4 * t + 2]);
+            fprintf(stderr, "\n");
+        }
     }
-    if (!gWatchHaveSnap) {
-        gWatchHaveSnap = 1;
-        memcpy(gWatchSnap, gWatchNow, gWatchLen);
-        return;
-    }
-    uint64_t first = UINT64_MAX, last = 0, changed = 0;
-    for (uint64_t i = 0; i < gWatchLen; ++i) {
-        if (gWatchSnap[i] == gWatchNow[i]) continue;
-        if (first == UINT64_MAX) first = i;
-        last = i;
-        ++changed;
-    }
-    if (!changed) return;
-    ++gWatchReports;
-    fprintf(stderr, "[PectinPolaris] WATCH changed in commit %llu (%u ops): %llu bytes in +0x%llx..+0x%llx%s\n",
-            (unsigned long long)gPol.commitGen, count, (unsigned long long)changed, (unsigned long long)first,
-            (unsigned long long)last, uploads ? ", an upload covered it" : "");
-    const uint64_t at = first & ~15ull;
-    fprintf(stderr, "[PectinPolaris]   was:");
-    for (uint64_t i = at; i < at + 32 && i < gWatchLen; ++i) fprintf(stderr, " %02x", gWatchSnap[i]);
-    fprintf(stderr, "\n[PectinPolaris]   now:");
-    for (uint64_t i = at; i < at + 32 && i < gWatchLen; ++i) fprintf(stderr, " %02x", gWatchNow[i]);
-    fprintf(stderr, "\n");
-    if (!uploads)
-        for (uint32_t i = 0; i < count && i < 24; ++i) print_op(i, &ops[i]);
-    memcpy(gWatchSnap, gWatchNow, gWatchLen);
+    gWatchHaveSnap = 1;
+    if (any) ++gWatchReports;
 }
 
 /* PECTIN_POLARIS_NANCHECK=1: after each command buffer, scans the first MiB
