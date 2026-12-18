@@ -1097,21 +1097,56 @@ void gfx_status(const Bus &bus) {
     dump_cp(g);
     printf("SMC (PCI %04x rev %02x):\n", bus.deviceId, bus.revision);
     dump_smc(g);
-    print_smc_clocks(bus);
+    print_thermal(bus);
 }
 
-// smu7_ppsmc.h PPSMC_MSG_API_GetSclkFrequency / GetMclkFrequency: the running
-// clocks, answered in SMC_MSG_ARG_0 in 10 kHz units; only with the SMC running.
-void print_smc_clocks(const Bus &bus) {
+// Thermal and fan state, read as smu7_thermal.c does (SMU7 CG_* registers
+// through the SMC index port). Nothing here runs a fan curve: without the
+// SMC's DPM/fan tables set up, the fan keeps whatever mode the VBIOS left.
+constexpr uint32_t ixCG_THERMAL_STATUS = 0xc0300008, ixCG_MULT_THERMAL_STATUS = 0xc0300014,
+                   ixCG_FDO_CTRL0 = 0xc0300064, ixCG_FDO_CTRL1 = 0xc0300068, ixCG_FDO_CTRL2 = 0xc030006c,
+                   ixCG_TACH_STATUS = 0xc0300074;
+constexpr uint32_t kFdoModeMask = 0x3800, kFdoModeShift = 11, kFdoModeStatic = 1;
+constexpr uint16_t kPpsmcStopFanControl = 0x5C; // smu7_ppsmc.h
+constexpr uint32_t kXclk10kHz = 2700;           // Polaris reference clock, 27 MHz
+
+int gpu_temperature(const Bus &bus) {
     Gpu g{bus};
-    if (!(smc_rd(g, ixFIRMWARE_FLAGS) & 1)) {
-        printf("  SMC not running: no clock readout\n");
-        return;
+    const uint32_t t = (smc_rd(g, ixCG_MULT_THERMAL_STATUS) >> 9) & 0x1ff;
+    return (t & 0x100) ? -1 : int(t & 0xff); // bit 8 of the field: reading out of range
+}
+
+void print_thermal(const Bus &bus) {
+    Gpu g{bus};
+    const int temp = gpu_temperature(bus);
+    const uint32_t duty100 = smc_rd(g, ixCG_FDO_CTRL1) & 0xff;
+    const uint32_t duty = (smc_rd(g, ixCG_THERMAL_STATUS) >> 9) & 0xff;
+    const uint32_t ctrl2 = smc_rd(g, ixCG_FDO_CTRL2);
+    const uint32_t tach = smc_rd(g, ixCG_TACH_STATUS);
+    if (temp < 0) printf("  GPU temperature: no valid reading\n");
+    else printf("  GPU temperature: %d C\n", temp);
+    printf("  Fan: PWM %u%% (duty %u of %u), mode %u%s, ", duty100 ? duty * 100 / duty100 : 0, duty, duty100,
+           (ctrl2 & kFdoModeMask) >> kFdoModeShift,
+           ((ctrl2 & kFdoModeMask) >> kFdoModeShift) == kFdoModeStatic ? " (static)" : "");
+    if (tach) printf("about %u RPM\n", 60u * kXclk10kHz * 10000u / tach);
+    else printf("no tachometer reading\n");
+}
+
+// smu7_fan_ctrl_set_fan_speed_percent: static PWM duty, fan no longer follows
+// temperature until the next reboot (or a later --fan).
+int set_fan_percent(const Bus &bus, uint32_t pct) {
+    Gpu g{bus};
+    if (pct > 100) pct = 100;
+    const uint32_t duty100 = smc_rd(g, ixCG_FDO_CTRL1) & 0xff;
+    if (!duty100) {
+        printf("  FMAX_DUTY100 is 0: the fan controller isn't set up, not touching it\n");
+        return 1;
     }
-    uint32_t clk[2] = {0, 0};
-    for (int i = 0; i < 2; ++i)
-        if (smc_msg(g, uint16_t(0x200 + i), 0, false)) clk[i] = g.rd(mmSMC_MSG_ARG_0);
-    printf("  SMC reports running clocks: engine %u MHz, memory %u MHz\n", clk[0] / 100, clk[1] / 100);
+    if (smc_rd(g, ixFIRMWARE_FLAGS) & 1) smc_msg(g, kPpsmcStopFanControl, 0, false);
+    smc_mask(g, ixCG_FDO_CTRL0, 0xff, duty100 * pct / 100);
+    smc_mask(g, ixCG_FDO_CTRL2, kFdoModeMask | 0xff, kFdoModeStatic << kFdoModeShift); // TMIN 0
+    printf("  Fan set to a static %u%% (duty %u of %u)\n", pct, duty100 * pct / 100, duty100);
+    return 0;
 }
 
 int gfx_ring_test(const Bus &bus, const char *fwDir, const char *chip, bool direct) {
