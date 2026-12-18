@@ -266,6 +266,18 @@ int pectin_pm_enable(const struct pectin_pm_host *host, int verbose) {
      * state, which enables every engine and memory level in the SMC. */
     r = hwmgr_handle_task(hwmgr, AMD_PP_TASK_COMPLETE_INIT, NULL);
     if (r) { printf("pm: switching to the performance state failed (%d)\n", r); return r; }
+    /* The card only runs compute here. amdgpu's COMPUTE profile (what ROCm
+     * selects) keeps the engine on its top two levels and lets memory
+     * clock up at low activity; the SMC still enforces the power and
+     * temperature limits and runs the fan curve. Short bursty work such as
+     * token generation otherwise never looks busy enough to leave level 0. */
+    {
+        long mode[1] = {PP_SMC_POWER_PROFILE_COMPUTE};
+        if (hwmgr->hwmgr_func->set_power_profile_mode(hwmgr, mode, 0))
+            printf("pm: selecting the compute power profile failed; clocks follow load\n");
+        else
+            printf("pm: compute power profile (engine on its top two levels)\n");
+    }
     if (verbose) pectin_pm_dump(hwmgr);
     printf("pm: DPM enabled\n");
     return 0;
