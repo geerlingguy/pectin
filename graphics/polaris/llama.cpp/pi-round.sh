@@ -12,6 +12,9 @@
 #   opsair OP NAME      test-backend-ops -o OP with MFCS_DUMP_AIR; allocas and their uses in kernels named *NAME*
 #   airgrep NAME        allocas, memcpy/memset and matrix loads/stores/phis in /tmp/pectin-air/NAME.ll
 #   dump NAME [ENV..]   llama-bench pp128 once; compile stats and code (hex) of kernels named *NAME*
+#   final NGL [ENV..]   Jeff's ai-benchmarks run on the 3B Q4_K_M (pp512, pp4096, pg4096+128, tg128, -r 2),
+#                       started in the background; log in /tmp/final-nglNGL.log (GPU when NGL > 0)
+#   finallog NGL        progress / result table of that run
 #   llama-mm            patch ~/llama.cpp for GGML_METAL_SIMDGROUP_MM (once) and rebuild it
 # MODEL defaults to the Llama 3.2 1B Q8_0 file in ~/llama.cpp. Any argument of
 # the form NAME=VALUE is exported first (e.g. GGML_METAL_SIMDGROUP_MM=1).
@@ -117,6 +120,17 @@ llama-mm)
     cmake --build build -j4 --target llama-simple llama-bench llama-eval-callback test-backend-ops > /tmp/round-build.log 2>&1
     echo "build exit $?"
     tail -3 /tmp/round-build.log
+    ;;
+final)
+    ngl=${1:-99}
+    log=/tmp/final-ngl$ngl.log
+    nohup ./build/bin/llama-bench -m models/Llama-3.2-3B-Instruct-Q4_K_M.gguf -n 128 -p 512,4096 -pg 4096,128 -ngl $ngl -r 2 > $log 2>&1 < /dev/null &
+    echo "started pid $! -> $log"
+    ;;
+finallog)
+    log=/tmp/final-ngl${1:-99}.log
+    grep -aE "^\||^build|error|failed|abort" $log
+    pgrep -f "llama-bench -m models/Llama-3.2-3B" > /dev/null && echo "(still running)" || echo "(finished)"
     ;;
 bench)
     [ -n "$1" ] && model=$1
