@@ -66,9 +66,9 @@ COMMON=(-arch arm64 -mmacosx-version-min=15.0 -O2 -g -Wall -Wextra -Wno-unused-p
 # _MTLDevice is Metal's private device base class: not in the SDK's stubs,
 # so it is looked up when the bundle loads into a process that has Metal.
 xcrun clang "${COMMON[@]}" -c "$PROJECT/graphics/compiler/mfcs_zstd_stubs.c" -o "$OUT/zstd_stubs.o"
-read -r -a MESA_LIBS < <(tr '\n' ' ' < "$PROJECT/build/pectin-aco/mesa.libs")
-read -r -a LLVM_LIBS < <("$LLVM_CONFIG" --link-static --libs core bitreader ipo instcombine scalaropts transformutils \
-    analysis target)
+# One path per line, and Pectin checkouts have no spaces (bash 3.2: no mapfile).
+MESA_LIBS=($(cat "$PROJECT/build/pectin-aco/mesa.libs"))
+LLVM_LIBS=($("$LLVM_CONFIG" --link-static --libs core bitreader ipo instcombine scalaropts transformutils analysis target))
 xcrun clang "${COMMON[@]}" -fno-objc-arc -I"$OUT" -I"$PROJECT/tools/graphics/amdgpu" -bundle "$HERE/device.m" \
     "$PACO" "${MESA_LIBS[@]}" "$OUT/zstd_stubs.o" -L"$("$LLVM_CONFIG" --libdir)" "${LLVM_LIBS[@]}" \
     -lc++ -lz -lexpat -framework Foundation -framework Metal -framework IOKit \
