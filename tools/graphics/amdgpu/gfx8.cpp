@@ -189,7 +189,6 @@ constexpr uint32_t SQ_IND_INDEX__AUTO_INCR = 1u << 12, SQ_IND_INDEX__FORCE_READ 
 constexpr uint32_t ixSQ_WAVE_STATUS = 0x12, ixSQ_WAVE_TRAPSTS = 0x13, ixSQ_WAVE_HW_ID = 0x14, ixSQ_WAVE_IB_STS = 0x17,
                    ixSQ_WAVE_PC_LO = 0x18, ixSQ_WAVE_PC_HI = 0x19, ixSQ_WAVE_SGPRS = 0x200;
 constexpr uint32_t SQ_WAVE_STATUS__VALID = 1u << 16;
-constexpr uint32_t GRBM_STATUS_SE__SPI_BUSY = 1u << 27, GRBM_STATUS_SE__TA_BUSY = 1u << 25;
 
 // SMC indirect registers (smu_7_1_3_d.h) and fields
 enum : uint32_t {
@@ -249,7 +248,7 @@ enum : uint32_t {
 };
 // Compute packets on the GFX ring carry SHADER_TYPE = 1 (vid.h PACKET3_COMPUTE).
 constexpr uint32_t packet3_compute(uint32_t op, uint32_t count) { return packet3(op, count) | 1u << 1; }
-constexpr uint32_t COHER_TCL1_ACTION_ENA = 1u << 22, COHER_TC_ACTION_ENA = 1u << 23, COHER_SH_KCACHE_ACTION_ENA = 1u << 27,
+constexpr uint32_t COHER_TC_WB_ACTION_ENA = 1u << 18, COHER_TCL1_ACTION_ENA = 1u << 22, COHER_TC_ACTION_ENA = 1u << 23, COHER_SH_KCACHE_ACTION_ENA = 1u << 27,
                    COHER_SH_ICACHE_ACTION_ENA = 1u << 29;
 constexpr uint32_t MTYPE_UC = 3, SH_MEM_ALIGNMENT_MODE_UNALIGNED = 3; // gfx_8_0_enum.h
 constexpr uint32_t WRITE_DATA_DST_SEL_MEMORY = 5u << 8, WR_CONFIRM = 1u << 20; // ENGINE_SEL 0 (ME)
@@ -1258,10 +1257,12 @@ struct Runner {
     Ring &ring;
     const Kernel &k;
     uint32_t seq = 0x7E570000;
+    uint64_t tableOffset = kTableOffset;
+    bool writeBackFirst = false; // ACQUIRE_MEM also writes the L2 back (TC_WB_ACTION_ENA)
 
     void bind(uint32_t slot, uint64_t offset, uint32_t size) const {
         const uint64_t a = g.mc(offset);
-        volatile uint32_t *e = g.cpu(kTableOffset + slot * PACO_TABLE_ENTRY_BYTES);
+        volatile uint32_t *e = g.cpu(tableOffset + slot * PACO_TABLE_ENTRY_BYTES);
         e[0] = uint32_t(a);
         e[1] = uint32_t(a >> 32);
         e[2] = size;
@@ -1273,9 +1274,10 @@ struct Runner {
     bool dispatch(uint32_t threads) {
         const uint32_t groups = (threads + k.h.local[0] - 1) / k.h.local[0];
         g.publish();
-        const uint64_t pgm = g.mc(kShaderOffset), table = g.mc(kTableOffset);
+        const uint64_t pgm = g.mc(kShaderOffset), table = g.mc(tableOffset);
         ring.emit(packet3(PACKET3_ACQUIRE_MEM, 5));
-        ring.emit(COHER_SH_ICACHE_ACTION_ENA | COHER_SH_KCACHE_ACTION_ENA | COHER_TC_ACTION_ENA | COHER_TCL1_ACTION_ENA);
+        ring.emit(COHER_SH_ICACHE_ACTION_ENA | COHER_SH_KCACHE_ACTION_ENA | COHER_TC_ACTION_ENA | COHER_TCL1_ACTION_ENA |
+                  (writeBackFirst ? COHER_TC_WB_ACTION_ENA : 0));
         ring.emit(0xffffffff);
         ring.emit(0xff);
         ring.emit(0);
@@ -1312,7 +1314,9 @@ uint8_t vram_byte(const Gpu &g, uint64_t off) { return uint8_t(*g.cpu(off & ~3ul
 // pectin_fill_buffer (graphics/compiler/mfcs_fill_buffer.metal): buffer 0 is
 // bound at the word holding the range's first byte, buffer 1 = uint4 {byte
 // offset in that word, length, value in all four bytes}. One thread per word.
-int check_fill_buffer(Runner &r) {
+// `isolate`: every case gets its own binding table and parameter block, so no
+// address the GPU read in an earlier case is read again.
+int check_fill_buffer(Runner &r, bool isolate) {
     struct Case {
         uint32_t word, first, length;
         uint8_t value;
@@ -1321,36 +1325,49 @@ int check_fill_buffer(Runner &r) {
         {0, 0, 4096, 0xa5}, {1, 1, 13, 0x3c}, {10, 3, 1, 0xe7}, {3, 2, 1000, 0x81},
         {0, 0, 2, 0x42},    {7, 1, 2, 0x99},  {0, 0, 65536, 0x5e}, {100, 3, 40000, 0x17},
     };
+    static_assert(sizeof cases / sizeof cases[0] * 512 <= kParamOffset - kTableOffset);
     constexpr uint32_t kSpan = 128u << 10; // bytes checked around each range
     int failures = 0;
-    for (const Case &c : cases) {
+    for (uint32_t n = 0; n < sizeof cases / sizeof cases[0]; ++n) {
+        const Case &c = cases[n];
+        r.tableOffset = kTableOffset + (isolate ? 512u * n : 0);
+        const uint64_t params = kParamOffset + (isolate ? 256u * n : 0);
         for (uint32_t i = 0; i < kSpan; i += 4) {
             uint32_t w = 0;
             for (uint32_t b = 0; b < 4; ++b) w |= uint32_t(uint8_t((i + b) * 7 + 3)) << (8 * b);
             *r.g.cpu(kBufferOffset + i) = w;
         }
-        volatile uint32_t *p = r.g.cpu(kParamOffset);
+        volatile uint32_t *p = r.g.cpu(params);
         p[0] = c.first;
         p[1] = c.length;
         p[2] = c.value * 0x01010101u;
         p[3] = 0;
         r.bind(0, kBufferOffset + 4u * c.word, kSpan - 4u * c.word);
-        r.bind(1, kParamOffset, 16);
+        r.bind(1, params, 16);
+        // what the CPU sees before the dispatch, for the failure report
+        r.g.publish();
+        r.g.invalidate();
+        const uint32_t seenP[3] = {p[0], p[1], p[2]}, seenW = *r.g.cpu(kBufferOffset);
         const uint32_t threads = (c.first + c.length + 3) / 4;
         const bool ran = r.dispatch(threads);
         const uint64_t lo = 4ull * c.word + c.first, hi = lo + c.length;
         uint32_t wrong = 0;
-        uint64_t firstBad = 0;
+        uint64_t firstBad = 0, lastBad = 0;
         for (uint64_t i = 0; i < kSpan; ++i) {
             const uint8_t want = i >= lo && i < hi ? c.value : uint8_t(i * 7 + 3);
-            if (vram_byte(r.g, kBufferOffset + i) != want && !wrong++) firstBad = i;
+            if (vram_byte(r.g, kBufferOffset + i) != want) {
+                if (!wrong++) firstBad = i;
+                lastBad = i;
+            }
         }
         const bool pass = ran && !wrong;
         printf("  fill bytes [%llu, %llu) with 0x%02x: %u threads, %s", (unsigned long long)lo,
                (unsigned long long)hi, c.value, threads, pass ? "PASS" : "FAIL");
         if (wrong)
-            printf(" (%u wrong bytes, first at %llu = 0x%02x)", wrong, (unsigned long long)firstBad,
-                   vram_byte(r.g, kBufferOffset + firstBad));
+            printf(" (%u wrong bytes in [%llu, %llu], first = 0x%02x; before the dispatch the CPU read params "
+                   "%u/%u/0x%08x, first word 0x%08x)",
+                   wrong, (unsigned long long)firstBad, (unsigned long long)lastBad,
+                   vram_byte(r.g, kBufferOffset + firstBad), seenP[0], seenP[1], seenP[2], seenW);
         printf("\n");
         failures += !pass;
     }
@@ -1377,8 +1394,18 @@ int gfx_run_kernel(const Bus &bus, const char *fwDir, const char *chip, bool dir
     for (uint32_t i = 0; i < k.h.code_dw; ++i) *g.cpu(kShaderOffset + 4u * i) = k.code[i];
     for (uint32_t i = 0; i < PACO_TABLE_SLOTS * PACO_TABLE_ENTRY_BYTES / 4; ++i) *g.cpu(kTableOffset + 4u * i) = 0;
     Runner r{g, ring, k};
-    printf("Running %s checks:\n", check);
-    const int failures = check_fill_buffer(r);
+    // Three passes over the same cases, to tell cache problems apart:
+    // as Linux syncs (ACQUIRE_MEM invalidate, EOP write-back), with an L2
+    // write-back before each dispatch too, and with fresh table addresses.
+    int failures = 0;
+    printf("Running %s checks, pass 1 (invalidate before, write back after each dispatch):\n", check);
+    failures += check_fill_buffer(r, false);
+    printf("Pass 2 (also write the L2 back before each dispatch):\n");
+    r.writeBackFirst = true;
+    failures += check_fill_buffer(r, false);
+    r.writeBackFirst = false;
+    printf("Pass 3 (a fresh binding table and parameters for every case):\n");
+    failures += check_fill_buffer(r, true);
     printf(failures ? "%d check(s) failed\n" : "All checks passed: the Metal kernel ran on the GPU.\n", failures);
     return failures ? 1 : 0;
 }
