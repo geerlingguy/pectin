@@ -1377,7 +1377,8 @@ static void print_op(uint32_t i, const PolarisOp *op) {
 }
 
 /* PECTIN_POLARIS_WATCH: see watch_note_upload. Holds gpuLock. */
-static void watch_check(const PolarisOp *ops, uint32_t count) {
+/* opIndex >= 0: called right after that operation ran on its own. */
+static void watch_check(const PolarisOp *ops, uint32_t count, int opIndex) {
     if (!gWatchInit) {
         gWatchInit = 1;
         const char *e = getenv("PECTIN_POLARIS_WATCH");
@@ -1402,9 +1403,10 @@ static void watch_check(const PolarisOp *ops, uint32_t count) {
     if (!gWatchCount || gWatchReports >= 12) return;
     /* the binding tables as the GPU read them, before the reads below reuse the arena */
     static uint32_t tables[24][PACO_TABLE_SLOTS * 4];
-    for (uint32_t i = 0; i < count && i < 24; ++i)
+    /* op i's table is tables[i], or tables[0] with opIndex */
+    for (uint32_t i = opIndex >= 0 ? (uint32_t)opIndex : 0; i < count && (opIndex >= 0 ? i == (uint32_t)opIndex : i < 24); ++i)
         if (ops[i].kind == OpDispatch && ops[i].dispatch->tableMc)
-            vram_read_any(tables[i], ops[i].dispatch->tableMc - gPol.fbMc, sizeof tables[i]);
+            vram_read_any(tables[opIndex >= 0 ? 0 : i], ops[i].dispatch->tableMc - gPol.fbMc, sizeof tables[0]);
     int any = 0, printedOps = 0;
     for (int w = 0; w < gWatchCount; ++w) {
         const uint32_t uploads = gWatchUploads[w];
@@ -1427,9 +1429,10 @@ static void watch_check(const PolarisOp *ops, uint32_t count) {
         }
         if (!changed) continue;
         any = 1;
-        fprintf(stderr, "[PectinPolaris] WATCH %d changed in commit %llu (%u ops): %llu bytes in +0x%llx..+0x%llx%s\n", w,
-                (unsigned long long)gPol.commitGen, count, (unsigned long long)changed, (unsigned long long)first,
-                (unsigned long long)last, uploads ? ", an upload covered it" : "");
+        fprintf(stderr, "[PectinPolaris] WATCH %d changed in commit %llu (%u ops)%s: %llu bytes in +0x%llx..+0x%llx%s\n", w,
+                (unsigned long long)gPol.commitGen, count, opIndex >= 0 ? ", by the op below" : "",
+                (unsigned long long)changed, (unsigned long long)first, (unsigned long long)last,
+                uploads ? ", an upload covered it" : "");
         const uint64_t at = first & ~15ull;
         fprintf(stderr, "[PectinPolaris]   was:");
         for (uint64_t i = at; i < at + 32 && i < gWatchLen[w]; ++i) fprintf(stderr, " %02x", gWatchSnap[w][i]);
@@ -1439,14 +1442,15 @@ static void watch_check(const PolarisOp *ops, uint32_t count) {
         memcpy(gWatchSnap[w], gWatchNow[w], gWatchLen[w]);
         if (uploads || printedOps) continue;
         printedOps = 1;
-        for (uint32_t i = 0; i < count && i < 24; ++i) {
+        for (uint32_t i = opIndex >= 0 ? (uint32_t)opIndex : 0; i < count && i < (opIndex >= 0 ? (uint32_t)opIndex + 1 : 24); ++i) {
             print_op(i, &ops[i]);
             if (ops[i].kind != OpDispatch || !ops[i].dispatch->tableMc) continue;
             fprintf(stderr, "[PectinPolaris]   table at MC 0x%llx as the GPU read it:",
                     (unsigned long long)ops[i].dispatch->tableMc);
+            const uint32_t *tb = tables[opIndex >= 0 ? 0 : i];
             for (uint32_t t = 0; t < PACO_TABLE_SLOTS; ++t)
-                if (tables[i][4 * t] | tables[i][4 * t + 1])
-                    fprintf(stderr, " [%u] 0x%x%08x+0x%x", t, tables[i][4 * t + 1], tables[i][4 * t], tables[i][4 * t + 2]);
+                if (tb[4 * t] | tb[4 * t + 1])
+                    fprintf(stderr, " [%u] 0x%x%08x+0x%x", t, tb[4 * t + 1], tb[4 * t], tb[4 * t + 2]);
             fprintf(stderr, "\n");
         }
     }
@@ -1682,7 +1686,15 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
     vram_barrier();
     const double t1 = now_s();
     const double gpu0 = gStats.gpu;
-    for (uint32_t i = 0; i < _opCount && ok; ++i) ok = record_op(&_ops[i]);
+    /* PECTIN_POLARIS_WATCH: each operation is its own submission, checked after it */
+    const int watchOps = gWatchCount > 0 && getenv("PECTIN_POLARIS_WATCH_OPS");
+    for (uint32_t i = 0; i < _opCount && ok; ++i) {
+        ok = record_op(&_ops[i]);
+        if (ok && watchOps) {
+            ok = batch_flush();
+            if (ok) watch_check(_ops, _opCount, (int)i);
+        }
+    }
     if (ok) {
         ok = batch_flush();
     } else {
@@ -1692,7 +1704,7 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
     const double t2 = now_s();
     for (uint32_t i = 0; i < _opCount && ok; ++i) finish_op(&_ops[i]);
     for (uint32_t i = 0; i < _opCount && ok; ++i) nan_check_op(&_ops[i]);
-    if (ok) watch_check(_ops, _opCount);
+    if (ok && !watchOps) watch_check(_ops, _opCount, -1);
     if (ok) verify_check();
     gStats.prepare += t1 - t0;
     gStats.record += (t2 - t1) - (gStats.gpu - gpu0);
