@@ -372,9 +372,17 @@ static struct {
     uint64_t mc, bytes, index, minBytes;
     int cached;
 } gHost;
-/* Round 26/27 (host-test): a CPU store to the "write-combined" mapping was
- * not visible to the GPU after a dsb, so the mapping behaves as cacheable:
- * clean and invalidate the lines around every GPU use (sys_dcache_flush). */
+/* Round 26-28 (host-test): a CPU store to the "write-combined" mapping was
+ * not visible to the GPU after a dsb, nor after sys_dcache_flush (a no-op on
+ * arm64 macOS, whose DMA is coherent): the mapping is cacheable and the Pi's
+ * PCIe doesn't snoop. Clean and invalidate by VA to the point of coherency
+ * around every GPU use. */
+static void dc_civac(const volatile void *p, uint64_t n) {
+    const uintptr_t end = (uintptr_t)p + n;
+    for (uintptr_t a = (uintptr_t)p & ~63ull; a < end; a += 64) __asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+#define sys_dcache_flush(p, n) dc_civac((p), (n))
 static void host_write(uint64_t offset, const void *src, uint64_t n) {
     volatile uint8_t *d = gHost.cpu + offset;
     if (gHost.cached) {

@@ -499,6 +499,25 @@ int host_test(int steps) {
     say("  +4096 (no flush): 0x%08x (want 0x%08x); +8192 (flushed): 0x%08x (want 0x%08x)", vw[3], seed | 2, vw[6],
         seed | 3);
     say("  CPU view: +4096 0x%08x, +8192 0x%08x", hw[1024], hw[2048]);
+    if (steps < 7) return 0;
+
+    say("step 7: CPU writes +12288 = 0x%08x, then 'dc civac' on it from user space (SIGILL here = not allowed),",
+        seed | 4);
+    say("        GPU reads it");
+    hw[3072] = seed | 4;
+    __asm__ volatile("dc civac, %0\n\tdsb sy" ::"r"(hw + 3072) : "memory");
+    say("  dc civac ran");
+    copy_dword(host + 12288, g_fbMc + data + 28);
+    if (!run("read civac'd word")) return 1;
+    say("  +12288 (dc civac): 0x%08x (want 0x%08x)", vw[7], seed | 4);
+
+    say("step 8: GPU writes +16384 = 0x%08x; CPU reads it twice (plain, then after dc civac)", seed | 5);
+    (void)hw[4096]; // pull the line into the CPU cache first, if the mapping is cacheable
+    write_dword(host + 16384, seed | 5);
+    if (!run("GPU write")) return 1;
+    const uint32_t plain = hw[4096];
+    __asm__ volatile("dc civac, %0\n\tdsb sy" ::"r"(hw + 4096) : "memory");
+    say("  plain read 0x%08x, after civac 0x%08x (want 0x%08x)", plain, hw[4096], seed | 5);
     say("RESULT: host memory steps done; exiting (a hang after this line is teardown)");
     return 0;
 }
