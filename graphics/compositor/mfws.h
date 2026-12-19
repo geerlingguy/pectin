@@ -336,6 +336,7 @@ struct mfws_rx_draw {
    unsigned nhandles;
    int drop;
    int reads;               /* SYNC: the caller only reads these surfaces (the VRAM copies stay valid) */
+   const char *why;         /* SYNC: who asks (statistics) */
 };
 void mfws_set_rx(int (*fn)(const struct mfws_rx_draw *));
 /* Runs before each draw while RX compositing is on, without mfws's lock: finishes V3D work queued outside

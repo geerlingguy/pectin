@@ -1368,11 +1368,12 @@ mfws_set_rx(int (*fn)(const struct mfws_rx_draw *))
  * them (reads), the copies' contents are forgotten too: the writer changes Pi RAM before the surface's
  * generation changes. */
 static void
-rx_sync_locked(const uint32_t *handles, unsigned n, bool drop, bool reads)
+rx_sync_locked(const uint32_t *handles, unsigned n, bool drop, bool reads, const char *why)
 {
    if (!g_rx.any || !g_rx_fn)
       return;
-   struct mfws_rx_draw r = { .op = MFWS_RX_SYNC, .handles = handles, .nhandles = n, .drop = drop, .reads = reads };
+   struct mfws_rx_draw r = { .op = MFWS_RX_SYNC, .handles = handles, .nhandles = n, .drop = drop, .reads = reads,
+                             .why = why };
    const uint64_t t0 = now_us();
    g_rx_fn(&r);
    g_rx.sync_us += now_us() - t0;
@@ -1397,7 +1398,7 @@ rx_poll_locked(void)
          logf_("mfws: RX flushes by intent %s", all ? "off (every flush is a writer)" : "on");
       g_rx.allsync = all;
       if (!on)
-         rx_sync_locked(NULL, 0, true, false);
+         rx_sync_locked(NULL, 0, true, false, "off");
    }
    if (g_rx.on && now - g_rx.last_log_us > 5000000u) {
       if (g_rx.last_log_us)
@@ -1973,8 +1974,8 @@ draw_locked(const struct mfws_draw *d)
    if (g_rx.any) { /* the V3D reads these and writes the destination: the RX 580's copies go back first */
       const uint32_t th[2] = { n.used[0] ? d->tex[0].handle : 0, n.used[1] ? d->tex[1].handle : 0 };
       if (th[0] || th[1])
-         rx_sync_locked(th, 2, false, true);
-      rx_sync_locked(&d->dst.handle, 1, false, false); /* the V3D's write changes its generation */
+         rx_sync_locked(th, 2, false, true, "v3d draw tex");
+      rx_sync_locked(&d->dst.handle, 1, false, false, "v3d draw dst"); /* the V3D's write changes its generation */
    }
    if (g_cap.armed)
       cap_record_locked(key | cp_key | (uint64_t)((f16 && d->unbounded) ? 1u : 0u) << 44 | (uint64_t)tiled << 46, &n, dp,
@@ -2562,7 +2563,7 @@ mfws_clear(uint32_t conn, const struct mfws_surface *dst, const float rgba[4])
        (uint64_t)dst->bo_offset + (uint64_t)dst->pitch * dst->height <= dst->len) {
       pthread_mutex_lock(&g_lock);
       if (init_locked(conn)) {
-         rx_sync_locked(&dst->handle, 1, false, false); /* the clear changes its generation */
+         rx_sync_locked(&dst->handle, 1, false, false, "clear"); /* the clear changes its generation */
          if (g_batch.active && (!same_surface(&g_batch.dst, dst) || g_batch.draws > 0))
             submit_batch_locked(false);
          if (!g_dead && !g_batch.active && begin_locked(dst, MF_LOAD_CLEAR, c)) {
@@ -2678,7 +2679,7 @@ mfws_flush(void)
    const uint64_t t0 = mf_perf_now_ns();
    pthread_mutex_lock(&g_lock);
    const bool had_work = flush_locked();
-   rx_sync_locked(NULL, 0, false, false); /* the caller may use any surface (later writes change its generation) */
+   rx_sync_locked(NULL, 0, false, false, "flush"); /* the caller may use any surface (later writes change its generation) */
    pthread_mutex_unlock(&g_lock);
    mf_perf_record_flush((uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0)),
                         mf_perf_now_ns() - t0, had_work);
@@ -2697,14 +2698,14 @@ mfws_flush_rw(const uint32_t *reads, unsigned nr, const uint32_t *writes, unsign
    pthread_mutex_lock(&g_lock);
    const bool had_work = flush_locked();
    if (g_rx.allsync) {
-      rx_sync_locked(NULL, 0, false, false);
+      rx_sync_locked(NULL, 0, false, false, "flush_rw allsync");
    } else {
       if (nr == MFWS_RW_ALL)
-         rx_sync_locked(NULL, 0, false, true);
+         rx_sync_locked(NULL, 0, false, true, "flush_rw read all");
       else if (nr)
-         rx_sync_locked(reads, nr, false, true);
+         rx_sync_locked(reads, nr, false, true, "flush_rw read");
       if (nw)
-         rx_sync_locked(writes, nw, false, false);
+         rx_sync_locked(writes, nw, false, false, "flush_rw write");
    }
    pthread_mutex_unlock(&g_lock);
    mf_perf_record_flush((uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0)),
@@ -2736,7 +2737,7 @@ mfws_flush_for(const uint32_t *handles, unsigned n)
    for (int k = 0; k < NSUB; k++)
       had_work = had_work || g_slots[k].pending;
    wait_all_locked();
-   rx_sync_locked(handles, n, false, false);
+   rx_sync_locked(handles, n, false, false, "flush_for");
    pthread_mutex_unlock(&g_lock);
    mf_perf_record_flush((uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0)),
                         mf_perf_now_ns() - t0, had_work);

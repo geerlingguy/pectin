@@ -43,6 +43,7 @@ typedef struct {
     uint64_t used;
     uint64_t gen;            /* the surface's content generation the copy matches (0: unknown) */
     int awaiting;            /* drawn; the new generation comes with MFWS_RX_NOTE */
+    int tex;                 /* a texture cache copy (rx_texcache): bytes as rows of 'pitch', never drawn into */
 } RxSurf;
 
 static struct {
@@ -59,7 +60,12 @@ static struct {
     int ninplace;                 /* > RX_INPLACE: too many to list */
     uint64_t tick, resident;
     uint64_t logAt, draws, uploads, upBytes, downs, downBytes, drops, evicts, waits, waitTicks, vramTex, v3dTex, stale;
-    uint64_t syncs, syncWaits, submits;
+    uint64_t syncs, syncWaits, submits, texCached, texBytes;
+    struct { uint32_t handle, va; uint64_t gen, tick; } seen[64]; /* textures read in place, by generation */
+    uint64_t texCheckAt, seenTick;
+    struct { const char *why; uint64_t n, bytes; } lost[12];  /* writer syncs that forgot a copy's contents */
+    struct { uint32_t handle, pitch, rows; uint64_t n, bytes; } lostDst[8];
+    int noTexCache;          /* /private/tmp/pectin_ws_rx_notexcache: textures are always read in place (A/B) */
     uint64_t throughAt;
     int through;             /* /private/tmp/pectin_ws_rx_through: write each draw back and forget it (diagnostic) */
 } gRx;
@@ -306,6 +312,7 @@ static RxSurf *rx_dest(uint32_t handle, uint32_t va, uint32_t pitch, uint32_t ro
         s->gen = gen;
     }
     if (s) {
+        s->tex = 0;
         if (!rx_ensure(s, need[0], need[1], need[2], need[3])) { rx_wait(); rx_free(s); return NULL; }
         return s;
     }
@@ -342,20 +349,97 @@ static RxSurf *rx_dest(uint32_t handle, uint32_t va, uint32_t pitch, uint32_t ro
     return s;
 }
 
+/* A texture the card reads in place: the second time it is read at the same content generation it is
+ * uploaded whole, and later draws read it from VRAM until its generation changes (a window that moves
+ * crosses PCIe once). bytes: what the binding can reach from va (the rest of its BO). */
+static RxSurf *rx_texcache(uint32_t handle, uint32_t va, uint32_t bytes, uint64_t gen, const uint32_t keep[2]) {
+    const uint64_t now = mach_absolute_time();
+    if (now - gRx.texCheckAt > 27000000ull) { /* ~0.5 s */
+        gRx.texCheckAt = now;
+        const int fd = open("/private/tmp/pectin_ws_rx_notexcache", 0);
+        if (fd >= 0) close(fd);
+        if ((fd >= 0) != gRx.noTexCache) mfws_rx_logf("mfws: RX texture cache %s", fd >= 0 ? "off" : "on");
+        gRx.noTexCache = fd >= 0;
+    }
+    if (gRx.noTexCache || !gen || !handle || (va & 15u) || bytes < 4096u || bytes > (32u << 20)) return NULL;
+    int hit = -1, old = 0;
+    for (int i = 0; i < 64; i++) {
+        if (gRx.seen[i].handle == handle && gRx.seen[i].va == va) { hit = i; break; }
+        if (gRx.seen[i].tick < gRx.seen[old].tick) old = i;
+    }
+    if (hit < 0 || gRx.seen[hit].gen != gen) {
+        const int k = hit < 0 ? old : hit;
+        gRx.seen[k].handle = handle; gRx.seen[k].va = va; gRx.seen[k].gen = gen; gRx.seen[k].tick = ++gRx.seenTick;
+        return NULL;
+    }
+    gRx.seen[hit].tick = ++gRx.seenTick;
+    uint32_t pitch = 4096;
+    while (pitch > 16 && bytes % pitch) pitch >>= 1;
+    if (bytes % pitch) return NULL;
+    const uint32_t rows = bytes / pitch;
+    RxSurf *s = rx_find(handle, va);
+    if (s && (!s->tex || s->pitch != pitch || s->rows != rows || s->dirty)) return NULL;
+    if (!s) {
+        /* room, as for destinations */
+        for (;;) {
+            RxSurf *slot = NULL, *lru = NULL;
+            for (int i = 0; i < RX_SURFS; i++) {
+                RxSurf *c = &gRx.surf[i];
+                if (!c->buf) { if (!slot) slot = c; continue; }
+                if ((keep[0] && c->handle == keep[0]) || (keep[1] && c->handle == keep[1]) || c->used == gRx.tick) continue;
+                if (!lru || c->used < lru->used) lru = c;
+            }
+            if (slot && gRx.resident + bytes <= RX_VRAM_BUDGET) { s = slot; break; }
+            if (!lru) return NULL;
+            rx_writeback(lru);
+            rx_wait();
+            rx_free(lru);
+            gRx.evicts++;
+        }
+        id buf = ((id (*)(id, SEL, NSUInteger, NSUInteger))objc_msgSend)(gRx.dev, @selector(newBufferWithLength:options:),
+                                                                        (NSUInteger)bytes, RX_PRIVATE);
+        if (!buf) return NULL;
+        s->handle = handle; s->va = va; s->pitch = pitch; s->rows = rows; s->bytes = bytes; s->buf = buf; s->tex = 1;
+        gRx.resident += bytes;
+    }
+    s->vx0 = s->vx1 = s->vy0 = s->vy1 = 0;
+    if (!rx_ensure(s, 0, pitch, 0, rows)) { rx_wait(); rx_free(s); return NULL; }
+    s->gen = gen;
+    s->awaiting = 0;
+    gRx.texCached++;
+    gRx.texBytes += bytes;
+    return s;
+}
+
 static void rx_log(void) {
     const uint64_t now = mach_absolute_time();
     if (now - gRx.logAt < 270000000ull) return; /* ~5 s at the Pi's 54 MHz timebase */
     if (gRx.logAt)
         mfws_rx_logf("rx vram: %llu draws, textures %llu from VRAM %llu in place, %llu uploads %.1f MB (%llu stale), "
                      "%llu writebacks %.1f MB, %llu drops, %llu evictions, %.0f MB resident, %llu waits %.1f ms, "
-                     "%llu of %llu syncs waited, %llu submissions",
+                     "%llu of %llu syncs waited, %llu submissions, %llu textures cached %.1f MB",
                      (unsigned long long)gRx.draws, (unsigned long long)gRx.vramTex, (unsigned long long)gRx.v3dTex,
                      (unsigned long long)gRx.uploads, gRx.upBytes / 1e6, (unsigned long long)gRx.stale,
                      (unsigned long long)gRx.downs,
                      gRx.downBytes / 1e6, (unsigned long long)gRx.drops, (unsigned long long)gRx.evicts,
                      gRx.resident / 1e6, (unsigned long long)gRx.waits, gRx.waitTicks / 54e3,
                      (unsigned long long)gRx.syncWaits, (unsigned long long)gRx.syncs,
-                     (unsigned long long)gRx.submits);
+                     (unsigned long long)gRx.submits, (unsigned long long)gRx.texCached, gRx.texBytes / 1e6);
+    if (gRx.logAt) {
+        char line[1024];
+        int at = snprintf(line, sizeof(line), "rx lost by:");
+        for (int k = 0; k < 12 && gRx.lost[k].why && at < (int)sizeof(line) - 80; k++)
+            at += snprintf(line + at, sizeof(line) - at, " [%s] %llu %.1f MB;", gRx.lost[k].why,
+                           (unsigned long long)gRx.lost[k].n, gRx.lost[k].bytes / 1e6);
+        mfws_rx_logf("%s", line);
+        at = snprintf(line, sizeof(line), "rx lost on:");
+        for (int i = 0; i < 8 && at < (int)sizeof(line) - 80; i++)
+            if (gRx.lostDst[i].n)
+                at += snprintf(line + at, sizeof(line) - at, " bo %u %ux%u: %llu %.1f MB;", gRx.lostDst[i].handle,
+                               gRx.lostDst[i].pitch, gRx.lostDst[i].rows, (unsigned long long)gRx.lostDst[i].n,
+                               gRx.lostDst[i].bytes / 1e6);
+        mfws_rx_logf("%s", line);
+    }
     gRx.logAt = now;
 }
 
@@ -385,6 +469,7 @@ static int rx_draw(const struct mfws_rx_draw *r) {
             if (t[i]->dirty) { rx_writeback(t[i]); rx_wait(); }
             t[i] = NULL;
         }
+        if (!t[i] && r->handle[i]) t[i] = rx_texcache(r->handle[i], rh->va[i], rh->size[i], r->gen[i], keep);
         if (t[i]) { t[i]->used = gRx.tick; gRx.vramTex++; }
         else if (r->handle[i]) {
             fmt |= i ? RX_FMT_V3D_TEX1 : RX_FMT_V3D_TEX0;
@@ -433,6 +518,23 @@ static int rx_draw(const struct mfws_rx_draw *r) {
     return 1;
 }
 
+/* statistics: a writer sync forgot what copy s held */
+static void rx_lost(const char *why, const RxSurf *s) {
+    const uint64_t b = (uint64_t)(s->vx1 - s->vx0) * (s->vy1 - s->vy0);
+    if (!why) why = "?";
+    int k = 0;
+    while (k < 12 && gRx.lost[k].why && strcmp(gRx.lost[k].why, why)) k++;
+    if (k < 12) { gRx.lost[k].why = why; gRx.lost[k].n++; gRx.lost[k].bytes += b; }
+    int j = -1, least = 0;
+    for (int i = 0; i < 8; i++) {
+        if (gRx.lostDst[i].n && gRx.lostDst[i].handle == s->handle) { j = i; break; }
+        if (gRx.lostDst[i].bytes < gRx.lostDst[least].bytes) least = i;
+    }
+    if (j < 0) { j = least; memset(&gRx.lostDst[j], 0, sizeof(gRx.lostDst[j])); gRx.lostDst[j].handle = s->handle; }
+    gRx.lostDst[j].pitch = s->pitch; gRx.lostDst[j].rows = s->rows;
+    gRx.lostDst[j].n++; gRx.lostDst[j].bytes += b;
+}
+
 static void rx_sync(const struct mfws_rx_draw *r) {
     RxSurf *hit[RX_SURFS];
     int n = 0;
@@ -446,6 +548,7 @@ static void rx_sync(const struct mfws_rx_draw *r) {
         if (!match) continue;
         wait |= s->dirty;
         rx_writeback(s);
+        if (!r->reads && s->vx1 > s->vx0 && s->vy1 > s->vy0) rx_lost(r->why, s);
         if (!r->reads) { /* a writer: Pi RAM changes before the generation does, so the copy holds nothing now */
             s->vx0 = s->vx1 = s->vy0 = s->vy1 = 0;
             s->gen = 0;
