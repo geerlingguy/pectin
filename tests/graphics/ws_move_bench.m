@@ -5,7 +5,7 @@
 // Command Line Tools and start it through `open`, which works over SSH:
 //
 //   mkdir -p ~/WSMoveBench.app/Contents/MacOS
-//   clang -fobjc-arc -O2 -framework Cocoa -o ~/WSMoveBench.app/Contents/MacOS/WSMoveBench ws_move_bench.m
+//   clang -fobjc-arc -O2 -framework Cocoa -framework QuartzCore -o ~/WSMoveBench.app/Contents/MacOS/WSMoveBench ws_move_bench.m
 //   open -W ~/WSMoveBench.app --args SECONDS [WIDTHxHEIGHT]
 //
 // Needs no permission: the app moves only its own window. The window holds a
