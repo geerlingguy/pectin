@@ -44,9 +44,12 @@
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/TypeBasedAliasAnalysis.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/Constants.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PassInstrumentation.h"
 #include "llvm/IR/PassManager.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/Transforms/IPO/AlwaysInliner.h"
@@ -147,6 +150,114 @@ struct MarkMatrixLoopsForUnroll : PassInfoMixin<MarkMatrixLoopsForUnroll> {
    }
 };
 
+/* air2nir keeps only lanes 0 and 1 of a <64 x T> simdgroup matrix (the thread's own elements).
+ * Once the matrix arrays are SSA values, InstCombine merges thread_elements() writes into
+ * shufflevectors that park a value in a higher lane of one <64 x T> and move it to lane 0 or 1
+ * of another (shuffle <4 x float> %v to lane 3, then take lane 67 of that), which the vec2 view
+ * loses. So every <64 x T> shufflevector is rebuilt here as two insertelements of the scalars
+ * that end up in lanes 0 and 1, traced through the chain of shuffles and inserts; extracts of
+ * such a lane get the traced scalar too. Must run after the last InstCombine (which would fold
+ * the inserts back into shuffles). */
+static bool
+is_matrix_vec(Type *t)
+{
+   auto *vt = dyn_cast<FixedVectorType>(t);
+   return vt && vt->getNumElements() == 64;
+}
+
+/* the scalar in lane i of v as (vector, lane) to extract from, or {nullptr} for poison */
+struct LaneSrc { Value *vec; Value *scalar; unsigned lane; };
+
+static LaneSrc
+trace_lane(Value *v, unsigned i, unsigned depth)
+{
+   if (depth > 64)
+      return {v, nullptr, i};
+   if (auto *sv = dyn_cast<ShuffleVectorInst>(v)) {
+      int m = sv->getMaskValue(i);
+      if (m < 0)
+         return {nullptr, nullptr, 0};
+      unsigned n0 = cast<FixedVectorType>(sv->getOperand(0)->getType())->getNumElements();
+      return (unsigned)m < n0 ? trace_lane(sv->getOperand(0), m, depth + 1)
+                              : trace_lane(sv->getOperand(1), m - n0, depth + 1);
+   }
+   if (auto *ie = dyn_cast<InsertElementInst>(v)) {
+      if (auto *ci = dyn_cast<ConstantInt>(ie->getOperand(2))) {
+         if (ci->getZExtValue() == i)
+            return {nullptr, ie->getOperand(1), 0};
+         return trace_lane(ie->getOperand(0), i, depth + 1);
+      }
+      return {v, nullptr, i};
+   }
+   if (isa<PoisonValue>(v) || isa<UndefValue>(v))
+      return {nullptr, nullptr, 0};
+   if (auto *c = dyn_cast<Constant>(v))
+      if (Constant *e = c->getAggregateElement(i))
+         return {nullptr, e, 0};
+   return {v, nullptr, i};
+}
+
+static Value *
+materialize_lane(const LaneSrc &s, Type *elt, Instruction *before)
+{
+   if (s.scalar)
+      return s.scalar;
+   if (!s.vec)
+      return PoisonValue::get(elt);
+   /* lanes past 1 of an untraceable matrix are what air2nir drops anyway */
+   if (is_matrix_vec(s.vec->getType()) && s.lane >= 2)
+      return PoisonValue::get(elt);
+   IRBuilder<> b(before);
+   return b.CreateExtractElement(s.vec, b.getInt64(s.lane));
+}
+
+struct FoldMatrixLaneShuffles : PassInfoMixin<FoldMatrixLaneShuffles> {
+   PreservedAnalyses run(Function &f, FunctionAnalysisManager &)
+   {
+      SmallVector<std::pair<Instruction *, Value *>, 64> repl;
+      for (Instruction &i : instructions(f)) {
+         if (auto *sv = dyn_cast<ShuffleVectorInst>(&i)) {
+            if (!is_matrix_vec(sv->getType()))
+               continue;
+            Type *elt = cast<FixedVectorType>(sv->getType())->getElementType();
+            Value *l0 = materialize_lane(trace_lane(sv, 0, 0), elt, sv);
+            Value *l1 = materialize_lane(trace_lane(sv, 1, 0), elt, sv);
+            IRBuilder<> b(sv);
+            Value *n = b.CreateInsertElement(PoisonValue::get(sv->getType()), l0, b.getInt64(0));
+            n = b.CreateInsertElement(n, l1, b.getInt64(1));
+            repl.push_back({sv, n});
+         } else if (auto *ee = dyn_cast<ExtractElementInst>(&i)) {
+            auto *ci = dyn_cast<ConstantInt>(ee->getIndexOperand());
+            if (!ci || !is_matrix_vec(ee->getVectorOperand()->getType()))
+               continue;
+            LaneSrc s = trace_lane(ee->getVectorOperand(), (unsigned)ci->getZExtValue(), 0);
+            if (s.vec == ee->getVectorOperand())
+               continue;
+            repl.push_back({ee, materialize_lane(s, ee->getType(), ee)});
+         }
+      }
+      if (repl.empty())
+         return PreservedAnalyses::all();
+      for (auto &r : repl)
+         r.first->replaceAllUsesWith(r.second);
+      for (auto &r : repl)
+         if (r.first->use_empty())
+            r.first->eraseFromParent();
+      /* the shuffles feeding the removed ones */
+      bool again = true;
+      while (again) {
+         again = false;
+         for (Instruction &i : make_early_inc_range(instructions(f)))
+            if ((isa<ShuffleVectorInst>(i) || isa<InsertElementInst>(i) || isa<ExtractElementInst>(i)) &&
+                i.use_empty()) {
+               i.eraseFromParent();
+               again = true;
+            }
+      }
+      return PreservedAnalyses::none();
+   }
+};
+
 extern "C" int
 mf_air_run_cleanup_passes(LLVMModuleRef mod)
 {
@@ -228,6 +339,7 @@ mf_air_run_cleanup_passes(LLVMModuleRef mod)
       fpm.addPass(InstCombinePass());
       fpm.addPass(SimplifyCFGPass());
       fpm.addPass(LowerSwitchPass());   /* SimplifyCFG turns compare chains back into switches */
+      fpm.addPass(FoldMatrixLaneShuffles());
    }
 
    ModulePassManager mpm;
