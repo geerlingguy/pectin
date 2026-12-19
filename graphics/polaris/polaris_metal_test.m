@@ -905,7 +905,7 @@ static int replay(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *dir) {
     int nk = 0;
     unsigned files = 0, ran = 0, skipped = 0, failedDraws = 0;
     uint64_t allPx = 0, allBad = 0;
-    for (NSString *name in names) {
+    for (NSString *name in names) @autoreleasepool { /* each draw's file and buffers (up to ~50 MB) freed per draw */
         if (![name hasPrefix:@"draw-"] || ![name hasSuffix:@".bin"]) continue;
         NSData *file = [NSData dataWithContentsOfFile:[@(dir) stringByAppendingPathComponent:name]];
         const uint8_t *b = file.bytes;
@@ -957,6 +957,7 @@ static int replay(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *dir) {
         if (sc[2] <= sc[0] || sc[3] <= sc[1]) { skipped++; continue; }
         const size_t recBytes = sizeof(struct mfwsp_header) + vertBytes;
         id<MTLBuffer> rec = [dev newBufferWithLength:recBytes options:MTLResourceStorageModeShared];
+        if (!rec) { failedDraws++; continue; } /* out of VRAM */
         struct mfwsp_header *hd = rec.contents;
         float *v = (float *)(hd + 1);
         memcpy(v, verts, vertBytes);
@@ -982,6 +983,7 @@ static int replay(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *dir) {
             tb[t] = tex[t] ? [dev newBufferWithBytes:tex[t] length:h.tex[t].bytes options:MTLResourceStorageModeShared]
                            : [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
         id<MTLBuffer> dst = [dev newBufferWithBytes:before length:rectBytes options:MTLResourceStorageModeShared];
+        if (!par || !tb[0] || !tb[1] || !dst) { failedDraws++; continue; } /* out of VRAM */
         BOOL okRun = YES;
         double ms = 0;
         if (ex > ox && ey > oy) {

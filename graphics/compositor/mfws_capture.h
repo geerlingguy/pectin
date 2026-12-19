@@ -4,7 +4,7 @@
  * mfws.c writes /private/tmp/mfws_cap/draw-NNNNN.bin while /private/tmp/pectin_ws_capture holds "COUNT
  * [STRIDE]": the next COUNT draws (every STRIDE-th) the GPU path takes. Each capture flushes and waits
  * for the V3D before and after its draw, so WindowServer slows down while capturing. When COUNT draws are
- * written the flag file is renamed to pectin_ws_capture.done.
+ * written the flag file is ignored until it changes (touch or rewrite it to capture again; rm is fine too).
  *
  * File: struct mfws_cap_head, then param_bytes of draw parameters (mfws's struct draw_params, the texture
  * pitches and plane offsets rewritten for the textures as stored here), 3 * ntri vertices of

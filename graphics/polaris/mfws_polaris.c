@@ -260,10 +260,24 @@ build_cs(uint64_t key, int dst_fmt)
                                        nir_iand(b, inside(b, e1, pos[2], pos[0], sgn), inside(b, e2, pos[0], pos[1], sgn))));
       nir_if *any = nir_push_if(b, nir_vote_any(b, 1, cov));
       {
-         nir_def *ia = nir_frcp(b, nir_bcsel(b, nir_feq_imm(b, area, 0.0), nir_imm_float(b, 1.0f), area));
-         nir_def *w0 = nir_fmul(b, e0, ia), *w1 = nir_fmul(b, e1, ia), *w2 = nir_fmul(b, e2, ia);
-         nir_store_var(b, L.uv, nir_fadd(b, nir_fadd(b, nir_fmul(b, uv[0], w0), nir_fmul(b, uv[1], w1)), nir_fmul(b, uv[2], w2)), 0xf);
-         nir_store_var(b, L.col, nir_fadd(b, nir_fadd(b, nir_fmul(b, col[0], w0), nir_fmul(b, col[1], w1)), nir_fmul(b, col[2], w2)), 0xf);
+         /* Varyings as plane equations from vertex 0, like the V3D's interpolator: exact at the vertex and
+          * exactly linear in x and y, so mirror-symmetric pixels get equal values (barycentrics through
+          * rcp(area) did not, which flipped SDF normals at diagonal ties). The gradients are uniform. */
+         nir_def *d1 = nir_fsub(b, pos[1], pos[0]), *d2 = nir_fsub(b, pos[2], pos[0]);
+         nir_def *d1x = nir_channel(b, d1, 0), *d1y = nir_channel(b, d1, 1);
+         nir_def *d2x = nir_channel(b, d2, 0), *d2y = nir_channel(b, d2, 1);
+         nir_def *det = nir_fsub(b, nir_fmul(b, d1x, d2y), nir_fmul(b, d2x, d1y));
+         nir_def *idet = nir_frcp(b, nir_bcsel(b, nir_feq_imm(b, det, 0.0), nir_imm_float(b, 1.0f), det));
+         nir_def *rel = nir_fsub(b, p, pos[0]);
+         nir_def *rx = nir_channel(b, rel, 0), *ry = nir_channel(b, rel, 1);
+         nir_def *v4[2][3] = {{uv[0], uv[1], uv[2]}, {col[0], col[1], col[2]}};
+         nir_variable *dstv[2] = {L.uv, L.col};
+         for (int k = 0; k < 2; k++) {
+            nir_def *a1 = nir_fsub(b, v4[k][1], v4[k][0]), *a2 = nir_fsub(b, v4[k][2], v4[k][0]);
+            nir_def *ddx = nir_fmul(b, nir_fsub(b, nir_fmul(b, a1, d2y), nir_fmul(b, a2, d1y)), idet);
+            nir_def *ddy = nir_fmul(b, nir_fsub(b, nir_fmul(b, a2, d1x), nir_fmul(b, a1, d2x)), idet);
+            nir_store_var(b, dstv[k], nir_fadd(b, v4[k][0], nir_fadd(b, nir_fmul(b, ddx, rx), nir_fmul(b, ddy, ry))), 0xf);
+         }
          nir_store_var(b, L.kill, nir_imm_false(b), 0x1);
          nir_cf_reinsert(&body, b->cursor);
          b->cursor = nir_after_cf_list(&any->then_list);

@@ -1268,6 +1268,7 @@ static struct {
    int left, stride, count;   /* draws still to write, every stride-th, draws seen */
    uint32_t seq;
    uint64_t check_us;
+   struct stat done_st; /* the trigger file as it was when its capture finished (rename is not allowed: sticky /tmp) */
 } g_cap; /* under g_lock */
 
 static void
@@ -2014,7 +2015,12 @@ cap_poll_locked(void)
    const uint64_t now = now_us();
    if (g_cap.left <= 0 && (now - g_cap.check_us > 500000u || !g_cap.check_us)) {
       g_cap.check_us = now;
-      FILE *f = fopen("/private/tmp/pectin_ws_capture", "r");
+      struct stat st;
+      FILE *f = NULL;
+      if (stat("/private/tmp/pectin_ws_capture", &st) == 0 &&
+          (st.st_ino != g_cap.done_st.st_ino || st.st_mtimespec.tv_sec != g_cap.done_st.st_mtimespec.tv_sec ||
+           st.st_mtimespec.tv_nsec != g_cap.done_st.st_mtimespec.tv_nsec || st.st_size != g_cap.done_st.st_size))
+         f = fopen("/private/tmp/pectin_ws_capture", "r");
       if (f) {
          int count = 0, stride = 1;
          const int got = fscanf(f, "%d %d", &count, &stride);
@@ -2027,7 +2033,7 @@ cap_poll_locked(void)
             chmod("/private/tmp/mfws_cap", 0777);
             logf_("mfws: capturing %d draws (every %d) to /private/tmp/mfws_cap", count, g_cap.stride);
          } else {
-            rename("/private/tmp/pectin_ws_capture", "/private/tmp/pectin_ws_capture.done");
+            g_cap.done_st = st; /* not a request: ignore it until it changes */
          }
       }
    }
@@ -2162,7 +2168,8 @@ cap_draw_locked(const struct mfws_draw *d)
          fclose(f);
       }
       if (--g_cap.left <= 0) {
-         rename("/private/tmp/pectin_ws_capture", "/private/tmp/pectin_ws_capture.done");
+         if (stat("/private/tmp/pectin_ws_capture", &g_cap.done_st) != 0)
+            memset(&g_cap.done_st, 0, sizeof(g_cap.done_st)); /* rewrite or touch the file to capture again */
          logf_("mfws: capture done (%u files)", g_cap.seq);
       }
    }
