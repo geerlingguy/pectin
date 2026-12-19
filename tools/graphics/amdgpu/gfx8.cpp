@@ -710,9 +710,14 @@ void program_mc(const Gpu &g) {
     g.wr(mmMC_VM_AGP_BASE, uint32_t(kAgpStart >> 22));
     g.wr(mmMC_VM_AGP_BOT, uint32_t(kAgpStart >> 22));
     g.wr(mmMC_VM_AGP_TOP, uint32_t((kAgpStart + kAgpBytes - 1) >> 22));
-    g.wr(mmMC_VM_SYSTEM_APERTURE_LOW_ADDR, uint32_t((g.fbStart < kAgpStart ? g.fbStart : kAgpStart) >> 12));
-    g.wr(mmMC_VM_SYSTEM_APERTURE_HIGH_ADDR,
-         uint32_t((g.fbEnd > kAgpStart + kAgpBytes - 1 ? g.fbEnd : kAgpStart + kAgpBytes - 1) >> 12));
+    // The system aperture spans the whole 40-bit MC space, so every VMID 0
+    // address outside VRAM and the AGP aperture (a null or stale pointer in a
+    // shader, an unbound slot) lands on the scratch page. Outside it the MC
+    // passes the address to PCIe unchanged, and now that the card may bus
+    // master, bus 0..2 GiB is the Pi's RAM (BCM2712 inbound BAR2): a stray
+    // write there corrupts the kernel.
+    g.wr(mmMC_VM_SYSTEM_APERTURE_LOW_ADDR, 0);
+    g.wr(mmMC_VM_SYSTEM_APERTURE_HIGH_ADDR, uint32_t(((1ull << 40) - 1) >> 12));
     printf("  AGP aperture: MC 0x%llx-0x%llx = PCIe bus addresses (host memory)\n", (unsigned long long)kAgpStart,
            (unsigned long long)(kAgpStart + kAgpBytes - 1));
     g.wr(mmMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR, uint32_t(g.mc(kScratchPageOffset) >> 12));
