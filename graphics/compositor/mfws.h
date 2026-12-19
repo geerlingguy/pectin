@@ -329,6 +329,7 @@ struct mfws_rx_draw {
    const uint32_t *handles; /* SYNC */
    unsigned nhandles;
    int drop;
+   int reads;               /* SYNC: the caller only reads these surfaces (the VRAM copies stay valid) */
 };
 void mfws_set_rx(int (*fn)(const struct mfws_rx_draw *));
 /* The caller marked a destination mfws_draw just drew with a new content generation (MFWS_RX_NOTE). */
