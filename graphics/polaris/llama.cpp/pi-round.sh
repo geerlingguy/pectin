@@ -17,6 +17,7 @@
 #   finallog NGL        progress / result table of that run
 #   prof pp|tg [MODEL]  per-kernel GPU time (PECTIN_POLARIS_PROFILE=1) for pp512 or tg32, default the 3B Q4_K_M
 #   stats pp|tg [MODEL] normal batched run with PECTIN_POLARIS_STATS=1 (time split: upload, record, GPU wait)
+#   airpp NAME          AIR of kernels named *NAME* from a 3B pp128 run: blocks, matrix ops, allocas, barriers
 #   dumppp NAME         same as dumptg for a pp128 run
 #   dumptg NAME         3B Q4_K_M tg4: compile stats of all kernels and the code (hex) of the last *NAME* variant
 #   llama-mm            patch ~/llama.cpp for GGML_METAL_SIMDGROUP_MM (once) and rebuild it
@@ -125,6 +126,13 @@ prof|stats)
     ./build/bin/llama-bench -m $m -ngl 99 -lm none "${t[@]}" -r 1 > /tmp/round-$step.log 2>&1
     echo "exit $?"
     grep -aE "^\||error|failed|PectinPolaris\]" /tmp/round-$step.log | head -45 | cut -c1-260
+    ;;
+airpp)
+    rm -rf /tmp/pectin-air && mkdir -p /tmp/pectin-air
+    MFCS_DUMP_AIR=/tmp/pectin-air ./build/bin/llama-bench -m models/Llama-3.2-3B-Instruct-Q4_K_M.gguf -ngl 99 -lm none -p 128 -n 0 -r 1 > /tmp/round-air.log 2>&1
+    f=$(ls /tmp/pectin-air/*$1*.ll | head -1)
+    echo "===== $f: $(wc -l < $f) lines ====="
+    grep -nE 'simdgroup_matrix|^[A-Za-z0-9_.]+:|= phi|alloca|llvm\.mem|addrspace\(3\)\*? [^,]*, align|barrier|^define|ret void|br ' $f | grep -v '^.*declare' | cut -c1-230 | head -${2:-220}
     ;;
 dumptg|dumppp)
     if [ $step = dumptg ]; then t=(-p 0 -n 4); else t=(-p 128 -n 0); fi
