@@ -1346,6 +1346,14 @@ mfws_rx_logf(const char *fmt, ...)
    return 1;
 }
 
+static void (*volatile g_rx_drain)(void);
+
+void
+mfws_set_rx_drain(void (*fn)(void))
+{
+   g_rx_drain = fn;
+}
+
 void
 mfws_set_rx(int (*fn)(const struct mfws_rx_draw *))
 {
@@ -2414,6 +2422,11 @@ mfws_draw(uint32_t conn, const struct mfws_draw *d)
    if (!mfws_enabled())
       return 0;
    census_draw(d);
+   /* V3D work queued outside mfws (AIR passes) lands before the RX 580 reads or writes Pi RAM: the V3D
+    * runs its jobs in order, the card does not wait for them. Outside g_lock (it takes its own). */
+   void (*drain)(void) = g_rx_drain;
+   if (g_rx.on && drain)
+      drain();
    pthread_mutex_lock(&g_lock);
    int r = 0;
    if (init_locked(conn))

@@ -332,6 +332,9 @@ struct mfws_rx_draw {
    int reads;               /* SYNC: the caller only reads these surfaces (the VRAM copies stay valid) */
 };
 void mfws_set_rx(int (*fn)(const struct mfws_rx_draw *));
+/* Runs before each draw while RX compositing is on, without mfws's lock: finishes V3D work queued outside
+ * mfws, which the V3D's in-order queue would order but the RX 580 does not. */
+void mfws_set_rx_drain(void (*fn)(void));
 /* The caller marked a destination mfws_draw just drew with a new content generation (MFWS_RX_NOTE). */
 void mfws_rx_note_gen(uint32_t handle, uint64_t gen);
 /* Runs first in every mfws_flush and mfws_flush_for, for work queued outside mfws; NULL clears. */

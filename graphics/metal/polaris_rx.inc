@@ -58,6 +58,8 @@ static struct {
     uint64_t tick, resident;
     uint64_t logAt, draws, uploads, upBytes, downs, downBytes, drops, evicts, waits, waitTicks, vramTex, v3dTex, stale;
     uint64_t syncs, syncWaits;
+    uint64_t throughAt;
+    int through;             /* /private/tmp/pectin_ws_rx_through: write each draw back and forget it (diagnostic) */
 } gRx;
 
 static void *rx_open(void *arg) {
@@ -386,6 +388,21 @@ static int rx_draw(const struct mfws_rx_draw *r) {
         if (y1 > d->y1) d->y1 = y1;
     }
     d->awaiting = 1; /* its generation changes now: MFWS_RX_NOTE brings the new one */
+    const uint64_t now = mach_absolute_time();
+    if (now - gRx.throughAt > 27000000ull) { /* ~0.5 s */
+        gRx.throughAt = now;
+        const int fd = open("/private/tmp/pectin_ws_rx_through", 0);
+        if (fd >= 0) close(fd);
+        if ((fd >= 0) != gRx.through) mfws_rx_logf("mfws: RX write-through %s", fd >= 0 ? "on" : "off");
+        gRx.through = fd >= 0;
+    }
+    if (gRx.through) {
+        rx_writeback(d);
+        rx_wait();
+        d->vx0 = d->vx1 = d->vy0 = d->vy1 = 0;
+        d->gen = 0;
+        d->awaiting = 0;
+    }
     gRx.draws++;
     rx_log();
     return 1;
@@ -452,4 +469,7 @@ static int rx_hook(const struct mfws_rx_draw *r) {
     return ok;
 }
 
-__attribute__((constructor)) static void rx_register(void) { mfws_set_rx(rx_hook); }
+__attribute__((constructor)) static void rx_register(void) {
+    mfws_set_rx(rx_hook);
+    mfws_set_rx_drain(mfrp_desktop_barrier); /* AIR passes in flight write surfaces the card may use */
+}
