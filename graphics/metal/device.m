@@ -4034,6 +4034,15 @@ PECTIN_RESOLVE_FALLBACK
 
 extern void mfws_flush(void);
 extern void mfws_flush_for(const uint32_t *handles, unsigned n);
+extern void mfws_flush_rw(const uint32_t *reads, unsigned nr, const uint32_t *writes, unsigned nw);
+#define RV_RW_ALL (~0u) /* mfws.h MFWS_RW_ALL */
+/* mfws_flush for a caller that reads texture r and writes texture w (either nil) and touches nothing else */
+static void rv_flush_rw(PectinV3DTexture *r, PectinV3DTexture *w) {
+    PectinV3DTexture *rr = r ? rv_tex_root(r) : nil, *wr = w ? rv_tex_root(w) : nil;
+    if ((r && (!rr || !rr->_boHandle)) || (w && (!wr || !wr->_boHandle))) { mfws_flush(); return; }
+    const uint32_t rh = rr ? rr->_boHandle : 0, wh = wr ? wr->_boHandle : 0;
+    mfws_flush_rw(&rh, rr ? 1 : 0, &wh, wr ? 1 : 0);
+}
 extern int mfws_submit_async(void);
 extern uint64_t mfws_submit_nowait(void);
 extern int mfws_wait_job(uint64_t seq);
@@ -4386,7 +4395,8 @@ static void transfer_texture(PectinV3DTexture *t, MTLRegion region, NSUInteger l
     }
 
     if (gIsWindowServer) mfrp_desktop_barrier();
-    mfws_flush();
+    if (input) rv_flush_rw(nil, root);
+    else rv_flush_rw(root, nil);
     uint8_t *pixels = (uint8_t *)root->_contents + plan.offset;
     if (input) {
         rv_tex_sync_for_cpu(t);
@@ -10250,7 +10260,7 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
         lastSource = sid;
         if (fused) {
             converted = 1;
-        } else if (mfws_flush(), nrects >= 0) {
+        } else if (rv_flush_rw(source, stage), nrects >= 0) {
             converted = rv_gpu_copy_rects(source, stage, rects, nrects);
         } else {
             const float rect[4] = {0, 0, (float)(width - 1), (float)(height - 1)};
@@ -10260,7 +10270,12 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
         }
         if (converted) {
             const uint64_t seq = direct && mayOverlap && !rv_off_word("overlap") && rv_overlap_queue() ? mfws_submit_nowait() : 0;
-            if (!seq) mfws_flush();
+            if (!seq) { /* the display reads the stage */
+                PectinV3DTexture *ra = rv_tex_root(source), *rb = rv_tex_root(stage);
+                const uint32_t rh[2] = { ra ? ra->_boHandle : 0, rb ? rb->_boHandle : 0 };
+                if (rh[0] && rh[1]) mfws_flush_rw(rh, 2, NULL, 0);
+                else mfws_flush();
+            }
             rv_gpu_onepass_pair(source, stage);
             if (direct) {
                 if (!rv_off_word("scandamage"))
@@ -10553,7 +10568,7 @@ static int pectin_present_timing_fd(void) {
     if (gDev.displayDirectedSwaps)
         pectin_stage_dual_scanout(_device, _presentTex, gIsWindowServer && !_sigCount && !_rvDrawableCount && timingFd < 0, &overlapJob);
     if (!overlapJob)
-    mfws_flush();
+        mfws_flush_rw(NULL, RV_RW_ALL, NULL, 0); /* presenting reads; the RX 580's VRAM copies stay valid */
     if (gDev.displayDirectedSwaps) {
         /* The IOMFB route bypasses doPresent. Count one CA framebuffer
          * per staging commit, excluding captures and offscreen work. */
@@ -12592,8 +12607,22 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
     const int ready = (w->needsShader || dynamicShader) ? 1 : mfrp_draw_ready(&st, err, sizeof(err));
     if (ready < 0) { rv_mirror_free(&mir); rv_ws_air_decline(pso, err); return NO; }
     if (ready == 0) { rv_mirror_free(&mir); rv_ws_air_compiling(pso); return NO; }
-    /* Pending GPU work (this target, the textures it samples) lands first. */
-    mfws_flush();
+    /* Pending GPU work (this target, the textures it samples) lands first. The pass reads its bindings and
+     * writes the target, so the RX 580's VRAM copies of other surfaces stay where they are. */
+    {
+        uint32_t rh[2 * (MFCS_MAX_TEXTURES + MFCS_MAX_BUFFERS) + 1];
+        unsigned nr = 0;
+        for (int s = 0; s < 2; ++s) {
+            const struct mfrp_stage_bindings *sb = s ? &st.fs : &st.vs;
+            for (int i = 0; i < MFCS_MAX_TEXTURES; ++i)
+                if (sb->textures[i].handle) rh[nr++] = sb->textures[i].handle;
+            for (int i = 0; i < MFCS_MAX_BUFFERS; ++i)
+                if (sb->buffers[i].handle) rh[nr++] = sb->buffers[i].handle;
+        }
+        if (dr.indexed && dr.index.handle) rh[nr++] = dr.index.handle;
+        const uint32_t wh = mt.handle;
+        mfws_flush_rw(rh, nr, &wh, 1);
+    }
     /* The AIR render pass samples these textures without writing to them. Upload after
      * flushing so the mirror sees the results of any earlier compositor work. */
     if (texMirrors) {

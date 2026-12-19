@@ -29,7 +29,7 @@ extern int mfws_rx_logf(const char *fmt, ...);
 #define RX_KEY_COPY_OUT (~2ull)
 
 enum {
-    RX_REC_BYTES = 4 << 20, RX_SLOTS = 512, RX_SURFS = 96, RX_KEEP = 256, RX_INPLACE = 64,
+    RX_REC_BYTES = 4 << 20, RX_SLOTS = 512, RX_SURFS = 96, RX_KEEP = 1024, RX_INPLACE = 64, RX_BATCH = 256,
     RX_PRIVATE = 2 << 4 /* MTLResourceStorageModePrivate */
 };
 #define RX_VRAM_BUDGET (1536ull << 20)
@@ -49,6 +49,8 @@ static struct {
     volatile int state;      /* 0 not started, 1 opening, 2 up, 3 failed */
     id dev, queue;
     id last;                 /* the last command buffer committed (in keep) */
+    id cb, enc;              /* the open command buffer and its compute encoder (owned), committed by rx_submit */
+    int ndisp;               /* dispatches in it */
     id keep[RX_KEEP];        /* command buffers and per-draw buffers, released once the card is idle */
     int nkeep;
     struct { uint64_t key; int fmt; id pso; BOOL tried; } slot[RX_SLOTS];
@@ -57,7 +59,7 @@ static struct {
     int ninplace;                 /* > RX_INPLACE: too many to list */
     uint64_t tick, resident;
     uint64_t logAt, draws, uploads, upBytes, downs, downBytes, drops, evicts, waits, waitTicks, vramTex, v3dTex, stale;
-    uint64_t syncs, syncWaits;
+    uint64_t syncs, syncWaits, submits;
     uint64_t throughAt;
     int through;             /* /private/tmp/pectin_ws_rx_through: write each draw back and forget it (diagnostic) */
 } gRx;
@@ -110,7 +112,9 @@ static id rx_pipeline(uint64_t key, int fmt) {
 
 /* Everything queued so far has finished; what was kept for it goes (released while the card is idle, so
  * nothing waits in -dealloc). */
+static void rx_submit(void);
 static void rx_wait(void) {
+    rx_submit();
     if (gRx.last) {
         const uint64_t t0 = mach_absolute_time();
         ((void (*)(id, SEL))objc_msgSend)(gRx.last, @selector(waitUntilCompleted));
@@ -143,10 +147,34 @@ static void rx_keep(id o) {
     gRx.keep[gRx.nkeep++] = o;
 }
 
-static void rx_commit(id cb) {
+/* The dispatches queued so far go to the card as one submission (no wait). */
+static void rx_submit(void) {
+    if (!gRx.cb) return;
+    id cb = gRx.cb, e = gRx.enc;
+    gRx.cb = gRx.enc = nil;
+    gRx.ndisp = 0;
+    ((void (*)(id, SEL))objc_msgSend)(e, @selector(endEncoding));
+    ((void (*)(id, SEL))objc_msgSend)(e, @selector(release));
     ((void (*)(id, SEL))objc_msgSend)(cb, @selector(commit));
-    rx_keep(((id (*)(id, SEL))objc_msgSend)(cb, @selector(retain)));
+    rx_keep(cb); /* the reference taken in rx_encoder */
     gRx.last = cb;
+    gRx.submits++;
+}
+
+/* The open compute encoder (dispatches in it run one after another), started if needed. */
+static id rx_encoder(void) {
+    if (gRx.enc) return gRx.enc;
+    id cb = ((id (*)(id, SEL))objc_msgSend)(gRx.queue, @selector(commandBuffer));
+    id e = cb ? ((id (*)(id, SEL))objc_msgSend)(cb, @selector(computeCommandEncoder)) : nil;
+    if (!e) return nil;
+    gRx.cb = ((id (*)(id, SEL))objc_msgSend)(cb, @selector(retain));
+    gRx.enc = ((id (*)(id, SEL))objc_msgSend)(e, @selector(retain));
+    return e;
+}
+
+/* After each dispatch: a long batch goes to the card without waiting for a sync. */
+static void rx_dispatched(void) {
+    if (++gRx.ndisp >= RX_BATCH) rx_submit();
 }
 
 /* A small shared buffer holding bytes (one upload with the command buffer); kept until the card is idle. */
@@ -189,14 +217,12 @@ static BOOL rx_copy(RxSurf *s, BOOL in, uint32_t x0, uint32_t x1, uint32_t y0, u
     h->dst_pitch = (int32_t)s->pitch; h->write_mask = (int32_t)s->pitch;
     h->va[2] = s->va; h->size[2] = s->bytes;
     id hb = rx_bytes(h, sizeof(*h), NULL, 0, NULL);
-    id cb = hb ? ((id (*)(id, SEL))objc_msgSend)(gRx.queue, @selector(commandBuffer)) : nil;
-    id e = cb ? ((id (*)(id, SEL))objc_msgSend)(cb, @selector(computeCommandEncoder)) : nil;
+    id e = hb ? rx_encoder() : nil;
     if (!e) return NO;
     rx_set(e, hb, 0, 0);
     rx_set(e, s->buf, 0, 4);
     rx_dispatch(e, pso, ((x1 - x0) / 16u + 63u) / 64u, y1 - y0);
-    ((void (*)(id, SEL))objc_msgSend)(e, @selector(endEncoding));
-    rx_commit(cb);
+    rx_dispatched();
     const uint64_t bytes = (uint64_t)(x1 - x0) * (y1 - y0);
     if (in) { gRx.uploads++; gRx.upBytes += bytes; rx_inplace_add(s->handle); }
     else { gRx.downs++; gRx.downBytes += bytes; }
@@ -322,13 +348,14 @@ static void rx_log(void) {
     if (gRx.logAt)
         mfws_rx_logf("rx vram: %llu draws, textures %llu from VRAM %llu in place, %llu uploads %.1f MB (%llu stale), "
                      "%llu writebacks %.1f MB, %llu drops, %llu evictions, %.0f MB resident, %llu waits %.1f ms, "
-                     "%llu of %llu syncs waited",
+                     "%llu of %llu syncs waited, %llu submissions",
                      (unsigned long long)gRx.draws, (unsigned long long)gRx.vramTex, (unsigned long long)gRx.v3dTex,
                      (unsigned long long)gRx.uploads, gRx.upBytes / 1e6, (unsigned long long)gRx.stale,
                      (unsigned long long)gRx.downs,
                      gRx.downBytes / 1e6, (unsigned long long)gRx.drops, (unsigned long long)gRx.evicts,
                      gRx.resident / 1e6, (unsigned long long)gRx.waits, gRx.waitTicks / 54e3,
-                     (unsigned long long)gRx.syncWaits, (unsigned long long)gRx.syncs);
+                     (unsigned long long)gRx.syncWaits, (unsigned long long)gRx.syncs,
+                     (unsigned long long)gRx.submits);
     gRx.logAt = now;
 }
 
@@ -369,8 +396,7 @@ static int rx_draw(const struct mfws_rx_draw *r) {
     if (!pso) return 0;
     uint32_t pa = 0;
     id rb = rx_bytes(r->rec, r->rec_bytes, r->params, r->param_bytes, &pa);
-    id cb = rb ? ((id (*)(id, SEL))objc_msgSend)(gRx.queue, @selector(commandBuffer)) : nil;
-    id e = cb ? ((id (*)(id, SEL))objc_msgSend)(cb, @selector(computeCommandEncoder)) : nil;
+    id e = rb ? rx_encoder() : nil;
     if (!e) return 0;
     rx_set(e, rb, 0, 0);
     rx_set(e, rb, pa, 1);
@@ -378,8 +404,7 @@ static int rx_draw(const struct mfws_rx_draw *r) {
         if (t[i]) rx_set(e, t[i]->buf, rh->va[i] - t[i]->va, 2 + i);
     rx_set(e, d->buf, 0, 4);
     rx_dispatch(e, pso, r->groups_x, r->groups_y);
-    ((void (*)(id, SEL))objc_msgSend)(e, @selector(endEncoding));
-    rx_commit(cb);
+    rx_dispatched();
     if (!d->dirty) { d->x0 = x0; d->x1 = x1; d->y0 = y0; d->y1 = y1; d->dirty = 1; }
     else {
         if (x0 < d->x0) d->x0 = x0;
@@ -429,6 +454,7 @@ static void rx_sync(const struct mfws_rx_draw *r) {
         hit[n++] = s;
     }
     gRx.syncs++;
+    rx_submit(); /* nothing queued waits for a later sync to start */
     if (!wait) return;
     gRx.syncWaits++;
     rx_wait(); /* the writebacks landed, and the card no longer reads anything the caller is about to change */

@@ -1312,6 +1312,7 @@ static int (*g_rx_fn)(const struct mfws_rx_draw *);
 static struct {
    bool on, any; /* any: the RX 580 may hold VRAM copies (or pending work) */
    bool bypass;  /* draw_locked again on the V3D after the RX 580 refused a draw it had accepted */
+   bool allsync; /* /private/tmp/pectin_ws_rx_allsync: mfws_flush_rw syncs every copy as a writer (A/B) */
    uint64_t check_us, last_log_us;
    uint64_t draws, declined, failed, us, drain_us, px, syncs, sync_us;
    float *rec;
@@ -1391,6 +1392,10 @@ rx_poll_locked(void)
       if (on != g_rx.on)
          logf_("mfws: RX 580 compositing %s", on ? "on" : "off");
       g_rx.on = on;
+      const bool all = on && stat("/private/tmp/pectin_ws_rx_allsync", &st) == 0;
+      if (all != g_rx.allsync)
+         logf_("mfws: RX flushes by intent %s", all ? "off (every flush is a writer)" : "on");
+      g_rx.allsync = all;
       if (!on)
          rx_sync_locked(NULL, 0, true, false);
    }
@@ -2674,6 +2679,33 @@ mfws_flush(void)
    pthread_mutex_lock(&g_lock);
    const bool had_work = flush_locked();
    rx_sync_locked(NULL, 0, false, false); /* the caller may use any surface (later writes change its generation) */
+   pthread_mutex_unlock(&g_lock);
+   mf_perf_record_flush((uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0)),
+                        mf_perf_now_ns() - t0, had_work);
+}
+
+/* mfws_flush, for a caller that says which surfaces it reads and writes (mfws.h). While
+ * /private/tmp/pectin_ws_rx_allsync exists this is an ordinary mfws_flush again (A/B). */
+void
+mfws_flush_rw(const uint32_t *reads, unsigned nr, const uint32_t *writes, unsigned nw)
+{
+   if (g_pre_flush)
+      g_pre_flush();
+   if (!g_inited)
+      return;
+   const uint64_t t0 = mf_perf_now_ns();
+   pthread_mutex_lock(&g_lock);
+   const bool had_work = flush_locked();
+   if (g_rx.allsync) {
+      rx_sync_locked(NULL, 0, false, false);
+   } else {
+      if (nr == MFWS_RW_ALL)
+         rx_sync_locked(NULL, 0, false, true);
+      else if (nr)
+         rx_sync_locked(reads, nr, false, true);
+      if (nw)
+         rx_sync_locked(writes, nw, false, false);
+   }
    pthread_mutex_unlock(&g_lock);
    mf_perf_record_flush((uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0)),
                         mf_perf_now_ns() - t0, had_work);

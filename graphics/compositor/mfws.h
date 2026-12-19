@@ -291,8 +291,14 @@ int mfws_clear(uint32_t conn, const struct mfws_surface *dst, const float rgba[4
  * Returns 1 if GPU work remains pending asynchronously, 0 if GPU is idle. */
 int mfws_submit_async(void);
 
-/* Submit pending GPU work and wait for it. */
+/* Submit pending GPU work and wait for it. The caller may then read or write any surface, so the RX 580's
+ * VRAM copies are written back and forgotten (MFWS_RX_SYNC as a writer). */
 void mfws_flush(void);
+/* mfws_flush for a caller that only touches these surfaces (BO handles): reads[0..nr) are read (VRAM copies are
+ * written back and stay valid; nr == MFWS_RW_ALL: every surface), writes[0..nw) are changed (copies written back
+ * and forgotten). The RX 580's copies of any other surface stay in VRAM as they are. */
+#define MFWS_RW_ALL (~0u)
+void mfws_flush_rw(const uint32_t *reads, unsigned nr, const uint32_t *writes, unsigned nw);
 
 /* RX 580 compositing (Pi 5 + a Polaris card, opt-in: /private/tmp/pectin_ws_rx exists). A draw whose
  * textures are all GPU surfaces can run on the RX 580 instead of the V3D: mfws drains the V3D, then calls
