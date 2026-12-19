@@ -818,13 +818,17 @@ static uint64_t batch_dispatch(uint64_t codeOffset, const struct paco_header *h,
     static int fullSync = -1;
     if (fullSync < 0) fullSync = getenv("PECTIN_POLARIS_FULLSYNC") != NULL; /* debug: L2 too, every dispatch */
     const int overlap = gDispatchConcurrent && !first && !fullSync && !ts_mode(); /* GPU timestamps need one at a time */
-    if (gBatch.dispatches++ && !overlap) {
+    /* debug: PECTIN_POLARIS_CONCURRENT_SKIP bits for an overlapping dispatch:
+     * 1 no wait for the previous one, 2 no cache invalidate (default 3) */
+    static int skip = -1;
+    if (skip < 0) skip = getenv("PECTIN_POLARIS_CONCURRENT_SKIP") ? atoi(getenv("PECTIN_POLARIS_CONCURRENT_SKIP")) : 3;
+    if (gBatch.dispatches++ && !(overlap && (skip & 1))) {
         /* the previous dispatch finishes before this one starts (Metal's
          * serial dispatch type, or a memory barrier): EVENT_WRITE CS_PARTIAL_FLUSH */
         ib_emit(pm4_type3(PM4_EVENT_WRITE, 0));
         ib_emit(7u | 4u << 8);
     }
-    if (!overlap) {
+    if (!(overlap && (skip & 2))) {
         ib_emit(pm4_type3(PM4_SURFACE_SYNC, 3));
         ib_emit(first || fullSync ? COHER_ALL : COHER_CU);
         ib_emit(0xffffffff);
