@@ -15,6 +15,7 @@
  * otherwise reach the translator, which has no texture values in memory.
  */
 #include "llvm-c/Core.h"
+#include <cstdlib>
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/BasicAliasAnalysis.h"
@@ -218,7 +219,7 @@ mf_air_run_cleanup_passes(LLVMModuleRef mod)
    fpm.addPass(DSEPass());
    fpm.addPass(LowerSwitchPass());
    fpm.addPass(SimplifyCFGPass());
-   if (module_uses_simdgroup_matrix(*m)) {
+   if (module_uses_simdgroup_matrix(*m) && !getenv("MFCS_NO_MATRIX_UNROLL")) {
       fpm.addPass(LoopSimplifyPass());   /* preheaders/dedicated exits for trip counts */
       fpm.addPass(MarkMatrixLoopsForUnroll());
       fpm.addPass(LoopUnrollPass(LoopUnrollOptions(2, /*OnlyWhenForced=*/true, /*ForgetSCEV=*/false)));
@@ -226,6 +227,7 @@ mf_air_run_cleanup_passes(LLVMModuleRef mod)
       fpm.addPass(EarlyCSEPass(/*UseMemorySSA=*/false));
       fpm.addPass(InstCombinePass());
       fpm.addPass(SimplifyCFGPass());
+      fpm.addPass(LowerSwitchPass());   /* SimplifyCFG turns compare chains back into switches */
    }
 
    ModulePassManager mpm;

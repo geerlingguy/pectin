@@ -10,6 +10,8 @@
 #   ops OP [PARAMS] [ENV=VAL ...] test-backend-ops -b MTL0 -o OP [-p PARAMS regex]: failures and the summary
 #   air                 polaris-metal-test --system with MFCS_DUMP_AIR: simdgroup lines of its kernels' AIR
 #   opsair OP NAME      test-backend-ops -o OP with MFCS_DUMP_AIR; allocas and their uses in kernels named *NAME*
+#   opspost OP PARAMS NAME [ENV..] test-backend-ops with MFCS_DUMP_AIR_POST: failures, then non-intrinsic uses of
+#                       matrices (<64 x T>) and leftover allocas/switches in the post-pass IR of kernels named *NAME*
 #   airgrep NAME        allocas, memcpy/memset and matrix loads/stores/phis in /tmp/pectin-air/NAME.ll
 #   dump NAME [ENV..]   llama-bench pp128 once; compile stats and code (hex) of kernels named *NAME*
 #   final NGL [ENV..]   Jeff's ai-benchmarks run on the 3B Q4_K_M (pp512, pp4096, pg4096+128, tg128, -r 2),
@@ -102,6 +104,19 @@ opsair)
         for v in $(grep -o "%[A-Za-z0-9_.]* = alloca" $f | cut -d' ' -f1 | head -8); do
             grep -n "$v\b" $f | grep -v "= alloca" | head -6 | cut -c1-250
         done
+        break
+    done
+    ;;
+opspost)
+    rm -rf /tmp/pectin-post && mkdir -p /tmp/pectin-post
+    MFCS_DUMP_AIR_POST=/tmp/pectin-post ./build/bin/test-backend-ops -b MTL0 -o $1 -p "$2" > /tmp/round-opspost.log 2>&1
+    echo "exit $?, OK lines: $(grep -ac 'OK' /tmp/round-opspost.log), FAIL lines: $(grep -ac 'FAIL' /tmp/round-opspost.log)"
+    for f in /tmp/pectin-post/*$3*.ll; do
+        [ -e "$f" ] || continue
+        echo "===== $(basename $f): $(wc -l < $f) lines, $(grep -c 'simdgroup_matrix_8x8_load' $f) loads, $(grep -c 'multiply_accumulate' $f) macs, $(grep -c '^[a-zA-Z0-9_.]*:' $f) blocks ====="
+        grep -nE "alloca|switch " $f | head -10 | cut -c1-200
+        echo "----- <64 x uses outside matrix intrinsics -----"
+        grep -nE "<64 x" $f | grep -v "call .*@air.simdgroup_matrix_8x8_\(load\|multiply\|store\|init\)" | grep -v "^[0-9]*:declare" | head -40 | cut -c1-260
         break
     done
     ;;

@@ -4232,7 +4232,7 @@ emit_sgmat_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigned nar
          }
          nir_def *ld = sgmat_to(b, load_ptr(c, &q, 2, mbits, esz), rbits);
          set_def(c, inst, ld);
-         if (p->kind == AV_PTR_SHARED && !p->nn && t_lazy_n < SGMAT_LAZY) {
+         if (p->kind == AV_PTR_SHARED && !p->nn && t_lazy_n < SGMAT_LAZY && !getenv("MFCS_NO_SGMAT_LAZY")) {
             LLVMValueRef org_v = LLVMGetOperand(inst, pi + 3);
             t_lazy[t_lazy_n++] = (struct sgmat_lazy){
                .val = ld, .blk = nir_cursor_current_block(b->cursor), .epoch = c->shared_epoch,
@@ -6461,6 +6461,15 @@ mf_air_to_nir_linked(struct mf_device *dev, const void *bitcode, size_t size, co
    if (!mf_air_run_cleanup_passes(c.mod)) {
       snprintf(err, err_size, "LLVM passes failed");
       goto out_mod;
+   }
+   if (getenv("MFCS_DUMP_AIR_POST")) {
+      /* MFCS_DUMP_AIR_POST=DIR: the module after the cleanup passes, DIR/NAME.ll */
+      char path[1024], *msg = NULL;
+      snprintf(path, sizeof path, "%s/%s.ll", getenv("MFCS_DUMP_AIR_POST"), name);
+      if (LLVMPrintModuleToFile(c.mod, path, &msg))
+         fprintf(stderr, "MFCS_DUMP_AIR_POST: %s: %s\n", path, msg ? msg : "?");
+      if (msg)
+         LLVMDisposeMessage(msg);
    }
    if (!static_init_evaluated(&c)) {
       snprintf(err, err_size, "function-constant initialiser (air.static_init) not evaluated");
