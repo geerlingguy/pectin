@@ -1263,6 +1263,7 @@ void usage() {
             "       sudo pectin-amdgpu gfx-status | gfx-test [--fw DIR] [--chip NAME]\n"
             "       sudo pectin-amdgpu run-kernel FILE.paco [--check fill-buffer] [--fw DIR] [--chip NAME]\n"
             "       sudo pectin-amdgpu gfx-init [--fw DIR] [--chip NAME] [--no-pm] [--power-limit W] [--sclk-max MHZ] [--mclk-high]\n"
+            "                                         [--pcie-gen N | --no-pcie-retrain]  (default: the fastest PCIe speed)\n"
             "                                         (start the GPU with power management, give the ring to the kernel)\n"
             "       pectin-amdgpu client-run FILE.paco [--check fill-buffer]   (no sudo; after gfx-init)\n"
             "       pectin-amdgpu host-test [STEPS]   (no sudo; GPU access to host memory, step by step)\n"
@@ -1285,6 +1286,58 @@ void usage() {
             "  --fps N         frame rate (default 30)\n"
             "  --gray          8-bit grayscale frames (-pix_fmt gray) instead of 1 bit\n");
     exit(2);
+}
+
+// The card's side of the PCIe link, through the BIF's indirect port
+// registers (vi.c vi_pcie_rreg: mmPCIE_INDEX 0xe, mmPCIE_DATA 0xf; bif_5_0
+// ixPCIE_LC_LINK_WIDTH_CNTL 0x100100a2, ixPCIE_LC_SPEED_CNTL 0x100100a4,
+// fields from bif_5_0_sh_mask.h).
+//
+// Found Dec 19 on the RX 580 behind the DEG-I dock: the link had trained at
+// Gen 3 (the root port says so), but the card's LC_TARGET_LINK_SPEED_OVERRIDE
+// held it at Gen 1 (PCIE_LC_SPEED_CNTL 0x047d0d27) and DMA to Pi RAM ran at
+// ~160 MB/s. amdgpu raises the link through PCIe DPM, which gfx-init leaves
+// off (the SMC must not retrain the link on its own), so gfx-init retrains it
+// once here: Gen 2 then 256/332 MB/s, Gen 3 491/569 MB/s (host->VRAM/back).
+constexpr uint32_t kPcieLcSpeed = 0x100100a4, kPcieLcWidth = 0x100100a2;
+uint32_t pcie_port(const Device &dev, uint32_t reg) {
+    dev.wr(0xe, reg);
+    (void)dev.rd(0xe);
+    return dev.rd(0xf);
+}
+void pcie_port_wr(const Device &dev, uint32_t reg, uint32_t v) {
+    dev.wr(0xe, reg);
+    (void)dev.rd(0xe);
+    dev.wr(0xf, v);
+    (void)dev.rd(0xf);
+}
+uint32_t pcie_show(const Device &dev, const char *when) {
+    const uint32_t width = pcie_port(dev, kPcieLcWidth), speed = pcie_port(dev, kPcieLcSpeed);
+    static const char *const kWidthName[8] = {"x0", "x1", "x2", "x4", "x8", "x12", "x16", "?"};
+    printf("PCIe %s: PCIE_LC_SPEED_CNTL 0x%08x: current Gen%u, override %s Gen%u, other side supports Gen2 %u Gen3 %u, "
+           "last change failed %u; width %s\n",
+           when, speed, ((speed >> 13) & 3u) + 1u, speed & 0x4u ? "on" : "off", ((speed >> 3) & 3u) + 1u,
+           (speed >> 19) & 1u, (speed >> 21) & 1u, (speed >> 12) & 1u, kWidthName[(width >> 4) & 7u]);
+    return speed;
+}
+// Retrains at Gen 'gen' (1-3; 0: the fastest the other side supports):
+// target speed override, software speed change allowed, then
+// LC_INITIATE_LINK_SPEED_CHANGE, which the hardware clears when done. A link
+// that can't hold the speed falls back (LC_SPEED_CHANGE_ATTEMPT_FAILED).
+void pcie_retrain(const Device &dev, int gen) {
+    uint32_t speed = pcie_port(dev, kPcieLcSpeed);
+    if (!gen) gen = speed & 0x200000u ? 3 : speed & 0x80000u ? 2 : 1;
+    if ((int)((speed >> 13) & 3u) + 1 == gen) {
+        printf("PCIe link already at Gen%d\n", gen);
+        return;
+    }
+    speed = (speed & ~(0x18u | 0x40u | 0x200u | 0x1000u)) | 0x4u | 0x20u | uint32_t(gen - 1) << 3;
+    pcie_port_wr(dev, kPcieLcSpeed, speed);
+    pcie_port_wr(dev, kPcieLcSpeed, speed | 0x200u);
+    int ms = 0;
+    for (; ms < 1000 && (pcie_port(dev, kPcieLcSpeed) & 0x200u); ++ms) usleep(1000);
+    printf("PCIe speed change to Gen%d %s after %d ms\n", gen, ms < 1000 ? "finished" : "still pending", ms);
+    pcie_show(dev, "after");
 }
 
 // Memory bus width in bits as gmc_v8_0_mc_init falls back to it: channels
@@ -1323,6 +1376,8 @@ int main(int argc, char **argv) {
         else if (a == "--check" && i + 1 < argc) check = argv[++i];
         else if (a == "--left") left = true;
         else if (a == "--gen" && i + 1 < argc) pcieGen = atoi(argv[++i]);
+        else if (a == "--pcie-gen" && i + 1 < argc) pcieGen = atoi(argv[++i]);
+        else if (a == "--no-pcie-retrain") pcieGen = -1;
         else if (a == "--sclk" && i + 1 < argc) sclkMHz = uint32_t(strtoul(argv[++i], nullptr, 10));
         else if (a == "--mclk" && i + 1 < argc) mclkMHz = uint32_t(strtoul(argv[++i], nullptr, 10));
         else if (a == "--no-pm") noPm = true;
@@ -1369,51 +1424,9 @@ int main(int argc, char **argv) {
     }
 
     if (cmd == "pcie") {
-        /* The card's side of the PCIe link, through the BIF's indirect port
-         * registers (vi.c vi_pcie_rreg: mmPCIE_INDEX 0xe, mmPCIE_DATA 0xf;
-         * bif_5_0 ixPCIE_LC_LINK_WIDTH_CNTL 0x100100a2, ixPCIE_LC_SPEED_CNTL
-         * 0x100100a4, fields from bif_5_0_sh_mask.h).
-         * --gen N: ask the card to retrain the link at Gen N (1-3): target
-         * speed override (LC_TARGET_LINK_SPEED_OVERRIDE, 0 = Gen 1), software
-         * speed change allowed, then LC_INITIATE_LINK_SPEED_CHANGE, which the
-         * hardware clears when the change is done. If the other side or the
-         * cable can't hold the speed, the link falls back to the old one
-         * (LC_SPEED_CHANGE_ATTEMPT_FAILED). Found Dec 19 on the RX 580 behind
-         * the DEG-I dock: the link had trained at Gen 3 (the root port says
-         * so), but the card's override held it at Gen 1 (~160 MB/s DMA). */
-        auto port = [&](uint32_t reg) {
-            dev.wr(0xe, reg);
-            (void)dev.rd(0xe);
-            return dev.rd(0xf);
-        };
-        auto port_wr = [&](uint32_t reg, uint32_t v) {
-            dev.wr(0xe, reg);
-            (void)dev.rd(0xe);
-            dev.wr(0xf, v);
-            (void)dev.rd(0xf);
-        };
-        constexpr uint32_t kSpeed = 0x100100a4, kWidth = 0x100100a2;
-        auto show = [&](const char *when) {
-            const uint32_t width = port(kWidth), speed = port(kSpeed);
-            static const char *const kWidthName[8] = {"x0", "x1", "x2", "x4", "x8", "x12", "x16", "?"};
-            printf("%s: PCIE_LC_SPEED_CNTL 0x%08x: current Gen%u, override %s Gen%u, advertised Gen%u, "
-                   "other side supports Gen3 %u, last change failed %u, change pending %u; width %s\n",
-                   when, speed, ((speed >> 13) & 3u) + 1u, speed & 0x4u ? "on" : "off", ((speed >> 3) & 3u) + 1u,
-                   ((speed >> 24) & 3u) + 1u, (speed >> 21) & 1u, (speed >> 12) & 1u, (speed >> 9) & 1u,
-                   kWidthName[(width >> 4) & 7u]);
-            return speed;
-        };
         printf("\n===== Results =====\n");
-        uint32_t speed = show("before");
-        if (pcieGen >= 1 && pcieGen <= 3) {
-            speed = (speed & ~(0x18u | 0x40u | 0x200u | 0x1000u)) | 0x4u | 0x20u | uint32_t(pcieGen - 1) << 3;
-            port_wr(kSpeed, speed);
-            port_wr(kSpeed, speed | 0x200u);
-            int ms = 0;
-            for (; ms < 1000 && (port(kSpeed) & 0x200u); ++ms) usleep(1000);
-            printf("speed change to Gen%d %s after %d ms\n", pcieGen, ms < 1000 ? "finished" : "still pending", ms);
-            show("after");
-        }
+        pcie_show(dev, "before");
+        if (pcieGen >= 1 && pcieGen <= 3) pcie_retrain(dev, pcieGen);
         atom::destroy(ctx);
         return 0;
     }
@@ -1443,6 +1456,7 @@ int main(int argc, char **argv) {
         atom::destroy(ctx);
         if (r) return r;
         hand_off(h);
+        if (pcieGen >= 0) pcie_retrain(dev, pcieGen);
         printf("\n===== Results =====\nRESULT: the GPU is running and the kernel owns its ring. Without sudo, run:\n"
                "  ./pectin-amdgpu client-run fill.paco\n");
         return 0;
