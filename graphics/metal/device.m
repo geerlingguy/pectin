@@ -12471,6 +12471,47 @@ static void rv_ws_air_pass_end(PectinV3DRenderCommandEncoder *e) {
                       (unsigned long long)nTr, (unsigned long long)nCo, nQ, nTh);
     }
 }
+/* AIR census (for running these draws on the RX 580): while /private/tmp/pectin_ws_census exists, every ~5 s
+ * pectin_ws_air.log gets the AIR draws by pipeline and target (format, size), most draws first. */
+static void rv_ws_air_census(const RvWsAir *w, PectinV3DTexture *dst, uint32_t verts) {
+    enum { N = 48 };
+    static struct { const RvWsAir *w; uint32_t pf, width, height; uint64_t draws, verts; } k[N];
+    static uint64_t checkAt, logAt, other;
+    static int on;
+    const uint64_t now = mach_absolute_time();
+    if (now - checkAt > 27000000ull) { /* ~0.5 s at 54 MHz */
+        checkAt = now;
+        const int fd = open("/private/tmp/pectin_ws_census", 0);
+        if (fd >= 0) close(fd);
+        on = fd >= 0;
+        if (!on) { memset(k, 0, sizeof(k)); other = 0; logAt = 0; }
+    }
+    if (!on) return;
+    if (!logAt) logAt = now;
+    const uint32_t pf = (uint32_t)dst->_pixelFormat, width = (uint32_t)dst->_width, height = (uint32_t)dst->_height;
+    int i = 0;
+    while (i < N && k[i].w && !(k[i].w == w && k[i].pf == pf && k[i].width == width && k[i].height == height)) i++;
+    if (i == N) other++;
+    else {
+        k[i].w = w; k[i].pf = pf; k[i].width = width; k[i].height = height;
+        k[i].draws++; k[i].verts += verts;
+    }
+    if (now - logAt < 270000000ull) return;
+    logAt = now;
+    rv_ws_air_log("AIR census (~5 s), %llu draws in pipelines past the table:", (unsigned long long)other);
+    for (int pass = 0; pass < N; ++pass) {
+        int best = -1;
+        for (int j = 0; j < N; ++j)
+            if (k[j].draws && (best < 0 || k[j].draws > k[best].draws)) best = j;
+        if (best < 0) break;
+        rv_ws_air_log("  %6llu draws %7llu verts  %s + %s -> pf %u %ux%u", (unsigned long long)k[best].draws,
+                      (unsigned long long)k[best].verts, k[best].w->vn, k[best].w->spec[0] ? k[best].w->spec : k[best].w->fn,
+                      k[best].pf, k[best].width, k[best].height);
+        k[best].draws = 0;
+    }
+    for (int j = 0; j < N; ++j) k[j].verts = 0;
+    other = 0;
+}
 /* One WindowServer draw with the pipeline's AIR, into the encoder's AIR pass: returns NO (with
  * nothing drawn) when it cannot be bound or its variant is not compiled yet. */
 static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipelineState *pso, NSUInteger pt,
@@ -12670,6 +12711,7 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
         return NO;
     }
     mfws_census_air(0);
+    rv_ws_air_census(w, dst, (uint32_t)cnt);
     for (NSUInteger i = 0; i < mir.n; ++i) {
         if (e->_airMir) rv_mirror_note(e->_airMir, mir.b[i]);
         else {
