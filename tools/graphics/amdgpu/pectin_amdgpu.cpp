@@ -768,14 +768,71 @@ bool queue_region(uint64_t src, uint32_t spitch, uint32_t x0, uint32_t y0, uint3
     return true;
 }
 
+volatile sig_atomic_t g_quit = 0;
+void on_quit(int) { g_quit = 1; }
+
+// The card's scanout is double-buffered so a copy never shows half done: frames go into
+// the hidden surface, which is then flipped in at vertical blank (dce_v11_0_page_flip:
+// GRPH_FLIP_CONTROL H_RETRACE_EN 0, write the primary address, read it back to post).
+// GRPH_UPDATE bit 2 (GRPH_SURFACE_UPDATE_PENDING) stays set until the flip is taken.
+constexpr uint32_t kSurfacePending = 0x4;
+void flip_to(const Device &dev, uint64_t mc) {
+    dev.wr(mmGRPH_PRIMARY_SURFACE_ADDRESS_HIGH, uint32_t(mc >> 32));
+    dev.wr(mmGRPH_PRIMARY_SURFACE_ADDRESS, uint32_t(mc));
+    (void)dev.rd(mmGRPH_PRIMARY_SURFACE_ADDRESS);
+}
+// Waits up to 50 ms for a flip to be taken; false if it never was.
+bool flip_taken(const Device &dev) {
+    for (int i = 0; i < 200; ++i) {
+        if (!(dev.rd(mmGRPH_UPDATE) & kSurfacePending)) return true;
+        usleep(250);
+    }
+    return false;
+}
+
 // desktop --scanout: the GPU reads the Pi's own scanout buffer straight out of Pi RAM
 // (accelerator selector 8 names it) and copies it into the card's scanout. No virtual
 // display, no ScreenCaptureKit, no CPU copies: WindowServer does no extra work. Each new
 // flip is copied once, and only the cells WindowServer reports as changed; a full copy
 // at least once a second repairs anything missed. Single-buffered scanout (no flips) is
 // refreshed in full at --fps. --full-frames turns the damage tracking off.
+// The card shows one of two VRAM surfaces and copies go into the other, flipped in at
+// vertical blank, so no copy is seen half done. The hidden surface is two frames old, so
+// a partial copy covers this frame's cells and the previous copy's.
 int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage) {
     if (!g.aperture) return 1;
+    const uint64_t rowBytes = uint64_t(g.pitch) * 4;
+    // modeset puts the scanout 16 MiB into VRAM; anything else was left by a mirror that
+    // was killed while it showed its second surface (freed when it exited)
+    const uint64_t home = (uint64_t(dev.rd(mmMC_VM_FB_LOCATION) & 0xffff) << 24) + (16u << 20);
+    if (g.scanMc != home) {
+        printf("  the card showed 0x%llx, not modeset's surface: going back to 0x%llx\n",
+               (unsigned long long)g.scanMc, (unsigned long long)home);
+        flip_to(dev, home);
+        g.scanMc = home;
+    }
+    uint64_t surf[2] = {home, 0};
+    {
+        uint64_t in[2] = {rowBytes * g.H, 0}, out[2] = {};
+        uint32_t n = 1;
+        if (IOConnectCallScalarMethod(g_accel, 4, in, 2, out, &n) != KERN_SUCCESS) {
+            in[1] = 1; // above the CPU's aperture (snapshot cannot read it there)
+            n = 1;
+            if (IOConnectCallScalarMethod(g_accel, 4, in, 2, out, &n) != KERN_SUCCESS) out[0] = ~0ull;
+        }
+        if (out[0] != ~0ull) surf[1] = g.fbMc + out[0];
+    }
+    if (surf[1]) printf("  double-buffered: second surface at 0x%llx, flips at vertical blank\n",
+                        (unsigned long long)surf[1]);
+    else printf("  no VRAM for a second surface: copying into the shown one\n");
+    unsigned shown = 0;
+    bool pendingSeen = false;
+    uint64_t lateFlips = 0;
+    // cells the previous copy wrote (all ones: it was a full copy, or there was none)
+    uint32_t prevRows[RV_DMG_ROWS];
+    for (uint32_t &r : prevRows) r = ~0u;
+    signal(SIGINT, on_quit);
+    signal(SIGTERM, on_quit);
     // VRAM for the cursor image: 128 x 128 BGRA, rows 512 bytes apart
     constexpr uint32_t kCurSide = 128;
     uint64_t curMc = 0;
@@ -817,11 +874,20 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
             if (frames == 0)
                 printf("  Pi scanout %ux%u pitch %u bytes at bus 0x%llx -> card %ux%u\n", sw, sh, spitch,
                        (unsigned long long)src, g.W, g.H);
-            uint32_t rows[RV_DMG_ROWS];
+            uint32_t rows[RV_DMG_ROWS] = {};
             // Every flip goes through the reader so it stays in step; a partial copy also needs a
             // same-size frame over a complete picture, and a full copy within the last second.
             const bool known = useDamage && flipped && damage.mask(t, sw, sh, rows);
             const bool partial = known && flips && frames && sw == g.W && sh == g.H && t - lastFull < 1.0;
+            uint32_t copyRows[RV_DMG_ROWS];
+            for (uint32_t i = 0; i < RV_DMG_ROWS; ++i) {
+                copyRows[i] = partial && surf[1] ? rows[i] | prevRows[i] : rows[i];
+                prevRows[i] = partial ? rows[i] : ~0u;
+            }
+            if (surf[1]) { // into the hidden surface, once the last flip has been taken
+                if (!flip_taken(dev)) ++lateFlips;
+                g.scanMc = surf[shown ^ 1];
+            }
             const double ms0 = g.gpuMs;
             uint64_t bytes = 0;
             bool ok = true;
@@ -832,9 +898,9 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
                 const uint32_t ncols = (w + RV_DMG_CELL_W - 1) / RV_DMG_CELL_W;
                 const uint32_t colMask = ncols >= 32 ? ~0u : (1u << ncols) - 1;
                 for (uint32_t r = 0; ok && r < nrows;) {
-                    const uint32_t m0 = rows[r] & colMask;
+                    const uint32_t m0 = copyRows[r] & colMask;
                     uint32_t r1 = r + 1;
-                    while (r1 < nrows && (rows[r1] & colMask) == m0) ++r1; // equal rows: one band
+                    while (r1 < nrows && (copyRows[r1] & colMask) == m0) ++r1; // equal rows: one band
                     for (uint32_t c = 0, m = m0; ok && m && c < 32;) {
                         if (!(m >> c & 1u)) { ++c; continue; }
                         uint32_t c1 = c;
@@ -847,6 +913,11 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
                 }
             }
             if (!ok || !flush()) return 1;
+            if (surf[1]) {
+                shown ^= 1;
+                flip_to(dev, surf[shown]);
+                if (dev.rd(mmGRPH_UPDATE) & kSurfacePending) pendingSeen = true;
+            }
             last[0] = v[0];
             last[1] = v[3];
             lastCopy = t;
@@ -898,17 +969,32 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
         if (!flipped) usleep(1000);
         if (t >= reportAt) {
             const double span = t - windowStart;
-            printf("  %.1f fps (%llu full), %.1f MB/s copied, GPU copies %.2f ms each, %llu polls, %llu cursor images\n",
+            printf("  %.1f fps (%llu full), %.1f MB/s copied, GPU copies %.2f ms each, %llu polls, %llu cursor images",
                    wFrames / span, (unsigned long long)wFull, wBytes / span / 1e6, wFrames ? wGpuMs / wFrames : 0.0,
                    (unsigned long long)polls, (unsigned long long)cursorImages);
+            if (surf[1])
+                printf(", flips %s, %llu late", pendingSeen ? "wait for vblank" : "show no pending bit",
+                       (unsigned long long)lateFlips);
+            printf("\n");
             fflush(stdout);
             wFrames = wFull = wBytes = 0;
             wGpuMs = 0;
             windowStart = t;
             reportAt = t + 5;
         }
-        if (seconds > 0 && t >= seconds) {
+        if (g_quit || (seconds > 0 && t >= seconds)) {
             dev.wr(mmCUR_CONTROL, 0);
+            if (shown) { // leave the picture on modeset's surface: the second one is freed at exit
+                flip_taken(dev);
+                g.scanMc = home; // VRAM to VRAM: the shown surface into modeset's
+                for (uint64_t off = 0, total = uint64_t(g.H) * rowBytes; off < total; off += kPiece) {
+                    if (g.n + 7 + 8 > kIbBytes / 4 && !flush()) break;
+                    packet(surf[1] + off - g.hostMc, off, uint32_t(std::min<uint64_t>(kPiece, total - off)));
+                }
+                flush();
+                flip_to(dev, home);
+                flip_taken(dev);
+            }
             return 0;
         }
     }
