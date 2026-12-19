@@ -334,11 +334,9 @@ bool accel_wait(void *, uint32_t fence) {
 // Root: gives the GFX ring that gfx_init started to the kernel.
 void hand_off(const pectin::amdgpu::Handoff &h) {
     const io_connect_t conn = open_accelerator();
-    const uint64_t in[11] = {h.ringOffset, h.ringDwords, h.wptr, h.fenceOffset, h.fence, h.fbMc, h.clientOffset,
-                             h.clientBytes, h.gartMc, h.gartTableOffset, h.gartPages};
-    // A kernel without host memory support takes the first 8 only.
-    kern_return_t kr = IOConnectCallScalarMethod(conn, 3, in, 11, nullptr, nullptr);
-    if (kr != KERN_SUCCESS) kr = IOConnectCallScalarMethod(conn, 3, in, 8, nullptr, nullptr);
+    const uint64_t in[8] = {h.ringOffset, h.ringDwords, h.wptr, h.fenceOffset, h.fence, h.fbMc, h.clientOffset,
+                            h.clientBytes};
+    const kern_return_t kr = IOConnectCallScalarMethod(conn, 3, in, 8, nullptr, nullptr);
     IOServiceClose(conn);
     if (kr != KERN_SUCCESS) die("HANDOFF failed (0x%x)", kr);
 }

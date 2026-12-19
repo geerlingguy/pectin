@@ -393,7 +393,7 @@ def main() -> None:
     }
     size_opt_sources = {
         "v3d_service.cpp", "v3d71_hw.cpp",
-        "cyw43455_firmware.cpp", "wifi_native_registry.cpp",
+        "cyw43455_firmware.cpp", "cyw43455_link.cpp", "wifi_native_registry.cpp",
         "wifi_native_join_worker.cpp", "wifi_native_wpa2.cpp",
         "hevc_engine.cpp", "hevc_service.cpp", "hevc_check.c", "hevc_regs.c", "hevc_layout.c",
     }

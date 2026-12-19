@@ -35,7 +35,6 @@ inline const char *firmware_chip(uint16_t deviceId) { return is_polaris10(device
 // What gfx_init hands to PectinPolarisAccelerator (its HANDOFF selector).
 struct Handoff {
     uint64_t ringOffset, ringDwords, wptr, fenceOffset, fence, fbMc, clientOffset, clientBytes;
-    uint64_t gartMc, gartTableOffset, gartPages; // VM context 0 page table (aperture offset)
 };
 
 // Prints the GRBM, CP, RLC and memory-controller state. Reads registers only.

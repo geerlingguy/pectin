@@ -7,8 +7,8 @@
  * process can open PectinPolarisUserClient, map the VRAM aperture and submit
  * indirect buffers (IBs) it wrote there. The kernel owns the ring and the
  * register BAR: apps never map registers. Any client can hang the GPU, and as
- * clients run in VMID 0 with physical VRAM access they could also rewrite the
- * GART table in VRAM and so reach any host memory: treat the accelerator as a
+ * clients run in VMID 0 with physical VRAM access they can also reach any host
+ * memory through the AGP aperture (bus mastering is on): treat the accelerator as a
  * root-equivalent device (as the card is only on test setups).
  *
  * externalMethod selectors (scalars only):
@@ -22,17 +22,16 @@
  *   3 HANDOFF: root only. in[0] ring aperture offset, [1] ring dwords (power of
  *              two), [2] current write pointer, [3] fence aperture offset,
  *              [4] last fence value, [5] MC address of aperture offset 0,
- *              [6] client area offset, [7] client area bytes; optional
- *              [8] GART MC address, [9] GART table aperture offset, [10] entries
+ *              [6] client area offset, [7] client area bytes
  *   4 ALLOC:   in[0] bytes, optional in[1] flags -> out[0] VRAM offset of a
  *              block (64 KiB granules), the client's until FREE or it closes.
  *              Without flags the block is in the client area (CPU-visible
  *              through the aperture); flag 1 puts it in the VRAM above the
  *              aperture, up to 16 MiB below the top: GPU-only memory
  *   5 FREE:    in[0] VRAM offset ALLOC returned
- *   6 HOSTALLOC: in[0] bytes (up to 32 MiB) -> out[0] GPU (MC) address of
- *              contiguous host memory mapped through the GART, out[1] index.
- *              Needs a HANDOFF with the GART inputs.
+ *   6 HOSTALLOC: in[0] bytes (up to 32 MiB) -> out[0] PCIe bus address of
+ *              contiguous host memory, out[1] index. gfx-init maps bus
+ *              addresses 1:1 into the GPU's MC space (AGP aperture).
  *   7 HOSTFREE: in[0] index
  * A new HANDOFF forgets all VRAM allocations.
  * clientMemoryForType(0): the VRAM aperture, write-combined.
