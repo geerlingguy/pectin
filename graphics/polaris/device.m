@@ -846,7 +846,12 @@ static uint64_t batch_dispatch(uint64_t codeOffset, const struct paco_header *h,
     ib_sh_regs(mmCOMPUTE_START_X, start, 6);
     ib_sh_regs(mmCOMPUTE_PGM_LO, pgmLo, 2);
     ib_sh_regs(mmCOMPUTE_PGM_RSRC1, rsrc, 2);
-    ib_sh_regs(mmCOMPUTE_RESOURCE_LIMITS, limits, 6);
+    /* the same for every dispatch: once per submission. Rewriting
+     * COMPUTE_TMPRING_SIZE / STATIC_THREAD_MGMT while an overlapping dispatch
+     * still runs may disturb it (PECTIN_POLARIS_LIMITS_EVERY=1: every dispatch) */
+    static int limitsEvery = -1;
+    if (limitsEvery < 0) limitsEvery = getenv("PECTIN_POLARIS_LIMITS_EVERY") != NULL;
+    if (first || limitsEvery) ib_sh_regs(mmCOMPUTE_RESOURCE_LIMITS, limits, 6);
     ib_sh_regs(mmCOMPUTE_USER_DATA_0, user, 5);
     ib_emit(pm4_compute(PM4_DISPATCH_DIRECT, 3));
     ib_emit(groups[0]);
