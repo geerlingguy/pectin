@@ -355,6 +355,9 @@ void publish(IOService *nub, uint64_t vramCpu, uint64_t vramBytes, uint64_t regs
     a->blocks = static_cast<Block *>(kpi_IOMallocData(kMaxBlocks * sizeof(Block)));
     a->hosts = static_cast<Host *>(kpi_IOMallocData(kMaxHosts * sizeof(Host)));
     if (a->hosts) mem_zero(a->hosts, kMaxHosts * sizeof(Host));
+    // One 16 MiB region (the bundle's default) while RAM is still unfragmented:
+    // after a desktop login, contiguous blocks that big were gone (round 44).
+    if (a->hosts) (void)a->hosts[0].dma.alloc(16u << 20, 0x10000);
     a->vramCpu = vramCpu;
     a->vramBytes = vramBytes;
     a->vramMiB = vramMiB;
