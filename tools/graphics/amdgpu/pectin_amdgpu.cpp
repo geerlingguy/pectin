@@ -1491,6 +1491,7 @@ void usage() {
             "usage: sudo pectin-amdgpu [options] info|modeset|pattern|off\n"
             "       sudo pectin-amdgpu play FILE|- [--size WxH] [--fps N] [--gray]\n"
             "       sudo pectin-amdgpu desktop [--fps N] [--left] [--seconds S] [--cpu-copy] [--capture-main | --scanout]\n"
+            "       sudo pectin-amdgpu snapshot FILE.ppm   (what CRTC 0 shows)\n"
             "                                         (macOS: extend the desktop onto the card; frames go by GPU DMA\n"
             "                                          after gfx-init, else or with --cpu-copy by CPU stores)\n"
             "       sudo pectin-amdgpu gfx-status | gfx-test [--fw DIR] [--chip NAME]\n"
@@ -1637,10 +1638,10 @@ int main(int argc, char **argv) {
     const std::string cmd = command;
     if (cmd != "info" && cmd != "modeset" && cmd != "pattern" && cmd != "off" && cmd != "play" &&
         cmd != "desktop" && cmd != "gfx-status" && cmd != "gfx-test" && cmd != "run-kernel" && cmd != "gfx-init" &&
-        cmd != "client-run" && cmd != "clocks" && cmd != "host-test" && cmd != "pcie")
+        cmd != "client-run" && cmd != "clocks" && cmd != "host-test" && cmd != "pcie" && cmd != "snapshot")
         usage();
     if (cmd == "host-test") return host_test(video.path ? atoi(video.path) : 99);
-    if ((cmd == "play" || cmd == "run-kernel" || cmd == "client-run") != (video.path != nullptr)) usage();
+    if ((cmd == "play" || cmd == "run-kernel" || cmd == "client-run" || cmd == "snapshot") != (video.path != nullptr)) usage();
     if (cmd == "client-run") return client_run_kernel(video.path, check);
 
     Device dev;
@@ -1739,6 +1740,24 @@ int main(int argc, char **argv) {
         (void)left;
         die("desktop needs macOS");
 #endif
+    }
+    if (cmd == "snapshot") { // what CRTC 0 shows, as a binary PPM (read through the VRAM BAR)
+        const Scanout so = current_scanout(dev);
+        FILE *f = fopen(video.path, "wb");
+        if (!f) die("cannot write %s: %s", video.path, strerror(errno));
+        fprintf(f, "P6\n%u %u\n255\n", so.W, so.H);
+        std::vector<uint8_t> row(size_t(so.W) * 3);
+        for (uint32_t y = 0; y < so.H; ++y) {
+            for (uint32_t x = 0; x < so.W; ++x) {
+                const uint32_t p = so.fb[size_t(y) * so.pitch + x];
+                row[x * 3] = uint8_t(p >> 16), row[x * 3 + 1] = uint8_t(p >> 8), row[x * 3 + 2] = uint8_t(p);
+            }
+            fwrite(row.data(), 1, row.size(), f);
+        }
+        fclose(f);
+        printf("wrote %ux%u snapshot of CRTC 0 to %s\n", so.W, so.H, video.path);
+        atom::destroy(ctx);
+        return 0;
     }
     if (cmd == "play") {
         const int r = play(dev, video);
