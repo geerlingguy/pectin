@@ -3,6 +3,7 @@
 
 #include <math.h>
 #include <pthread.h>
+#include <dlfcn.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -1319,7 +1320,30 @@ static struct {
    uint64_t draws, declined, failed, us, drain_us, px, syncs, sync_us;
    float *rec;
    uint32_t rec_cap; /* floats */
+   const char *no_why; /* why rx_draw_locked left the last draw to the V3D (the "rx lost by" log) */
 } g_rx; /* under g_lock */
+
+/* "what +0xOFFSET": a writer sync's reason with its caller (offset in the caller's image, for atos -l 0), interned */
+static const char *
+rx_why_at(const char *what, const void *ra)
+{
+   static struct { const char *what; uintptr_t off; char s[64]; } t[48];
+   Dl_info di;
+   uintptr_t off = (uintptr_t)ra;
+   if (dladdr(ra, &di) && di.dli_fbase)
+      off -= (uintptr_t)di.dli_fbase;
+   for (unsigned i = 0; i < 48; i++) {
+      if (!t[i].what) {
+         t[i].what = what;
+         t[i].off = off;
+         snprintf(t[i].s, sizeof(t[i].s), "%s +0x%lx", what, (unsigned long)off);
+         return t[i].s;
+      }
+      if (t[i].what == what && t[i].off == off)
+         return t[i].s;
+   }
+   return what;
+}
 
 void
 mfws_rx_note_gen(uint32_t handle, uint64_t gen)
@@ -1472,14 +1496,18 @@ rx_draw_locked(uint64_t key, const struct mfws_draw *d, const struct stage_draw 
                uint32_t ntri, int x0, int y0, int x1, int y1, unsigned wm)
 {
    const int fmt = d->dst.fmt;
+   g_rx.no_why = "v3d draw dst (format)";
    if (fmt != MFWS_FMT_BGRA8 && fmt != MFWS_FMT_RGBA8 && fmt != MFWS_FMT_XR10 && fmt != MFWS_FMT_RGBA16F)
       return 0;
+   g_rx.no_why = "v3d draw dst (no BO)";
    const uint32_t bpp = fmt == MFWS_FMT_RGBA16F ? 8u : 4u;
    if (!d->dst.handle || !d->dst.va || (uint64_t)d->dst.pitch * d->dst.height > d->dst.len - (uint64_t)d->dst.bo_offset)
       return 0;
+   g_rx.no_why = "v3d draw dst (staged texture)";
    for (int t = 0; t < 2; t++)
       if (n->used[t] && (!foreign[t] || !tb[t] || !tb[t]->offset))
          return 0; /* CPU-only textures are staged for the V3D: leave those draws to it */
+   g_rx.no_why = "v3d draw dst (declined)";
    /* the V3D's fixed-function blend: in the shader instead */
    if (KEY_BLEND(key)) {
       key &= ~((1ull << 25) | (15ull << 27));
@@ -1493,6 +1521,7 @@ rx_draw_locked(uint64_t key, const struct mfws_draw *d, const struct stage_draw 
    const uint32_t need = 16 + ntri * 3 * 10;
    if (need > g_rx.rec_cap) {
       float *v = realloc(g_rx.rec, need * sizeof(float));
+      g_rx.no_why = "v3d draw dst (memory)";
       if (!v)
          return 0;
       g_rx.rec = v;
@@ -2010,12 +2039,16 @@ draw_locked(const struct mfws_draw *d)
    if (n.op == MFWS_OP_COPY_CLAMP || n.op == MFWS_OP_CS_BLUR || n.op == MFWS_OP_HDR_BACKDROP_QUARTER)
       memcpy(dp->copy_rc, d->copy_rc, sizeof(dp->copy_rc));
 
+   const char *vwhy = g_cap.armed ? "v3d draw dst (capture)" : tiled ? "v3d draw dst (tiled)"
+                      : cp_key ? "v3d draw dst (copy key)" : g_rx.bypass ? "v3d draw dst (refused)" : "v3d draw dst";
    if (!g_cap.armed && !tiled && !cp_key && !g_rx.bypass && rx_poll_locked()) {
+      g_rx.no_why = "v3d draw dst (other)";
       const bool foreign[2] = { !use_big[0] && !staged[0], !use_big[1] && !staged[1] };
       const int rx = rx_draw_locked(key | (uint64_t)((f16 && d->unbounded) ? 1u : 0u) << 44, d, &n, dp, param_need, tb,
                                     tb_off, foreign, ntri, x0, y0, x1, y1, wm);
       if (rx > 0)
          return 1;
+      vwhy = g_rx.no_why;
       if (rx < 0) { /* the batch was flushed: start over, on the V3D */
          g_rx.bypass = true;
          const int ret = draw_locked(d);
@@ -2027,7 +2060,7 @@ draw_locked(const struct mfws_draw *d)
       const uint32_t th[2] = { n.used[0] ? d->tex[0].handle : 0, n.used[1] ? d->tex[1].handle : 0 };
       if (th[0] || th[1])
          rx_sync_locked(th, 2, false, true, "v3d draw tex");
-      rx_sync_locked(&d->dst.handle, 1, false, false, "v3d draw dst"); /* the V3D's write changes its generation */
+      rx_sync_locked(&d->dst.handle, 1, false, false, vwhy); /* the V3D's write changes its generation */
    }
    if (g_cap.armed)
       cap_record_locked(key | cp_key | (uint64_t)((f16 && d->unbounded) ? 1u : 0u) << 44 | (uint64_t)tiled << 46, &n, dp,
@@ -2731,7 +2764,9 @@ mfws_flush(void)
    const uint64_t t0 = mf_perf_now_ns();
    pthread_mutex_lock(&g_lock);
    const bool had_work = flush_locked();
-   rx_sync_locked(NULL, 0, false, false, "flush"); /* the caller may use any surface (later writes change its generation) */
+   if (g_rx.any) /* the caller may use any surface (later writes change its generation) */
+      rx_sync_locked(NULL, 0, false, false,
+                     rx_why_at("flush", __builtin_extract_return_addr(__builtin_return_address(0))));
    pthread_mutex_unlock(&g_lock);
    mf_perf_record_flush((uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0)),
                         mf_perf_now_ns() - t0, had_work);
@@ -2757,7 +2792,8 @@ mfws_flush_rw(const uint32_t *reads, unsigned nr, const uint32_t *writes, unsign
       else if (nr)
          rx_sync_locked(reads, nr, false, true, "flush_rw read");
       if (nw)
-         rx_sync_locked(writes, nw, false, false, "flush_rw write");
+         rx_sync_locked(writes, nw, false, false,
+                        rx_why_at("flush_rw write", __builtin_extract_return_addr(__builtin_return_address(0))));
    }
    pthread_mutex_unlock(&g_lock);
    mf_perf_record_flush((uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0)),

@@ -6434,6 +6434,24 @@ static BOOL rv_blit_copy_rows(PectinV3DCommandBuffer *cb, PectinV3DBuffer *dst, 
 @end
 
 #include "mfws_glue.inc"   /* V3D back end: rv_gpu_try(), mfws_flush() (PECTIN_WS_GPU=0: off) */
+/* For the RX 580 (polaris_rx.inc rx_air): bytes [off, off+len) of a host buffer into its V3D mirror, cleaned to
+ * Pi RAM (the card reads it there over PCIe; a mirror is otherwise only uploaded when a V3D pass is prepared).
+ * A copy inside Pi RAM costs far less than the same bytes over PCIe. */
+static BOOL rv_buf_upload_range(void *obj, uint64_t off, uint64_t len) {
+    PectinV3DBuffer *b = (PectinV3DBuffer *)obj;
+    if (!b || !b->_mirHandle || !b->_mirMap || !b->_contents || off >= b->_length) return NO;
+    if (len > b->_length - off) len = b->_length - off;
+    rv_mir_lock();
+    uint8_t *m = (uint8_t *)b->_mirMap + off;
+    memcpy(m, (const uint8_t *)b->_contents + off, (size_t)len);
+#if defined(__aarch64__)
+    for (uintptr_t a = (uintptr_t)m & ~63ull, end = (uintptr_t)m + (uintptr_t)len; a < end; a += 64)
+        __asm__ volatile("dc cvac, %0" ::"r"(a) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+#endif
+    rv_mir_unlock();
+    return YES;
+}
 #include "polaris_rx.inc"   /* RX 580 compositing hook for mfws (opt-in: /private/tmp/pectin_ws_rx) */
 static void rv_ws_air_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* 2l: the tile functions' bindings (-setTile*:) live on an internal compute encoder of the
@@ -12761,9 +12779,14 @@ static BOOL rv_ws_air_rx(PectinV3DRenderCommandEncoder *e, RvWsAir *w, PectinV3D
             if (!base) return NO;
             a.buf[s][i] = base + (s ? e->_foffs[i] : e->_voffs[i]);
             a.bufBytes[s][i] = b->size;
-            /* a host buffer's V3D mirror is only uploaded when a V3D pass is prepared: the card takes
-             * the CPU bytes instead (round AIR-4: stale mirrors -> black corners, no shadows) */
-            if (o->_mirHandle && !(o->_boHandle && o->_gpuVa)) continue;
+            /* a host buffer's V3D mirror is only uploaded when a V3D pass is prepared (round AIR-4: stale
+             * mirrors -> black corners, no shadows): rx_air brings the range it reads up to date first
+             * (rv_buf_upload_range), else the card takes the CPU bytes */
+            if (o->_mirHandle && !(o->_boHandle && o->_gpuVa)) {
+                if (s) continue;
+                a.mirBuf[i] = o;
+                a.mirOff[i] = (uint32_t)e->_voffs[i];
+            }
             a.bufHandle[s][i] = b->handle;
             a.bufVa[s][i] = b->va + b->offset;
         }

@@ -65,7 +65,7 @@ static struct {
     uint64_t syncs, syncWaits, submits, texCached, texBytes;
     struct { uint32_t handle, va; uint64_t gen, tick; } seen[64]; /* textures read in place, by generation */
     uint64_t texCheckAt, seenTick;
-    struct { const char *why; uint64_t n, bytes; } lost[12];  /* writer syncs that forgot a copy's contents */
+    struct { const char *why; uint64_t n, bytes; } lost[24];  /* writer syncs that forgot a copy's contents */
     struct { uint32_t handle, pitch, rows; uint64_t n, bytes; } lostDst[8];
     int noTexCache;          /* textures are always read in place unless /private/tmp/pectin_ws_rx_texcache exists:
                               * an app's surface can change without a new generation (stale Terminal text, round 2) */
@@ -417,7 +417,7 @@ static RxSurf *rx_texcache(uint32_t handle, uint32_t va, uint32_t bytes, uint64_
 }
 
 /* AIR draws on the card (below) */
-static struct { uint64_t draws, declined, compiling, failed, vbytes, dstInPlace; } gRxAir;
+static struct { uint64_t draws, declined, compiling, failed, vbytes, dstInPlace, mirBytes; } gRxAir;
 
 static void rx_log(void) {
     const uint64_t now = mach_absolute_time();
@@ -435,13 +435,14 @@ static void rx_log(void) {
                      (unsigned long long)gRx.submits, (unsigned long long)gRx.texCached, gRx.texBytes / 1e6);
     if (gRx.logAt && (gRxAir.draws || gRxAir.compiling || gRxAir.declined))
         mfws_rx_logf("rx air: %llu AIR draws on the RX 580 (%llu in place), %llu waited for a compile, %llu declined, "
-                     "%.1f MB vertex data",
+                     "%.1f MB vertex data copied, %.1f MB brought up to date in Pi RAM",
                      (unsigned long long)gRxAir.draws, (unsigned long long)gRxAir.dstInPlace,
-                     (unsigned long long)gRxAir.compiling, (unsigned long long)gRxAir.declined, gRxAir.vbytes / 1e6);
+                     (unsigned long long)gRxAir.compiling, (unsigned long long)gRxAir.declined, gRxAir.vbytes / 1e6,
+                     gRxAir.mirBytes / 1e6);
     if (gRx.logAt) {
-        char line[1024];
+        char line[3072];
         int at = snprintf(line, sizeof(line), "rx lost by:");
-        for (int k = 0; k < 12 && gRx.lost[k].why && at < (int)sizeof(line) - 80; k++)
+        for (int k = 0; k < 24 && gRx.lost[k].why && at < (int)sizeof(line) - 100; k++)
             at += snprintf(line + at, sizeof(line) - at, " [%s] %llu %.1f MB;", gRx.lost[k].why,
                            (unsigned long long)gRx.lost[k].n, gRx.lost[k].bytes / 1e6);
         mfws_rx_logf("%s", line);
@@ -536,8 +537,8 @@ static void rx_lost(const char *why, const RxSurf *s) {
     const uint64_t b = (uint64_t)(s->vx1 - s->vx0) * (s->vy1 - s->vy0);
     if (!why) why = "?";
     int k = 0;
-    while (k < 12 && gRx.lost[k].why && strcmp(gRx.lost[k].why, why)) k++;
-    if (k < 12) { gRx.lost[k].why = why; gRx.lost[k].n++; gRx.lost[k].bytes += b; }
+    while (k < 24 && gRx.lost[k].why && strcmp(gRx.lost[k].why, why)) k++;
+    if (k < 24) { gRx.lost[k].why = why; gRx.lost[k].n++; gRx.lost[k].bytes += b; }
     int j = -1, least = 0;
     for (int i = 0; i < 8; i++) {
         if (gRx.lostDst[i].n && gRx.lostDst[i].handle == s->handle) { j = i; break; }
@@ -617,6 +618,8 @@ typedef struct {
     const uint8_t *buf[2][16];           /* CPU address of each bound buffer's binding (vertex, fragment) */
     uint32_t bufBytes[2][16];            /* and its bytes from there */
     uint32_t bufHandle[2][16], bufVa[2][16]; /* a V3D buffer's BO and V3D address of the binding (0: setBytes:) */
+    void *mirBuf[16];                    /* a vertex binding's host buffer whose V3D mirror may be stale */
+    uint32_t mirOff[16];                 /* and the binding's offset in it (rv_buf_upload_range) */
     const uint8_t *index;                /* CPU address of the first index */
     uint32_t dstHandle, dstVa, dstPitch, dstRows, dstFmt;
     uint64_t dstGen;
@@ -891,7 +894,7 @@ static int rx_air(const RxAirRec *a, int op) {
             off[s][i] = len[s][i] = src[s][i] = 0;
             const uint32_t mask = s ? p->info.fs_buffers : p->info.vs_buffers;
             if (!(mask & (1u << i))) continue;
-            if (!s && (k.in_place & (1u << i))) {
+            if (!s && (k.in_place & (1u << i)) && !a->mirBuf[i]) {
                 h.va[i] = a->bufVa[0][i];
                 h.size[i] = a->bufBytes[0][i];
                 rx_inplace_add(a->bufHandle[0][i]);
@@ -899,6 +902,7 @@ static int rx_air(const RxAirRec *a, int op) {
             }
             if (!a->buf[s][i]) return 0;   /* a buffer the function reads is not bound */
             uint32_t n = a->bufBytes[s][i], from = 0;
+            const BOOL mir = !s && (k.in_place & (1u << i)) && a->mirBuf[i];
             const uint32_t air = s ? p->info.fs_buffer_size[i] : p->info.vs_buffer_size[i];
             if (!s && (p->info.attr_buffers & (1u << i)) && p->d.layout[i].step_function == 1) {
                 uint32_t stride = p->d.layout[i].stride;
@@ -909,9 +913,17 @@ static int rx_air(const RxAirRec *a, int op) {
                     if (from > n) return 0;
                     if (to < n) n = (uint32_t)to;
                     n -= from;
-                    h.vbias[i] = from;
+                    if (!mir) h.vbias[i] = from;
                 }
             } else if (air && air < n) n = air;
+            if (mir) { /* in place once the range it reads is in the mirror */
+                if (!rv_buf_upload_range(a->mirBuf[i], (uint64_t)a->mirOff[i] + from, n)) return 0;
+                h.va[i] = a->bufVa[0][i];
+                h.size[i] = a->bufBytes[0][i];
+                rx_inplace_add(a->bufHandle[0][i]);
+                gRxAir.mirBytes += n;
+                continue;
+            }
             if (n > (1u << 20)) n = 1u << 20;
             off[s][i] = total = (total + 255u) & ~255u;
             len[s][i] = n;
