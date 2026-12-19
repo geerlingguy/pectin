@@ -10,6 +10,8 @@
  * any other texture is read in place, by V3D address over PCIe. Draws are queued without waiting; SYNC waits
  * for the card only when it has something to write back or still reads one of those surfaces in Pi RAM.
  *
+ * QuartzCore's own shader draws (AIR) can run on the card too: see "AIR draws on the card" below.
+ *
  * The Polaris device is a second PectinPolarisDevice instance in this process, opened on a background thread
  * the first time the hook is asked (the bundle is in /Library/GPUBundles; this file only talks to it through
  * the Objective-C runtime). Until it is up, and for any key its kernels can't do, draws stay on the V3D. */
@@ -412,6 +414,9 @@ static RxSurf *rx_texcache(uint32_t handle, uint32_t va, uint32_t bytes, uint64_
     return s;
 }
 
+/* AIR draws on the card (below) */
+static struct { uint64_t draws, declined, compiling, failed, vbytes; } gRxAir;
+
 static void rx_log(void) {
     const uint64_t now = mach_absolute_time();
     if (now - gRx.logAt < 270000000ull) return; /* ~5 s at the Pi's 54 MHz timebase */
@@ -426,6 +431,10 @@ static void rx_log(void) {
                      gRx.resident / 1e6, (unsigned long long)gRx.waits, gRx.waitTicks / 54e3,
                      (unsigned long long)gRx.syncWaits, (unsigned long long)gRx.syncs,
                      (unsigned long long)gRx.submits, (unsigned long long)gRx.texCached, gRx.texBytes / 1e6);
+    if (gRx.logAt && (gRxAir.draws || gRxAir.compiling || gRxAir.declined))
+        mfws_rx_logf("rx air: %llu AIR draws on the RX 580, %llu waited for a compile, %llu declined, %.1f MB vertex data",
+                     (unsigned long long)gRxAir.draws, (unsigned long long)gRxAir.compiling,
+                     (unsigned long long)gRxAir.declined, gRxAir.vbytes / 1e6);
     if (gRx.logAt) {
         char line[1024];
         int at = snprintf(line, sizeof(line), "rx lost by:");
@@ -573,6 +582,364 @@ static void rx_note(const struct mfws_rx_draw *r) {
     }
 }
 
+
+/* ------------------------------------------------------------------------------------------------------------ */
+/* AIR draws on the card (graphics/polaris/air_polaris.h): a QuartzCore render pipeline's vertex and fragment
+ * functions as two compute kernels. Opt-in on top of RX compositing: /private/tmp/pectin_ws_rx_air (mfws.c polls
+ * it). Pipelines are translated and their draw kinds compiled on background threads; until a kind is ready its
+ * draws stay on the V3D. Vertex data, constants and the index list are copied with the draw; textures are read
+ * from their VRAM copy when it is whole and current, else in place by V3D address; the destination is drawn in
+ * its VRAM copy (rx_dest), as for mfws draws. */
+#include "../polaris/air_polaris.h"
+
+enum { RX_AIR_VARIANTS = 24 };
+typedef struct {
+    struct mfrp_pipeline_desc d;   /* a copy: the names and constants below, bitcode from the mapped metallibs */
+    char vn[96], fn[96];
+    struct mfcs_constants vc, fc;
+    id air;                        /* PectinPolarisAirPipeline (+1) */
+    struct airp_info info;
+    volatile int state;            /* 0 new, 1 translating, 2 ready, -1 failed */
+    char why[200];
+    int nv;
+    struct { struct airp_key key; id vs, fs; volatile int state; } v[RX_AIR_VARIANTS];
+} RxAirPipe;
+
+/* What device.m hands over for one draw (struct pointers valid for the call). */
+typedef struct {
+    void **slot;                         /* the pipeline's RxAirPipe (RvWsAir.rx), made on first use */
+    const struct mfrp_pipeline_desc *desc;
+    const struct mfrp_draw_state *st;    /* bindings as for mfrp (handle / va / offset), viewport, scissor ... */
+    const struct mfrp_draw *dr;
+    const uint8_t *buf[2][16];           /* CPU address of each bound buffer's binding (vertex, fragment) */
+    uint32_t bufBytes[2][16];            /* and its bytes from there */
+    const uint8_t *index;                /* CPU address of the first index */
+    uint32_t dstHandle, dstVa, dstPitch, dstRows, dstFmt;
+    uint64_t dstGen;
+    int32_t box[4];                      /* x0, y0, x1, y1: scissor and target */
+    uint64_t texGen[16];
+    uint32_t texBytes[16];               /* bytes a texture's binding reaches (levels included) */
+    const char *name;                    /* for the log */
+} RxAirRec;
+
+static void *rx_air_translate(void *arg) {
+    RxAirPipe *p = (RxAirPipe *)arg;
+    void *pool = objc_autoreleasePoolPush();
+    id err = nil;
+    id air = ((id (*)(id, SEL, const void *, id *))objc_msgSend)(gRx.dev, @selector(newPectinAirPipeline:error:), &p->d,
+                                                               &err);
+    if (air) {
+        const void *in = ((const void *(*)(id, SEL, id))objc_msgSend)(gRx.dev, @selector(pectinAirInfo:), air);
+        memcpy(&p->info, in, sizeof(p->info));
+        p->air = air;
+    } else {
+        id s = err ? ((id (*)(id, SEL))objc_msgSend)(err, @selector(localizedDescription)) : nil;
+        const char *c = s ? ((const char *(*)(id, SEL))objc_msgSend)(s, @selector(UTF8String)) : "?";
+        snprintf(p->why, sizeof(p->why), "%s", c ? c : "?");
+    }
+    mfws_rx_logf("mfws: RX AIR %s + %s: %s%s", p->vn, p->fn, air ? "translated" : "NOT translated: ", air ? "" : p->why);
+    __atomic_store_n(&p->state, air ? 2 : -1, __ATOMIC_RELEASE);
+    objc_autoreleasePoolPop(pool);
+    return 0;
+}
+
+static void *rx_air_compile(void *arg) {
+    RxAirPipe *p = ((RxAirPipe **)arg)[0];
+    const int i = (int)(intptr_t)((void **)arg)[1];
+    free(arg);
+    void *pool = objc_autoreleasePoolPush();
+    id vs = nil, fs = nil, err = nil;
+    const uint64_t t0 = mach_absolute_time();
+    const BOOL ok = ((BOOL (*)(id, SEL, id, const void *, id *, id *, id *))objc_msgSend)(
+        gRx.dev, @selector(pectinAirKernels:key:vertex:fragment:error:), p->air, &p->v[i].key, &vs, &fs, &err);
+    if (ok) {
+        p->v[i].vs = ((id (*)(id, SEL))objc_msgSend)(vs, @selector(retain));
+        p->v[i].fs = ((id (*)(id, SEL))objc_msgSend)(fs, @selector(retain));
+    }
+    id s = !ok && err ? ((id (*)(id, SEL))objc_msgSend)(err, @selector(localizedDescription)) : nil;
+    const char *c = s ? ((const char *(*)(id, SEL))objc_msgSend)(s, @selector(UTF8String)) : "";
+    mfws_rx_logf("mfws: RX AIR %s + %s kind %d (dst pf %u, prim %u, idx %u, in place %08x): %s%s (%.0f ms)", p->vn, p->fn, i,
+                 p->v[i].key.dst_format, p->v[i].key.primitive, p->v[i].key.index_type, p->v[i].key.in_place,
+                 ok ? "compiled" : "declined: ", ok ? "" : (c ? c : "?"), (mach_absolute_time() - t0) / 54000.0);
+    __atomic_store_n(&p->v[i].state, ok ? 2 : -1, __ATOMIC_RELEASE);
+    objc_autoreleasePoolPop(pool);
+    return 0;
+}
+
+static void rx_air_spawn(void *(*fn)(void *), void *arg) {
+    uint64_t th;
+    if (pthread_create(&th, NULL, fn, arg) != 0) fn(arg);
+}
+
+/* The pipeline's state, translation started on first use. NULL while it isn't ready (or can't be). */
+static RxAirPipe *rx_air_pipe(const RxAirRec *a) {
+    RxAirPipe *p = (RxAirPipe *)*a->slot;
+    if (!p) {
+        p = (RxAirPipe *)calloc(1, sizeof(RxAirPipe));
+        if (!p) return NULL;
+        p->d = *a->desc;
+        snprintf(p->vn, sizeof(p->vn), "%s", a->desc->vs_name ? a->desc->vs_name : "?");
+        snprintf(p->fn, sizeof(p->fn), "%s", a->desc->fs_name ? a->desc->fs_name : "?");
+        p->d.vs_name = p->vn;
+        p->d.fs_name = p->fn;
+        if (a->desc->vs_constants) { p->vc = *a->desc->vs_constants; p->d.vs_constants = &p->vc; }
+        if (a->desc->fs_constants) { p->fc = *a->desc->fs_constants; p->d.fs_constants = &p->fc; }
+        p->d.vs_linked = p->d.fs_linked = NULL;
+        p->d.vs_linked_count = p->d.fs_linked_count = 0;
+        p->d.defer_translation = 0;
+        p->state = 1;
+        *a->slot = p;
+        rx_air_spawn(rx_air_translate, p);
+        return NULL;
+    }
+    return __atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == 2 ? p : NULL;
+}
+
+/* Where texture t is read: its VRAM copy (whole and current) or NULL: in place. */
+static RxSurf *rx_air_tex_copy(const RxAirRec *a, unsigned t) {
+    const struct mfcs_texture *tx = &a->st->fs.textures[t];
+    RxSurf *s = rx_containing(tx->handle, tx->va + tx->offset);
+    if (s && !s->dirty && (s->awaiting || !a->texGen[t] || s->gen != a->texGen[t])) s = NULL;
+    if (s && !rx_whole(s)) s = NULL;
+    return s;
+}
+
+/* The draw kind (struct airp_key) of a record. 0: not a kind the card takes. */
+static int rx_air_key(const RxAirRec *a, const RxAirPipe *p, struct airp_key *k) {
+    const struct mfrp_draw *dr = a->dr;
+    memset(k, 0, sizeof(*k));
+    if ((dr->primitive != 3 && dr->primitive != 4) || dr->instance_count > 1 || dr->base_instance) return 0;
+    if (a->dstFmt != 115 && a->dstFmt != 80 && a->dstFmt != 70) return 0;
+    k->primitive = dr->primitive;
+    k->index_type = dr->indexed ? (dr->index_type ? 2 : 1) : 0;
+    k->dst_format = a->dstFmt;
+    if ((p->info.vs_buffers >> 16) || (p->info.fs_buffers >> AIRP_SLOT_TEX0)) return 0;   /* device.m binds 16 */
+    for (unsigned t = 0; t < 16; t++) {
+        const struct mfcs_texture *tx = &a->st->fs.textures[t];
+        if (!(p->info.fs_textures & (1u << t)) || !tx->handle) continue;
+        if (t >= AIRP_MAX_TEX) return 0;
+        k->tex_format[t] = tx->pixel_format;
+        k->tex_swizzle[t] = tx->swizzle == MFCS_SWIZZLE_IDENTITY ? 0 : tx->swizzle;
+        k->tex_kind[t] = tx->kind;
+        if (!rx_air_tex_copy(a, t)) k->in_place |= 1u << (AIRP_SLOT_TEX0 + t);
+    }
+    for (unsigned s = 0; s < 16; s++) {
+        const struct mfcs_sampler *m = &a->st->fs.samplers[s];
+        if (!(p->info.fs_samplers & (1u << s))) continue;
+        k->smp[s].valid = m->valid; k->smp[s].min_linear = m->min_linear; k->smp[s].mag_linear = m->mag_linear;
+        k->smp[s].addr_s = m->addr_s; k->smp[s].addr_t = m->addr_t; k->smp[s].normalized = m->normalized;
+        k->smp[s].border = m->border; k->smp[s].mip = m->mip; k->smp[s].addr_r = m->addr_r;
+        k->smp[s].compare = m->compare; k->smp[s].lod_clamp = m->lod_clamp; k->smp[s].max_aniso = m->max_aniso;
+        k->smp[s].lod_min = m->lod_min; k->smp[s].lod_max = m->lod_max;
+    }
+    return 1;
+}
+
+/* The compiled kernels for the kind, compile started on first use. -1: never (declined), 0: not yet. */
+static int rx_air_variant(RxAirPipe *p, const struct airp_key *k, id *vs, id *fs) {
+    for (int i = 0; i < p->nv; i++) {
+        if (memcmp(&p->v[i].key, k, sizeof(*k))) continue;
+        const int st = __atomic_load_n(&p->v[i].state, __ATOMIC_ACQUIRE);
+        if (st == 2) { *vs = p->v[i].vs; *fs = p->v[i].fs; return 1; }
+        return st < 0 ? -1 : 0;
+    }
+    if (p->nv == RX_AIR_VARIANTS) return -1;
+    const int i = p->nv++;
+    p->v[i].key = *k;
+    p->v[i].state = 1;
+    void **arg = (void **)malloc(2 * sizeof(void *));
+    if (!arg) { p->v[i].state = -1; return -1; }
+    arg[0] = p;
+    arg[1] = (void *)(intptr_t)i;
+    rx_air_spawn(rx_air_compile, arg);
+    return 0;
+}
+
+/* The vertices the draw reads: [lo, hi] (vertex ids, base vertex added). */
+static void rx_air_vrange(const RxAirRec *a, uint32_t *lo, uint32_t *hi) {
+    const struct mfrp_draw *dr = a->dr;
+    if (!dr->indexed) { *lo = dr->vertex_start; *hi = dr->vertex_start + dr->vertex_count - 1u; return; }
+    uint32_t l = ~0u, h = 0;
+    for (uint32_t i = 0; i < dr->vertex_count; i++) {
+        const uint32_t v = dr->index_type ? ((const uint32_t *)a->index)[i] : ((const uint16_t *)a->index)[i];
+        if (v < l) l = v;
+        if (v > h) h = v;
+    }
+    *lo = (uint32_t)((int64_t)l + dr->base_vertex);
+    *hi = (uint32_t)((int64_t)h + dr->base_vertex);
+}
+
+static id gRxAirVout;
+static uint64_t gRxAirVoutBytes;
+
+/* op 0: can it be drawn now (no side effects but starting compiles); op 1: queue it (the V3D is drained). */
+static int rx_air(const RxAirRec *a, int op) {
+    RxAirPipe *p = rx_air_pipe(a);
+    if (!p) { gRxAir.compiling += op; return 0; }
+    struct airp_key k;
+    if (!rx_air_key(a, p, &k)) { gRxAir.declined += op; return 0; }
+    id vs = nil, fs = nil;
+    const int v = rx_air_variant(p, &k, &vs, &fs);
+    if (v <= 0) { if (op) { if (v < 0) gRxAir.declined++; else gRxAir.compiling++; } return 0; }
+    if (!op) return 1;
+
+    const struct mfrp_draw *dr = a->dr;
+    const struct mfrp_draw_state *st = a->st;
+    const uint32_t nvert = dr->vertex_count;
+    const uint32_t ntri = dr->primitive == 3 ? nvert / 3 : (nvert >= 3 ? nvert - 2 : 0);
+    if (!ntri || a->box[2] <= a->box[0] || a->box[3] <= a->box[1]) return 0;
+    const uint32_t bpp = a->dstFmt == 115 ? 8u : 4u;
+    /* the destination copy holds the box (the draw may blend with it) */
+    uint32_t keep[2] = { 0, 0 };
+    for (unsigned t = 0, n = 0; t < 16 && n < 2; t++)
+        if (k.tex_format[t] && !(k.in_place & (1u << (AIRP_SLOT_TEX0 + t)))) keep[n++] = st->fs.textures[t].handle;
+    const uint32_t need[4] = { (uint32_t)a->box[0] * bpp, (uint32_t)a->box[2] * bpp, (uint32_t)a->box[1],
+                               (uint32_t)a->box[3] };
+    RxSurf *d = rx_dest(a->dstHandle, a->dstVa, a->dstPitch, a->dstRows, a->dstGen, keep, need);
+    if (!d) return 0;
+    d->used = ++gRx.tick;
+    /* textures: VRAM copies, or in place once the card's changes are back in Pi RAM */
+    RxSurf *tc[AIRP_MAX_TEX];
+    struct airp_header h;
+    memset(&h, 0, sizeof(h));
+    for (unsigned t = 0; t < AIRP_MAX_TEX; t++) {
+        tc[t] = NULL;
+        if (!k.tex_format[t]) continue;
+        const struct mfcs_texture *tx = &st->fs.textures[t];
+        if (!(k.in_place & (1u << (AIRP_SLOT_TEX0 + t)))) {
+            tc[t] = rx_air_tex_copy(a, t);
+            if (!tc[t]) return 0;   /* changed since the check: can't happen with the lock held */
+            tc[t]->used = gRx.tick;
+            gRx.vramTex++;
+            continue;
+        }
+        RxSurf *s = rx_containing(tx->handle, tx->va + tx->offset);
+        if (s && s->dirty) { rx_writeback(s); rx_wait(); }
+        h.va[AIRP_SLOT_TEX0 + t] = tx->va + tx->offset;
+        h.size[AIRP_SLOT_TEX0 + t] = a->texBytes[t];
+        rx_inplace_add(tx->handle);
+        gRx.v3dTex++;
+    }
+    /* header, parameters, buffers and index list in one shared buffer */
+    h.ox = a->box[0]; h.oy = a->box[1];
+    memcpy(h.clip, a->box, sizeof(h.clip));
+    h.nvert = nvert; h.ntri = ntri;
+    h.vertex_start = dr->indexed ? 0 : dr->vertex_start;
+    h.base_vertex = dr->indexed ? dr->base_vertex : 0;
+    h.dst_pitch = a->dstPitch;
+    h.flags = (st->cull_mode == 1 ? AIRP_F_CULL_FRONT : 0) | (st->cull_mode == 2 ? AIRP_F_CULL_BACK : 0) |
+              (st->winding ? AIRP_F_CCW : 0);
+    for (int i = 0; i < 6; i++) h.vp[i] = (float)st->viewport[i];
+    if (st->has_blend_color) memcpy(h.blend_color, st->blend_color, sizeof(h.blend_color));
+    uint32_t vlo = 0, vhi = 0;
+    rx_air_vrange(a, &vlo, &vhi);
+    uint32_t off[2][16], len[2][16], src[2][16];
+    uint32_t total = AIRP_HEADER_BYTES + AIRP_PARAM_BYTES;
+    for (int s = 0; s < 2; s++)
+        for (int i = 0; i < 16; i++) {
+            off[s][i] = len[s][i] = src[s][i] = 0;
+            const uint32_t mask = s ? p->info.fs_buffers : p->info.vs_buffers;
+            if (!(mask & (1u << i))) continue;
+            if (!a->buf[s][i]) return 0;   /* a buffer the function reads is not bound */
+            uint32_t n = a->bufBytes[s][i], from = 0;
+            const uint32_t air = s ? p->info.fs_buffer_size[i] : p->info.vs_buffer_size[i];
+            if (!s && (p->info.attr_buffers & (1u << i)) && p->d.layout[i].step_function == 1) {
+                uint32_t stride = p->d.layout[i].stride;
+                if (stride == MFRP_STRIDE_DYNAMIC) stride = st->vs.buffers[i].attr_stride;
+                if (stride) {
+                    from = (uint32_t)((uint64_t)vlo * stride);
+                    const uint64_t to = (uint64_t)(vhi + 1u) * stride + 64u;
+                    if (from > n) return 0;
+                    if (to < n) n = (uint32_t)to;
+                    n -= from;
+                    h.vbias[i] = from;
+                }
+            } else if (air && air < n) n = air;
+            if (n > (1u << 20)) n = 1u << 20;
+            off[s][i] = total = (total + 255u) & ~255u;
+            len[s][i] = n;
+            src[s][i] = from;
+            total += n ? n : 16u;
+        }
+    const uint32_t ib = total = (total + 255u) & ~255u;
+    const uint32_t ibytes = dr->indexed ? nvert * (dr->index_type ? 4u : 2u) : 0;
+    total += ibytes ? ibytes : 16u;
+    id blob = ((id (*)(id, SEL, NSUInteger, NSUInteger))objc_msgSend)(gRx.dev, @selector(newBufferWithLength:options:),
+                                                                     (NSUInteger)total, 0);
+    if (!blob) return 0;
+    rx_keep(blob);
+    uint8_t *bp = ((uint8_t *(*)(id, SEL))objc_msgSend)(blob, @selector(contents));
+    memcpy(bp, &h, sizeof(h));
+    uint32_t *pw = (uint32_t *)(bp + AIRP_HEADER_BYTES);
+    memset(pw, 0, AIRP_PARAM_BYTES);
+    for (unsigned t = 0; t < AIRP_MAX_TEX; t++) {
+        if (!k.tex_format[t]) continue;
+        const struct mfcs_texture *tx = &st->fs.textures[t];
+        pw[(16 + 16 * t) / 4 + 0] = tx->width; pw[(16 + 16 * t) / 4 + 1] = tx->height;
+        pw[(16 + 16 * t) / 4 + 2] = tx->pitch; pw[(16 + 16 * t) / 4 + 3] = tx->layers > 1 ? tx->layers : 1;
+        const uint32_t lvls = tx->levels > 1 ? (tx->levels < MFCS_MAX_LEVELS ? tx->levels : MFCS_MAX_LEVELS) : 1;
+        uint32_t *mt = pw + (AIRP_MIP_TABLE + t * AIRP_MIP_SLOT_BYTES) / 4;
+        for (uint32_t l = 0; l < MFCS_MAX_LEVELS; l++) {
+            const uint32_t cl = l < lvls ? l : lvls - 1u;
+            mt[l * 4 + 0] = tx->width >> cl ? tx->width >> cl : 1;
+            mt[l * 4 + 1] = tx->height >> cl ? tx->height >> cl : 1;
+            mt[l * 4 + 2] = cl ? tx->level_pitch[cl] : tx->pitch;
+            mt[l * 4 + 3] = cl && tx->level_offset[cl] >= tx->offset ? tx->level_offset[cl] - tx->offset : 0;
+        }
+        mt[15 * 4] = lvls - 1u;
+    }
+    for (int s = 0; s < 2; s++)
+        for (int i = 0; i < 16; i++)
+            if (len[s][i]) { memcpy(bp + off[s][i], a->buf[s][i] + src[s][i], len[s][i]); gRxAir.vbytes += len[s][i]; }
+    if (ibytes) memcpy(bp + ib, a->index, ibytes);
+    /* vertex-out: one private buffer, reused (the dispatches of the encoder run in order) */
+    const uint64_t vneed = AIRP_VOUT_BASE + (uint64_t)nvert * (1 + p->info.varyings) * 16 + 256;
+    if (vneed > (64u << 20)) return 0;
+    if (!gRxAirVout || vneed > gRxAirVoutBytes) {
+        if (gRxAirVout) rx_keep(gRxAirVout);
+        gRxAirVoutBytes = vneed < (1u << 20) ? (1u << 20) : (vneed + 0xfffffu) & ~(uint64_t)0xfffff;
+        gRxAirVout = ((id (*)(id, SEL, NSUInteger, NSUInteger))objc_msgSend)(
+            gRx.dev, @selector(newBufferWithLength:options:), (NSUInteger)gRxAirVoutBytes, RX_PRIVATE);
+        if (!gRxAirVout) { gRxAirVoutBytes = 0; return 0; }
+    }
+    id e = rx_encoder();
+    if (!e) return 0;
+    ((void (*)(id, SEL, id))objc_msgSend)(e, @selector(setComputePipelineState:), vs);
+    for (int i = 0; i < 16; i++) if (len[0][i] || off[0][i]) rx_set(e, blob, off[0][i], (NSUInteger)i);
+    rx_set(e, blob, 0, AIRP_SLOT_HDR);
+    rx_set(e, gRxAirVout, 0, AIRP_SLOT_VOUT);
+    rx_set(e, blob, ib, AIRP_SLOT_INDEX);
+    const MTLSize tg = { AIRP_LOCAL, 1, 1 };
+    const MTLSize vg = { (nvert + AIRP_LOCAL - 1) / AIRP_LOCAL, 1, 1 };
+    ((void (*)(id, SEL, MTLSize, MTLSize))objc_msgSend)(e, @selector(dispatchThreadgroups:threadsPerThreadgroup:), vg, tg);
+    rx_dispatched();
+    e = rx_encoder();
+    if (!e) return 0;
+    ((void (*)(id, SEL, id))objc_msgSend)(e, @selector(setComputePipelineState:), fs);
+    for (int i = 0; i < AIRP_SLOT_TEX0; i++) if (len[1][i] || off[1][i]) rx_set(e, blob, off[1][i], (NSUInteger)i);
+    for (unsigned t = 0; t < AIRP_MAX_TEX; t++)
+        if (tc[t]) rx_set(e, tc[t]->buf, st->fs.textures[t].va + st->fs.textures[t].offset - tc[t]->va, AIRP_SLOT_TEX0 + t);
+    rx_set(e, blob, AIRP_HEADER_BYTES, AIRP_SLOT_PARAM);
+    rx_set(e, blob, 0, AIRP_SLOT_HDR);
+    rx_set(e, gRxAirVout, 0, AIRP_SLOT_VOUT);
+    rx_set(e, d->buf, a->dstVa - d->va, AIRP_SLOT_DST);
+    const MTLSize fg = { (uint32_t)(a->box[2] - a->box[0] + 7) / 8, (uint32_t)(a->box[3] - a->box[1] + 7) / 8, 1 };
+    ((void (*)(id, SEL, MTLSize, MTLSize))objc_msgSend)(e, @selector(dispatchThreadgroups:threadsPerThreadgroup:), fg, tg);
+    rx_dispatched();
+    if (!d->dirty) { d->x0 = need[0]; d->x1 = need[1]; d->y0 = need[2]; d->y1 = need[3]; d->dirty = 1; }
+    else {
+        if (need[0] < d->x0) d->x0 = need[0];
+        if (need[1] > d->x1) d->x1 = need[1];
+        if (need[2] < d->y0) d->y0 = need[2];
+        if (need[3] > d->y1) d->y1 = need[3];
+    }
+    d->awaiting = 1;
+    gRxAir.draws++;
+    gRx.draws++;
+    rx_log();
+    return 1;
+}
+
 static int rx_hook(const struct mfws_rx_draw *r) {
     int st = __atomic_load_n(&gRx.state, __ATOMIC_ACQUIRE);
     if (r->op == MFWS_RX_NOTE) {
@@ -592,6 +959,12 @@ static int rx_hook(const struct mfws_rx_draw *r) {
         return 0;
     }
     if (st != 2) return 0;
+    if (r->op == MFWS_RX_AIR_CHECK || r->op == MFWS_RX_AIR) {
+        void *pool = objc_autoreleasePoolPush();
+        const int ok = rx_air((const RxAirRec *)r->air, r->op == MFWS_RX_AIR);
+        objc_autoreleasePoolPop(pool);
+        return ok;
+    }
     if (r->op == MFWS_RX_CHECK) return rx_pipeline(r->key, r->dst_fmt | RX_FMT_V3D_TEX0 | RX_FMT_V3D_TEX1) != nil;
     void *pool = objc_autoreleasePoolPush();
     const int ok = rx_draw(r);

@@ -1313,6 +1313,8 @@ static struct {
    bool on, any; /* any: the RX 580 may hold VRAM copies (or pending work) */
    bool bypass;  /* draw_locked again on the V3D after the RX 580 refused a draw it had accepted */
    bool allsync; /* /private/tmp/pectin_ws_rx_allsync: mfws_flush_rw syncs every copy as a writer (A/B) */
+   bool air;     /* /private/tmp/pectin_ws_rx_air: QuartzCore AIR draws on the card too (mfws_rx_air) */
+   uint64_t air_draws, air_declined, air_us;
    uint64_t check_us, last_log_us;
    uint64_t draws, declined, failed, us, drain_us, px, syncs, sync_us;
    float *rec;
@@ -1397,6 +1399,10 @@ rx_poll_locked(void)
       if (all != g_rx.allsync)
          logf_("mfws: RX flushes by intent %s", all ? "off (every flush is a writer)" : "on");
       g_rx.allsync = all;
+      const bool air = on && stat("/private/tmp/pectin_ws_rx_air", &st) == 0;
+      if (air != g_rx.air)
+         logf_("mfws: RX 580 AIR draws %s", air ? "on" : "off");
+      g_rx.air = air;
       if (!on)
          rx_sync_locked(NULL, 0, true, false, "off");
    }
@@ -1407,9 +1413,55 @@ rx_poll_locked(void)
                (unsigned long long)g_rx.draws, (unsigned long long)(g_rx.px >> 20), (unsigned long long)g_rx.declined,
                (unsigned long long)g_rx.failed, g_rx.us / 1e3, g_rx.drain_us / 1e3, (unsigned long long)g_rx.syncs,
                g_rx.sync_us / 1e3);
+      if (g_rx.air)
+         logf_("rx: %llu AIR draws on the RX 580 (%.1f ms), %llu left to the V3D", (unsigned long long)g_rx.air_draws,
+               g_rx.air_us / 1e3, (unsigned long long)g_rx.air_declined);
       g_rx.last_log_us = now;
    }
    return g_rx.on;
+}
+
+int
+mfws_rx_air(const void *air, const uint32_t *handles, unsigned n, void (*before)(void *), void *ctx)
+{
+   if (!g_inited || !g_rx_fn)
+      return 0;
+   pthread_mutex_lock(&g_lock);
+   const bool on = rx_poll_locked() && g_rx.air && !g_dead;
+   struct mfws_rx_draw r = { .op = MFWS_RX_AIR_CHECK, .air = air };
+   if (!on || !g_rx_fn(&r)) {
+      g_rx.air_declined += on;
+      pthread_mutex_unlock(&g_lock);
+      return 0;
+   }
+   pthread_mutex_unlock(&g_lock);
+   if (before)
+      before(ctx);
+   /* AIR passes in flight (outside mfws) finish first, without mfws's lock, as for mfws draws */
+   void (*drain)(void) = g_rx_drain;
+   if (drain)
+      drain();
+   pthread_mutex_lock(&g_lock);
+   const uint64_t t0 = now_us();
+   flush_locked();
+   if (g_pclear.active)
+      pclear_submit_locked();
+   wait_all_locked();
+   int ok = 0;
+   if (!g_dead) {
+      for (unsigned i = 0; i < n; i++)
+         cap_sync_locked(handles[i]); /* read in place unless the RX 580 has its own copy */
+      r.op = MFWS_RX_AIR;
+      ok = g_rx_fn(&r) != 0;
+      g_rx.any = true;
+   }
+   g_rx.air_us += now_us() - t0;
+   if (ok)
+      g_rx.air_draws++;
+   else
+      g_rx.air_declined++;
+   pthread_mutex_unlock(&g_lock);
+   return ok;
 }
 
 /* The draw on the RX 580: 1 done, 0 not taken (nothing drained), -1 refused after the V3D was drained

@@ -12139,6 +12139,7 @@ typedef struct {
     bool needsShader;         /* no compositor implementation of this draw */
     char spec[96];            /* the fragment function's specialised name (QuartzCore's variant) */
     struct mfcs_constants vc, fc;   /* the vertex / fragment function's constants (d.vs_/fs_constants) */
+    void *rx;                 /* its RX 580 kernels (polaris_rx.inc RxAirPipe), made on first use */
 } RvWsAir;
 static int rv_ws_air_fs(const char *fn) {
     static const char *const k[] = { "glass_background_", "glass_foreground_", "displacement_map_l",
@@ -12730,6 +12731,82 @@ static void rv_aircap_end(PectinV3DRenderCommandEncoder *e, RvAirCap *c, int dra
     free(c->before);
     free(c);
 }
+/* rv_ws_air_rx: before the card draws, the encoder's open AIR pass goes to the V3D (mfws drains it) */
+static void rv_ws_air_rx_before(void *ctx) {
+    PectinV3DRenderCommandEncoder *e = (PectinV3DRenderCommandEncoder *)ctx;
+    if (e->_airPass) rv_ws_air_pass_end(e);
+}
+/* The draw on the RX 580 (polaris_rx.inc rx_air): YES = drawn there, the target's generation and damage marked. */
+static BOOL rv_ws_air_rx(PectinV3DRenderCommandEncoder *e, RvWsAir *w, PectinV3DTexture *dst,
+                         const struct mfcs_texture *mt, const struct mfrp_draw_state *st, const struct mfrp_draw *dr,
+                         id ibObj, NSUInteger ibo) {
+    const uint32_t pf = (uint32_t)dst->_pixelFormat;
+    if ((pf != 115 && pf != 80 && pf != 70) || !mt->handle || !mt->va || dst->_parentBuf) return NO;
+    RxAirRec a;
+    memset(&a, 0, sizeof(a));
+    a.slot = &w->rx;
+    a.desc = &w->d;
+    a.st = st;
+    a.dr = dr;
+    a.name = w->spec[0] ? w->spec : w->fn;
+    for (int s = 0; s < 2; ++s) {
+        const struct mfrp_stage_bindings *sb = s ? &st->fs : &st->vs;
+        for (int i = 0; i < 16; ++i) {
+            const struct mfcs_buffer *b = &sb->buffers[i];
+            if (b->bytes && b->bytes_len) { a.buf[s][i] = (const uint8_t *)b->bytes; a.bufBytes[s][i] = b->bytes_len; continue; }
+            if (!b->handle) continue;
+            PectinV3DBuffer *o = s ? e->_fbufs[i] : e->_vbufs[i];
+            const uint8_t *base = o ? (const uint8_t *)[o contents] : NULL;
+            if (!base) return NO;
+            a.buf[s][i] = base + (s ? e->_foffs[i] : e->_voffs[i]);
+            a.bufBytes[s][i] = b->size;
+        }
+    }
+    if (dr->indexed) {
+        const uint8_t *base = pectin_is_cls(ibObj, "PectinV3DBuffer") ? (const uint8_t *)[(PectinV3DBuffer *)ibObj contents] : NULL;
+        if (!base) return NO;
+        a.index = base + ibo;
+    }
+    a.dstHandle = mt->handle; a.dstVa = mt->va + mt->offset; a.dstPitch = mt->pitch; a.dstRows = mt->height;
+    a.dstFmt = pf; a.dstGen = mt->gen;
+    int32_t r[4] = {0, 0, (int32_t)mt->width, (int32_t)mt->height};
+    if (st->has_scissor) {
+        const int32_t sx = (int32_t)st->scissor[0], sy = (int32_t)st->scissor[1];
+        if (sx > r[0]) r[0] = sx;
+        if (sy > r[1]) r[1] = sy;
+        if (sx + (int32_t)st->scissor[2] < r[2]) r[2] = sx + (int32_t)st->scissor[2];
+        if (sy + (int32_t)st->scissor[3] < r[3]) r[3] = sy + (int32_t)st->scissor[3];
+    }
+    if (r[2] <= r[0] || r[3] <= r[1]) return NO;
+    memcpy(a.box, r, sizeof(r));
+    uint32_t sync[MFCS_MAX_TEXTURES + 1];
+    unsigned ns = 0;
+    sync[ns++] = mt->handle;
+    for (int t = 0; t < MFCS_MAX_TEXTURES; ++t) {
+        const struct mfcs_texture *tx = &st->fs.textures[t];
+        if (!tx->handle) continue;
+        a.texGen[t] = tx->gen;
+        const uint32_t imgs = tx->layers > 1 ? tx->layers : 1;
+        uint64_t end = (uint64_t)tx->pitch * tx->height * imgs;
+        for (uint32_t l = 1; l < tx->levels && l < MFCS_MAX_LEVELS; ++l) {
+            const uint32_t lh = tx->height >> l ? tx->height >> l : 1;
+            if (tx->level_offset[l] < tx->offset) continue;
+            const uint64_t e2 = (uint64_t)(tx->level_offset[l] - tx->offset) + (uint64_t)tx->level_pitch[l] * lh * imgs;
+            if (e2 > end) end = e2;
+        }
+        a.texBytes[t] = end > 0xffffffffull ? 0xffffffffu : (uint32_t)end;
+        sync[ns++] = tx->handle;
+    }
+    if (!mfws_rx_air(&a, sync, ns, rv_ws_air_rx_before, e)) return NO;
+    /* drawn into the RX 580's copy of the target: a new generation (the copy takes it: mfws_rx_note_gen) */
+    rv_cs_mark(dst->_contents, 0);
+    rv_tex_finish_gpu_draw(dst, 1, ++gPectinTexGen);
+    if (dst->_viewOf) rv_tex_damage_all(dst);
+    else if (dst->_iosurface)
+        rv_sd_region(IOSurfaceGetID(dst->_iosurface), (uint32_t)dst->_width, (uint32_t)dst->_height, (uint32_t)r[0],
+                     (uint32_t)r[1], (uint32_t)r[2], (uint32_t)r[3]);
+    return YES;
+}
 /* One WindowServer draw with the pipeline's AIR, into the encoder's AIR pass: returns NO (with
  * nothing drawn) when it cannot be bound or its variant is not compiled yet. */
 static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipelineState *pso, NSUInteger pt,
@@ -12866,6 +12943,14 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
     const int ready = (w->needsShader || dynamicShader) ? 1 : mfrp_draw_ready(&st, err, sizeof(err));
     if (ready < 0) { rv_mirror_free(&mir); rv_ws_air_decline(pso, err); return NO; }
     if (ready == 0) { rv_mirror_free(&mir); rv_ws_air_compiling(pso); return NO; }
+    /* On the RX 580 (polaris_rx.inc), when AIR draws go there and this kind of draw is compiled */
+    if (gIsWindowServer && !texMirrors && rv_ws_air_rx(e, w, dst, &mt, &st, &dr, ibObj, ibo)) {
+        rv_mirror_free(&mir);
+        mfws_census_air(0);
+        rv_ws_air_census(w, dst, (uint32_t)cnt);
+        ++gRvAirStat.draws;
+        return YES;
+    }
     /* Pending GPU work (this target, the textures it samples) lands first. The pass reads its bindings and
      * writes the target, so the RX 580's VRAM copies of other surfaces stay where they are. */
     {

@@ -318,6 +318,8 @@ enum {
    MFWS_RX_SYNC,   /* write back VRAM copies of handles[0..nhandles) (all if nhandles == 0) and wait for the
                     * RX 580; drop: also forget them */
    MFWS_RX_NOTE,   /* the destination handle[2] the RX 580 just drew is now at content generation gen[2] */
+   MFWS_RX_AIR_CHECK, /* can the AIR draw 'air' run on the card now? nothing is drained (mfws_rx_air) */
+   MFWS_RX_AIR,       /* queue the AIR draw 'air' (the V3D is idle); 0 = not drawn, nothing changed */
 };
 struct mfws_rx_draw {
    int op;
@@ -337,11 +339,18 @@ struct mfws_rx_draw {
    int drop;
    int reads;               /* SYNC: the caller only reads these surfaces (the VRAM copies stay valid) */
    const char *why;         /* SYNC: who asks (statistics) */
+   const void *air;         /* AIR_CHECK, AIR: the hook's record of the draw (graphics/metal/polaris_rx.inc) */
 };
 void mfws_set_rx(int (*fn)(const struct mfws_rx_draw *));
 /* Runs before each draw while RX compositing is on, without mfws's lock: finishes V3D work queued outside
  * mfws, which the V3D's in-order queue would order but the RX 580 does not. */
 void mfws_set_rx_drain(void (*fn)(void));
+/* A QuartzCore AIR draw on the RX 580 (opt-in on top of RX compositing: /private/tmp/pectin_ws_rx_air): the hook
+ * checks 'air' first (MFWS_RX_AIR_CHECK); if it can draw it, before(ctx) runs (the caller submits V3D work it
+ * still holds), mfws drains the V3D, makes CPU writes to the BOs in
+ * handles[0..n) visible to the card, and has the hook queue it (MFWS_RX_AIR). 1 = drawn on the card (the caller
+ * then marks the destination's new generation), 0 = draw it elsewhere (nothing changed). */
+int mfws_rx_air(const void *air, const uint32_t *handles, unsigned n, void (*before)(void *), void *ctx);
 /* The caller marked a destination mfws_draw just drew with a new content generation (MFWS_RX_NOTE). */
 void mfws_rx_note_gen(uint32_t handle, uint64_t gen);
 /* Runs first in every mfws_flush and mfws_flush_for, for work queued outside mfws; NULL clears. */
