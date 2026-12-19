@@ -170,55 +170,59 @@ int run(const Target &target, double fps, bool left) {
         }
         dispatch_queue_t queue = dispatch_queue_create("pectin.amdgpu.desktop", DISPATCH_QUEUE_SERIAL);
 
-        CGVirtualDisplayDescriptor *desc = [[descriptorClass alloc] init];
-        desc.queue = queue;
-        desc.name = @"Radeon RX 460 (PCIe1)";
-        desc.maxPixelsWide = target.width;
-        desc.maxPixelsHigh = target.height;
-        // About 96 dpi, so macOS picks a 1x scale for the mode.
-        desc.sizeInMillimeters = CGSizeMake(target.width * 25.4 / 96.0, target.height * 25.4 / 96.0);
-        desc.vendorID = 0x1002;
-        desc.productID = 0x67ef;
-        desc.serialNum = 0x0460;
-        desc.terminationHandler = ^(id, id) {
-          fprintf(stderr, "\nWindowServer removed the virtual display\n");
-          clear_screen();
-          exit(1);
-        };
-        CGVirtualDisplay *display = [[displayClass alloc] initWithDescriptor:desc];
-        g_keep[0] = display;
-        if (!display) {
-            fprintf(stderr, "WindowServer refused to create a virtual display\n");
-            return 1;
-        }
-        CGVirtualDisplaySettings *settings = [[settingsClass alloc] init];
-        settings.hiDPI = 0;
-        settings.modes = @[ [[modeClass alloc] initWithWidth:target.width height:target.height refreshRate:60] ];
-        if (![display applySettings:settings]) {
-            fprintf(stderr, "WindowServer rejected the %ux%u mode\n", target.width, target.height);
-            return 1;
-        }
-        const CGDirectDisplayID displayID = display.displayID;
-        printf("Virtual display %u created at %ux%u; waiting for WindowServer to add it\n", displayID, target.width,
-               target.height);
+        // Mirroring the main display needs no virtual display: WindowServer would composite it for nothing.
+        CGDirectDisplayID displayID = CGMainDisplayID();
+        if (!target.capture_main) {
+            CGVirtualDisplayDescriptor *desc = [[descriptorClass alloc] init];
+            desc.queue = queue;
+            desc.name = @"Radeon RX 460 (PCIe1)";
+            desc.maxPixelsWide = target.width;
+            desc.maxPixelsHigh = target.height;
+            // About 96 dpi, so macOS picks a 1x scale for the mode.
+            desc.sizeInMillimeters = CGSizeMake(target.width * 25.4 / 96.0, target.height * 25.4 / 96.0);
+            desc.vendorID = 0x1002;
+            desc.productID = 0x67ef;
+            desc.serialNum = 0x0460;
+            desc.terminationHandler = ^(id, id) {
+              fprintf(stderr, "\nWindowServer removed the virtual display\n");
+              clear_screen();
+              exit(1);
+            };
+            CGVirtualDisplay *display = [[displayClass alloc] initWithDescriptor:desc];
+            g_keep[0] = display;
+            if (!display) {
+                fprintf(stderr, "WindowServer refused to create a virtual display\n");
+                return 1;
+            }
+            CGVirtualDisplaySettings *settings = [[settingsClass alloc] init];
+            settings.hiDPI = 0;
+            settings.modes = @[ [[modeClass alloc] initWithWidth:target.width height:target.height refreshRate:60] ];
+            if (![display applySettings:settings]) {
+                fprintf(stderr, "WindowServer rejected the %ux%u mode\n", target.width, target.height);
+                return 1;
+            }
+            displayID = display.displayID;
+            printf("Virtual display %u created at %ux%u; waiting for WindowServer to add it\n", displayID, target.width,
+                   target.height);
 
-        // Put it beside the main display, top edges aligned (left with --left).
-        for (int attempt = 0; attempt < 50; ++attempt) {
-            uint32_t count = 0;
-            CGDirectDisplayID online[16];
-            CGGetOnlineDisplayList(16, online, &count);
-            bool present = false;
-            for (uint32_t i = 0; i < count; ++i) present |= online[i] == displayID;
-            if (present) break;
-            usleep(100000);
-        }
-        const CGRect main = CGDisplayBounds(CGMainDisplayID());
-        const int32_t x = left ? int32_t(main.origin.x) - int32_t(target.width) : int32_t(CGRectGetMaxX(main));
-        CGDisplayConfigRef cfg = nullptr;
-        if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess) {
-            CGConfigureDisplayOrigin(cfg, displayID, x, int32_t(main.origin.y));
-            if (CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession) != kCGErrorSuccess)
-                fprintf(stderr, "could not move the display; drag it in System Settings > Displays\n");
+            // Put it beside the main display, top edges aligned (left with --left).
+            for (int attempt = 0; attempt < 50; ++attempt) {
+                uint32_t count = 0;
+                CGDirectDisplayID online[16];
+                CGGetOnlineDisplayList(16, online, &count);
+                bool present = false;
+                for (uint32_t i = 0; i < count; ++i) present |= online[i] == displayID;
+                if (present) break;
+                usleep(100000);
+            }
+            const CGRect main = CGDisplayBounds(CGMainDisplayID());
+            const int32_t x = left ? int32_t(main.origin.x) - int32_t(target.width) : int32_t(CGRectGetMaxX(main));
+            CGDisplayConfigRef cfg = nullptr;
+            if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess) {
+                CGConfigureDisplayOrigin(cfg, displayID, x, int32_t(main.origin.y));
+                if (CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession) != kCGErrorSuccess)
+                    fprintf(stderr, "could not move the display; drag it in System Settings > Displays\n");
+            }
         }
 
         __block SCDisplay *scDisplay = nil;
@@ -228,7 +232,7 @@ int run(const Target &target, double fps, bool left) {
             [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *content, NSError *error) {
               failure = error;
               for (SCDisplay *d in content.displays)
-                  if (d.displayID == (target.capture_main ? CGMainDisplayID() : displayID)) scDisplay = d;
+                  if (d.displayID == displayID) scDisplay = d;
               dispatch_semaphore_signal(done);
             }];
             dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
