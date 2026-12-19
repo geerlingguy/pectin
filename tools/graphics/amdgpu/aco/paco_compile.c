@@ -324,6 +324,43 @@ place_tg_buffers(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
+/*
+ * gfx-init sets SH_MEM_CONFIG.ALIGNMENT_MODE = UNALIGNED, so global loads of
+ * any width work at any address. llama.cpp's quantized blocks read their
+ * bytes one at a time (q[i], i = 0..15) from addresses NIR can't prove
+ * aligned: merge them anyway, and give the merged load dword alignment so it
+ * stays one flat_load_dwordx4 instead of 16 flat_load_ubyte with their own
+ * 64-bit address math. Only loads (no SMEM: the fixup runs after
+ * ac_nir_flag_smem_for_loads, which needs real alignment). MFCS_NO_UNALIGNED=1
+ * turns it off.
+ */
+static bool g_unaligned_global;
+
+static bool
+paco_vectorize_cb(unsigned align_mul, unsigned align_offset, unsigned bit_size, unsigned num_components,
+                  int64_t hole_size, nir_intrinsic_instr *low, nir_intrinsic_instr *high, void *data)
+{
+   if (g_unaligned_global && low->intrinsic == nir_intrinsic_load_global &&
+       high->intrinsic == nir_intrinsic_load_global && bit_size < 32 && hole_size <= 0 &&
+       nir_combined_align(align_mul, align_offset) < 4 && bit_size * num_components <= 128)
+      return true;
+   return ac_nir_mem_vectorize_callback(align_mul, align_offset, bit_size, num_components, hole_size, low, high,
+                                        data);
+}
+
+static bool
+assume_dword_aligned(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   (void)b;
+   (void)data;
+   if (intr->intrinsic != nir_intrinsic_load_global || intr->def.bit_size >= 32 ||
+       (intr->def.bit_size * intr->def.num_components) % 32 || nir_intrinsic_align(intr) >= 4 ||
+       (nir_intrinsic_access(intr) & ACCESS_SMEM_AMD))
+      return false;
+   nir_intrinsic_set_align(intr, 4, 0);
+   return true;
+}
+
 static void
 optimize(nir_shader *s)
 {
@@ -517,10 +554,11 @@ paco_compile_once(const void *air_bytes, size_t air_size, const char *kernel, co
     * ds_read_b64/b128), with alignments derived from the offsets */
    NIR_PASS(_, s, nir_opt_load_store_update_alignments);
    bool vec = false;
+   g_unaligned_global = !getenv("MFCS_NO_UNALIGNED");
    NIR_PASS(vec, s, nir_opt_load_store_vectorize,
             &(nir_load_store_vectorize_options){
                .modes = nir_var_mem_ssbo | nir_var_mem_ubo | nir_var_mem_shared | nir_var_mem_global,
-               .callback = ac_nir_mem_vectorize_callback,
+               .callback = paco_vectorize_cb,
                .cb_data = &(struct ac_nir_config){info.gfx_level, true},
                .robust_modes = 0,
                .bounds_checked_modes = nir_var_mem_ssbo | nir_var_mem_ubo | nir_var_mem_shared,
@@ -531,6 +569,8 @@ paco_compile_once(const void *air_bytes, size_t air_size, const char *kernel, co
       NIR_PASS(_, s, nir_opt_shrink_stores, true);
    }
    NIR_PASS(_, s, ac_nir_flag_smem_for_loads, info.gfx_level, false);
+   if (g_unaligned_global)
+      NIR_PASS(_, s, nir_shader_intrinsics_pass, assume_dword_aligned, nir_metadata_all, NULL);
    NIR_PASS(_, s, ac_nir_lower_mem_access_bit_sizes, info.gfx_level, false);
    /* as RADV's late pass: pairs of LDS accesses become ds_read2/ds_write2 */
    NIR_PASS(_, s, nir_opt_load_store_vectorize,
