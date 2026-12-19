@@ -3324,8 +3324,9 @@ static BOOL rv_nobarrier(void) {
     static BOOL on;
     const uint64_t now = mach_absolute_time();
     if (now >= next) {
-        struct stat st;
-        on = stat(RV_NOBARRIER_FLAG, &st) == 0;
+        const int fd = open(RV_NOBARRIER_FLAG, 0);
+        on = fd >= 0;
+        if (fd >= 0) close(fd);
         if (on) mfws_set_pre_flush(mfrp_desktop_barrier);
         next = now + 27000000ull; /* ~0.5 s at the Pi's 54 MHz timebase */
     }
