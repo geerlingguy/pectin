@@ -662,6 +662,7 @@ static uint64_t batch_dispatch(uint64_t codeOffset, const struct paco_header *h,
 
 /* Adds a GPU copy of length bytes from VRAM offset src to dst (any
  * alignment); dstEnd and srcEnd bound the buffers they are in. */
+static const char *gCopyTag; /* profile name of the copies being issued (staging), else by size */
 static int batch_copy(uint64_t dst, uint64_t dstEnd, uint64_t src, uint64_t srcEnd, uint64_t length) {
     static const uint32_t kFull[3] = {0, 0, 0};
     if (!batch_reserve(arena_need(PACO_TABLE_SLOTS * PACO_TABLE_ENTRY_BYTES) + arena_need(32))) return 0;
@@ -674,7 +675,12 @@ static int batch_copy(uint64_t dst, uint64_t dstEnd, uint64_t src, uint64_t srcE
     table[1] = (PolarisBinding){vram_mc(sw), (uint32_t)(srcEnd - sw)};
     table[2] = (PolarisBinding){arena_put(params, sizeof params), sizeof params};
     const uint32_t groups[3] = {(threadsPerRow + local - 1) / local, 1, 1};
-    gTsNext = "(blit copy)";
+    if (!gCopyTag) {
+        gTsNext = length < (64u << 10) ? "(blit copy <64K)" : length < (1u << 20) ? "(blit copy <1M)"
+                  : length < (16u << 20) ? "(blit copy <16M)" : "(blit copy >=16M)";
+    } else {
+        gTsNext = gCopyTag;
+    }
     batch_dispatch(gPol.copy.codeOffset, &gPol.copy.h, table, groups, kFull);
     return 1;
 }
@@ -705,9 +711,11 @@ static int stage_upload(uint64_t dst, const void *src, uint64_t n) {
         const uint64_t len = n - done < kStageBytes ? n - done : kStageBytes;
         vram_write_any(stage, (const uint8_t *)src + done, len);
         vram_barrier();
-        if (!batch_copy(dst + done, dst + done + ((len + 7) & ~7ull), stage, stage + kStageBytes, len) ||
-            !batch_flush())
-            return 0;
+        gCopyTag = "(staged upload copy)";
+        const int ok = batch_copy(dst + done, dst + done + ((len + 7) & ~7ull), stage, stage + kStageBytes, len) &&
+                       batch_flush();
+        gCopyTag = NULL;
+        if (!ok) return 0;
         done += len;
     }
     gStats.staged += n;
@@ -718,9 +726,11 @@ static int stage_download(void *dst, uint64_t src, uint64_t n) {
     if (!batch_flush()) return 0;
     for (uint64_t done = 0; done < n;) {
         const uint64_t len = n - done < kStageBytes ? n - done : kStageBytes;
-        if (!batch_copy(stage, stage + kStageBytes, src + done, src + done + ((len + 7) & ~7ull), len) ||
-            !batch_flush())
-            return 0;
+        gCopyTag = "(staged readback copy)";
+        const int ok = batch_copy(stage, stage + kStageBytes, src + done, src + done + ((len + 7) & ~7ull), len) &&
+                       batch_flush();
+        gCopyTag = NULL;
+        if (!ok) return 0;
         vram_read_any((uint8_t *)dst + done, stage, len);
         done += len;
     }

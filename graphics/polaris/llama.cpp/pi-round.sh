@@ -137,7 +137,7 @@ dump)
 prof|stats)
     m=${2:-models/Llama-3.2-3B-Instruct-Q4_K_M.gguf}
     if [ "$1" = tg ]; then t=(-p 0 -n 32); else t=(-p 512 -n 0); fi
-    if [ $step = prof ]; then export PECTIN_POLARIS_PROFILE=1; else export PECTIN_POLARIS_STATS=1; fi
+    if [ $step = prof ]; then export PECTIN_POLARIS_PROFILE=${PECTIN_POLARIS_PROFILE:-1}; else export PECTIN_POLARIS_STATS=1; fi
     ./build/bin/llama-bench -m $m -ngl 99 -lm none "${t[@]}" -r 1 > /tmp/round-$step.log 2>&1
     echo "exit $?"
     grep -aE "^\||error|failed|PectinPolaris\]" /tmp/round-$step.log | head -45 | cut -c1-260
