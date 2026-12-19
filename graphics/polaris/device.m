@@ -1706,7 +1706,39 @@ static int record_dispatch(const PolarisOp *op) {
     }
     const uint32_t *partial = d->partial[0] | d->partial[1] | d->partial[2] ? d->partial : kNone;
     gTsNext = d->pso->_name;
-    gDispatchConcurrent = d->concurrent;
+    /* debug: PECTIN_POLARIS_CONCURRENT_ONLY=name,name: only a dispatch of a
+     * kernel whose name contains one of these may overlap, and only one
+     * that also matched before it */
+    static const char *only = (const char *)-1;
+    static int prevMatched;
+    if (only == (const char *)-1) only = getenv("PECTIN_POLARIS_CONCURRENT_ONLY");
+    int overlap = d->concurrent;
+    if (only) {
+        int match = 0;
+        for (const char *p = only; *p && !match;) {
+            const char *e = strchr(p, ',');
+            const size_t n = e ? (size_t)(e - p) : strlen(p);
+            if (n && n < 64) {
+                char w[64];
+                memcpy(w, p, n);
+                w[n] = 0;
+                match = strstr(d->pso->_name, w) != NULL;
+            }
+            p += n + (e ? 1 : 0);
+        }
+        overlap = overlap && match && prevMatched;
+        prevMatched = match;
+    }
+    /* debug: PECTIN_POLARIS_CONCURRENT_LOG=N prints the first N overlapping pairs */
+    static int logLeft = -1;
+    static const char *prevName;
+    if (logLeft < 0) logLeft = getenv("PECTIN_POLARIS_CONCURRENT_LOG") ? atoi(getenv("PECTIN_POLARIS_CONCURRENT_LOG")) : 0;
+    if (overlap && logLeft > 0) {
+        logLeft--;
+        fprintf(stderr, "[PectinPolaris] overlap %s -> %s\n", prevName ? prevName : "?", d->pso->_name);
+    }
+    prevName = d->pso->_name;
+    gDispatchConcurrent = overlap;
     ((struct PolarisDispatch *)d)->tableMc = batch_dispatch(d->variant->codeOffset, &d->variant->h, table, d->groups, partial);
     gDispatchConcurrent = 0;
     return 1;
