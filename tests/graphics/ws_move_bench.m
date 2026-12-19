@@ -6,7 +6,9 @@
 //
 //   mkdir -p ~/WSMoveBench.app/Contents/MacOS
 //   clang -fobjc-arc -O2 -framework Cocoa -framework QuartzCore -o ~/WSMoveBench.app/Contents/MacOS/WSMoveBench ws_move_bench.m
-//   open -W ~/WSMoveBench.app --args SECONDS [WIDTHxHEIGHT]
+//   open -W ~/WSMoveBench.app --args SECONDS [WIDTHxHEIGHT [SCREEN]]
+//
+// SCREEN is an index into NSScreen.screens (0 = the one with the menu bar).
 //
 // Needs no permission: the app moves only its own window. The window holds a
 // static picture (gradient, text) drawn once into its layer, like most app
@@ -48,7 +50,12 @@
         NSArray<NSString *> *wh = [args[2] componentsSeparatedByString:@"x"];
         if (wh.count == 2) size = NSMakeSize(wh[0].doubleValue, wh[1].doubleValue);
     }
-    NSRect screen = NSScreen.mainScreen.visibleFrame;
+    NSScreen *on = NSScreen.mainScreen;
+    if (args.count > 3) {
+        const NSInteger i = args[3].integerValue;
+        if (i >= 0 && i < (NSInteger)NSScreen.screens.count) on = NSScreen.screens[i];
+    }
+    NSRect screen = on.visibleFrame;
     self.x0 = screen.origin.x;
     self.span = MAX(0, screen.size.width - size.width);
     self.window = [[NSWindow alloc]

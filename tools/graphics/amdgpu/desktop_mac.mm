@@ -55,6 +55,7 @@
 namespace {
 
 const pectin_desktop::Target *g_target = nullptr;
+bool g_gpu = false; // frames go by the target's copy_rects (GPU DMA)
 uint64_t g_frames = 0, g_pixels = 0, g_idle = 0, g_start_ms = 0;
 
 // ARC may release a local after its last use, even before dispatch_main(); a released
@@ -112,20 +113,37 @@ void copy_rect(const uint8_t *base, size_t stride, uint32_t x, uint32_t y, uint3
     const uint32_t w = uint32_t(MIN(CVPixelBufferGetWidth(pixels), size_t(t.width)));
     const uint32_t h = uint32_t(MIN(CVPixelBufferGetHeight(pixels), size_t(t.height)));
     NSArray *dirty = info[SCStreamFrameInfoDirtyRects];
-    if (base && dirty.count && g_frames > 0) {
+    uint32_t rects[64][4];
+    unsigned count = 0;
+    if (base && dirty.count && g_frames > 0 && dirty.count <= 64) {
         for (NSDictionary *d in dirty) {
             CGRect r;
             if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)d, &r)) continue;
             r = CGRectIntersection(CGRectIntegral(r), CGRectMake(0, 0, w, h));
             if (CGRectIsEmpty(r)) continue;
-            copy_rect(base, stride, uint32_t(r.origin.x), uint32_t(r.origin.y), uint32_t(r.size.width),
-                      uint32_t(r.size.height));
+            rects[count][0] = uint32_t(r.origin.x);
+            rects[count][1] = uint32_t(r.origin.y);
+            rects[count][2] = uint32_t(r.size.width);
+            rects[count][3] = uint32_t(r.size.height);
+            ++count;
         }
     } else if (base) {
-        copy_rect(base, stride, 0, 0, w, h); // first frame, or no dirty-rect list: everything
+        rects[0][0] = rects[0][1] = 0; // first frame, or no usable dirty-rect list: everything
+        rects[0][2] = w;
+        rects[0][3] = h;
+        count = 1;
+    }
+    if (count && g_gpu && !t.copy_rects(t.cookie, base, stride, rects, count)) {
+        fprintf(stderr, "\nGPU copy failed; copying frames with the CPU from now on\n");
+        g_gpu = false;
+        for (unsigned i = 0; i < count; ++i) copy_rect(base, stride, rects[i][0], rects[i][1], rects[i][2], rects[i][3]);
+    } else if (count && g_gpu) {
+        for (unsigned i = 0; i < count; ++i) g_pixels += uint64_t(rects[i][2]) * rects[i][3];
+    } else {
+        for (unsigned i = 0; i < count; ++i) copy_rect(base, stride, rects[i][0], rects[i][1], rects[i][2], rects[i][3]);
     }
     CVPixelBufferUnlockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly);
-    t.flush(t.cookie);
+    if (!g_gpu) t.flush(t.cookie);
     ++g_frames;
 }
 
@@ -140,6 +158,7 @@ namespace pectin_desktop {
 
 int run(const Target &target, double fps, bool left) {
     g_target = &target;
+    g_gpu = target.copy_rects != nullptr;
     @autoreleasepool {
         Class descriptorClass = NSClassFromString(@"CGVirtualDisplayDescriptor");
         Class displayClass = NSClassFromString(@"CGVirtualDisplay");
@@ -256,7 +275,7 @@ int run(const Target &target, double fps, bool left) {
             fprintf(stderr, "startCapture: %s\n", startError.localizedDescription.UTF8String);
             return 1;
         }
-        printf("Mirroring display %u to the RX 460 at up to %g fps. Arrange it in System Settings > Displays.\n"
+        printf("Mirroring display %u to the card at up to %g fps. Arrange it in System Settings > Displays.\n"
                "Ctrl-C to stop.\n",
                displayID, fps);
 
@@ -281,18 +300,34 @@ int run(const Target &target, double fps, bool left) {
         g_keep[3] = sigint;
         dispatch_resume(sigint);
 
-        __block uint64_t lastFrames = 0, lastPixels = 0, lastTime = now_ms();
+        __block uint64_t lastFrames = 0, lastPixels = 0, lastTime = now_ms(), lastSubmits = 0;
+        __block double lastGpuMs = 0;
         dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
         dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), 5 * NSEC_PER_SEC,
                                   NSEC_PER_SEC / 10);
         dispatch_source_set_event_handler(timer, ^{
           const uint64_t t = now_ms(), dt = t - lastTime ? t - lastTime : 1;
-          printf("  %.1f fps, %.1f MB/s to VRAM, %llu frames so far\n", double(g_frames - lastFrames) * 1000.0 / dt,
-                 double(g_pixels - lastPixels) * 4.0 / 1000.0 / dt, (unsigned long long)g_frames);
+          double gpuMs = 0;
+          uint64_t submits = 0;
+          if (g_gpu && target.gpu_stats) target.gpu_stats(target.cookie, &gpuMs, &submits);
+          printf("  %.1f fps, %.1f MB/s to VRAM (%s), %llu frames so far", double(g_frames - lastFrames) * 1000.0 / dt,
+                 double(g_pixels - lastPixels) * 4.0 / 1000.0 / dt, g_gpu ? "GPU DMA" : "CPU stores",
+                 (unsigned long long)g_frames);
+          if (g_gpu) printf("; GPU copies %.1f ms in %llu submissions", gpuMs - lastGpuMs, (unsigned long long)(submits - lastSubmits));
+          printf("\n");
           fflush(stdout);
           lastFrames = g_frames;
           lastPixels = g_pixels;
           lastTime = t;
+          lastGpuMs = gpuMs;
+          lastSubmits = submits;
+          if (target.seconds > 0 && double(t - g_start_ms) >= target.seconds * 1000.0) {
+              const double secs = double(t - g_start_ms) / 1000.0;
+              printf("\n%llu frames in %.0f s (%.1f fps average)\n", (unsigned long long)g_frames, secs,
+                     secs > 0 ? double(g_frames) / secs : 0.0);
+              clear_screen();
+              exit(0);
+          }
         });
         g_keep[4] = timer;
         g_start_ms = now_ms();

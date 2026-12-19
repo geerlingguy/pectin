@@ -521,6 +521,171 @@ int host_test(int steps) {
     say("RESULT: host memory steps done; exiting (a hang after this line is teardown)");
     return 0;
 }
+// desktop's GPU copy path: frames go into host memory (HOSTALLOC, contiguous
+// Pi RAM the GPU reaches over PCIe), and the GPU's command processor copies the
+// changed rows into the scanout surface with DMA_DATA. CPU stores to the VRAM
+// BAR run at ~100 MB/s; GPU DMA from Pi RAM at ~490 MB/s on a Gen 3 link (gfx-init
+// retrains it). Needs gfx-init (the kernel owns the ring); any user may do this.
+namespace dmadesk {
+constexpr uint32_t kDmaData = 0x50, kNop = 0x10, kIbBytes = 64u << 10, kPiece = 1u << 20;
+constexpr uint32_t pk3(uint32_t op, uint32_t n) { return 3u << 30 | (n & 0x3fff) << 16 | op << 8; }
+struct State {
+    volatile uint32_t *aperture = nullptr;
+    uint64_t fbMc = 0, ibOff = 0, hostMc = 0, hostBytes = 0, scanMc = 0;
+    uint8_t *host = nullptr;
+    uint32_t W = 0, H = 0, pitch = 0;
+    uint32_t ib[kIbBytes / 4];
+    uint32_t n = 0, packets = 0;
+    uint64_t used = 0;
+    double gpuMs = 0;
+    uint64_t submits = 0;
+} g;
+
+void clean(const void *p, uint64_t bytes) {
+    const uintptr_t end = uintptr_t(p) + bytes;
+    for (uintptr_t a = uintptr_t(p) & ~63ull; a < end; a += 64) __asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+// Submits the queued copies and waits for them (the host area is reused next).
+bool flush() {
+    if (!g.n) return true;
+    g.ib[g.n - 6] |= 1u << 31;  // last packet's header word: CP_SYNC
+    g.ib[g.n - 1] &= ~(1u << 21); // ...and write confirm
+    while (g.n & 7) g.ib[g.n++] = pk3(kNop, 0x3fff);
+    clean(g.host, g.used);
+    volatile uint32_t *dst = g.aperture + (g.ibOff >> 2);
+    for (uint32_t i = 0; i < g.n; ++i) dst[i] = g.ib[i];
+    __asm__ volatile("dsb sy" ::: "memory");
+    timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    const uint32_t fence = accel_submit(nullptr, g.fbMc + g.ibOff, g.n);
+    const bool ok = fence && accel_wait(nullptr, fence);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    g.gpuMs += (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+    ++g.submits;
+    g.n = g.packets = 0;
+    g.used = 0;
+    return ok;
+}
+
+// One DMA_DATA packet: host bytes [hostOff, +bytes) to scanout byte offset 'to'.
+// ENGINE ME, DST_SEL/SRC_SEL 0 (memory), no write confirm until the batch's last.
+void packet(uint64_t hostOff, uint64_t to, uint32_t bytes) {
+    const uint64_t src = g.hostMc + hostOff, dst = g.scanMc + to;
+    uint32_t *o = g.ib + g.n;
+    o[0] = pk3(kDmaData, 5);
+    o[1] = 0;
+    o[2] = uint32_t(src);
+    o[3] = uint32_t(src >> 32);
+    o[4] = uint32_t(dst);
+    o[5] = uint32_t(dst >> 32);
+    o[6] = bytes | 1u << 21;
+    g.n += 7;
+    ++g.packets;
+}
+
+// Room for 'bytes' more in host memory and one more packet, or flush first.
+bool room(uint64_t bytes) {
+    if (g.used + bytes <= g.hostBytes && g.n + 7 + 8 <= kIbBytes / 4) return true;
+    return flush();
+}
+
+// Rows of 'w' pixels with alpha forced opaque (the scanout surface is ARGB).
+void put_rows(uint8_t *to, const uint8_t *base, size_t stride, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+              size_t toPitch) {
+    for (uint32_t r = 0; r < h; ++r) {
+        const uint32_t *s = reinterpret_cast<const uint32_t *>(base + size_t(y + r) * stride) + x;
+        uint32_t *d = reinterpret_cast<uint32_t *>(to + size_t(r) * toPitch);
+        for (uint32_t i = 0; i < w; ++i) d[i] = s[i] | 0xff000000u;
+    }
+}
+
+int copy_rects(void *, const uint8_t *base, size_t stride, const uint32_t (*rects)[4], unsigned count) {
+    const uint64_t rowBytes = uint64_t(g.pitch) * 4;
+    for (unsigned k = 0; k < count; ++k) {
+        const uint32_t x = rects[k][0], y = rects[k][1], w = rects[k][2], h = rects[k][3];
+        if (!w || !h) continue;
+        if (x == 0 && w == g.W) {
+            // whole rows: one span in the scanout's layout, cut into pieces
+            for (uint32_t r = 0; r < h;) {
+                uint32_t rows = uint32_t(std::min<uint64_t>(kPiece / rowBytes, h - r));
+                if (!rows) rows = 1;
+                if (!room(rows * rowBytes)) return 0;
+                rows = uint32_t(std::min<uint64_t>(rows, (g.hostBytes - g.used) / rowBytes));
+                put_rows(g.host + g.used, base, stride, 0, y + r, w, rows, rowBytes);
+                packet(g.used, uint64_t(y + r) * rowBytes, uint32_t(rows * rowBytes));
+                g.used += (rows * rowBytes + 63) & ~63ull;
+                r += rows;
+            }
+        } else {
+            const uint64_t bytes = uint64_t(w) * 4;
+            for (uint32_t r = 0; r < h; ++r) {
+                if (!room(bytes)) return 0;
+                put_rows(g.host + g.used, base, stride, x, y + r, w, 1, bytes);
+                packet(g.used, uint64_t(y + r) * rowBytes + uint64_t(x) * 4, uint32_t(bytes));
+                g.used += (bytes + 63) & ~63ull;
+            }
+        }
+    }
+    return flush() ? 1 : 0;
+}
+
+void stats(void *, double *gpuMs, uint64_t *submits) {
+    *gpuMs = g.gpuMs;
+    *submits = g.submits;
+}
+
+// Sets up the GPU path for the scanout surface at MC address scanMc; false: use CPU copies.
+bool open(uint64_t scanMc, uint32_t W, uint32_t H, uint32_t pitch) {
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PectinPolarisAccelerator"));
+    if (!svc) return false;
+    const kern_return_t okOpen = IOServiceOpen(svc, mach_task_self(), 0, &g_accel);
+    IOObjectRelease(svc);
+    if (okOpen != KERN_SUCCESS) return false;
+    uint64_t info[7] = {};
+    uint32_t n = 7;
+    if (IOConnectCallScalarMethod(g_accel, 0, nullptr, 0, info, &n) != KERN_SUCCESS || !info[0]) {
+        fprintf(stderr, "the GPU's ring is not running (no gfx-init): copying frames with the CPU\n");
+        return false;
+    }
+    mach_vm_address_t addr = 0;
+    mach_vm_size_t size = 0;
+    if (IOConnectMapMemory64(g_accel, 0, mach_task_self(), &addr, &size, kIOMapAnywhere) != KERN_SUCCESS) return false;
+    g.aperture = reinterpret_cast<volatile uint32_t *>(addr);
+    g.fbMc = info[3];
+    uint64_t in[2] = {kIbBytes, 0}, out[2] = {};
+    n = 1;
+    if (IOConnectCallScalarMethod(g_accel, 4, in, 2, out, &n) != KERN_SUCCESS) return false;
+    g.ibOff = out[0];
+    kern_return_t hk = KERN_FAILURE;
+    for (in[0] = 16u << 20; in[0] >= (2u << 20); in[0] >>= 1) {
+        n = 2;
+        hk = IOConnectCallScalarMethod(g_accel, 6, in, 1, out, &n);
+        if (hk == KERN_SUCCESS) break;
+    }
+    if (hk != KERN_SUCCESS) {
+        fprintf(stderr, "no host memory for the GPU (HOSTALLOC 0x%x): copying frames with the CPU\n", hk);
+        return false;
+    }
+    g.hostMc = out[0];
+    g.hostBytes = in[0];
+    addr = 0;
+    size = 0;
+    if (IOConnectMapMemory64(g_accel, uint32_t(out[1] + 1) | 0x100u, mach_task_self(), &addr, &size, kIOMapAnywhere) !=
+            KERN_SUCCESS ||
+        size < g.hostBytes)
+        return false;
+    g.host = reinterpret_cast<uint8_t *>(addr);
+    g.scanMc = scanMc;
+    g.W = W;
+    g.H = H;
+    g.pitch = pitch;
+    printf("Copying frames with GPU DMA through %llu MiB of host memory\n", (unsigned long long)(g.hostBytes >> 20));
+    return true;
+}
+} // namespace dmadesk
+
 #else
 int host_test(int) { die("needs macOS"); }
 void open_hardware(Device &) { die("hardware access needs macOS; use --rom FILE"); }
@@ -1090,6 +1255,7 @@ struct Video {
     uint32_t w = 480, h = 360;
     double fps = 30;
     bool mono = true; // 1 bit per pixel, MSB first (ffmpeg -pix_fmt monob); else 8-bit gray
+    double seconds = 0; // desktop: stop after this long (0: until Ctrl-C)
 };
 
 volatile sig_atomic_t g_stop = 0;
@@ -1259,7 +1425,9 @@ void usage() {
     fprintf(stderr,
             "usage: sudo pectin-amdgpu [options] info|modeset|pattern|off\n"
             "       sudo pectin-amdgpu play FILE|- [--size WxH] [--fps N] [--gray]\n"
-            "       sudo pectin-amdgpu desktop [--fps N] [--left]   (macOS: extend the desktop onto the card)\n"
+            "       sudo pectin-amdgpu desktop [--fps N] [--left] [--seconds S] [--cpu-copy]\n"
+            "                                         (macOS: extend the desktop onto the card; frames go by GPU DMA\n"
+            "                                          after gfx-init, else or with --cpu-copy by CPU stores)\n"
             "       sudo pectin-amdgpu gfx-status | gfx-test [--fw DIR] [--chip NAME]\n"
             "       sudo pectin-amdgpu run-kernel FILE.paco [--check fill-buffer] [--fw DIR] [--chip NAME]\n"
             "       sudo pectin-amdgpu gfx-init [--fw DIR] [--chip NAME] [--no-pm] [--power-limit W] [--sclk-max MHZ] [--mclk-high]\n"
@@ -1357,7 +1525,7 @@ int main(int argc, char **argv) {
     const char *fwDir = "firmware", *chip = nullptr, *check = "fill-buffer";
     bool directLoad = false;
     int connectorIndex = -1;
-    bool hdmi = false, left = false;
+    bool hdmi = false, left = false, cpuCopy = false;
     uint32_t sclkMHz = 0, mclkMHz = 0;
     int pcieGen = 0;
     int fanPct = -1;
@@ -1392,6 +1560,8 @@ int main(int argc, char **argv) {
             video.fps = atof(argv[++i]);
             if (!(video.fps > 0)) usage();
         } else if (a == "--gray") video.mono = false;
+        else if (a == "--seconds" && i + 1 < argc) video.seconds = atof(argv[++i]);
+        else if (a == "--cpu-copy") cpuCopy = true;
         else if ((a[0] != '-' || a == "-") && command && !video.path) video.path = argv[i];
         else if (a[0] != '-' && !command) command = argv[i];
         else usage();
@@ -1479,8 +1649,15 @@ int main(int argc, char **argv) {
     if (cmd == "desktop") {
 #ifdef __APPLE__
         const Scanout so = current_scanout(dev);
-        const pectin_desktop::Target target{so.fb, so.W, so.H, so.pitch,
-                                            [](void *c) { flush_hdp(*static_cast<const Device *>(c)); }, &dev};
+        pectin_desktop::Target target{so.fb, so.W, so.H, so.pitch,
+                                      [](void *c) { flush_hdp(*static_cast<const Device *>(c)); }, &dev};
+        const uint64_t scanMc = uint64_t(dev.rd(mmGRPH_PRIMARY_SURFACE_ADDRESS_HIGH)) << 32 |
+                                dev.rd(mmGRPH_PRIMARY_SURFACE_ADDRESS);
+        if (!cpuCopy && dmadesk::open(scanMc, so.W, so.H, so.pitch)) {
+            target.copy_rects = dmadesk::copy_rects;
+            target.gpu_stats = dmadesk::stats;
+        }
+        target.seconds = video.seconds;
         const int r = pectin_desktop::run(target, video.fps, left);
         atom::destroy(ctx);
         return r;
