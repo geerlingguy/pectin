@@ -291,10 +291,15 @@ int pectin_pm_enable(const struct pectin_pm_host *host, int verbose) {
             !hwmgr->hwmgr_func->force_clock_level(hwmgr, PP_MCLK, 1u << (mcount - 1)))
             printf("pm: memory pinned to its top level (%u MHz)\n",
                    data->dpm_table.mclk_table.dpm_levels[mcount - 1].value / 100);
-        if (host->sclk_max_mhz && scount && hwmgr->hwmgr_func->force_clock_level) {
+        /* The compute profile also pins the engine to its top two levels, which at an uncapped
+         * 145 W kept the RX 580 at 1150-1200 MHz and ~80 W while idle. Token generation ramps
+         * fine from the lower levels with the profile's activity settings (25 t/s at 1100 MHz
+         * with all levels allowed), so all levels up to the cap stay enabled. */
+        const uint32_t sclkMax = host->sclk_max_mhz ? host->sclk_max_mhz : 0xffffffffu;
+        if (scount && hwmgr->hwmgr_func->force_clock_level) {
             uint32_t mask = 0, top = 0;
             for (uint32_t i = 0; i < scount; ++i)
-                if (data->dpm_table.sclk_table.dpm_levels[i].value / 100 <= host->sclk_max_mhz) {
+                if (data->dpm_table.sclk_table.dpm_levels[i].value / 100 <= sclkMax) {
                     mask |= 1u << i;
                     top = data->dpm_table.sclk_table.dpm_levels[i].value / 100;
                 }
