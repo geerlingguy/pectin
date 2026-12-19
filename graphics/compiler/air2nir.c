@@ -4897,7 +4897,16 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
    nir_builder *b = &c->b;
    const LLVMOpcode op = LLVMGetInstructionOpcode(inst);
    c->info->instructions++;
-   if (op == LLVMStore || op == LLVMAtomicRMW || op == LLVMAtomicCmpXchg || op == LLVMFence)
+   if (op == LLVMStore || op == LLVMAtomicRMW || op == LLVMAtomicCmpXchg) {
+      /* only threadgroup (AIR address space 3) memory matters to sgmat_lazy: stores to
+       * thread memory (ggml keeps its loaded matrices in arrays) and to device memory
+       * leave the matrices in threadgroup memory as they were */
+      LLVMValueRef ptr = LLVMGetOperand(inst, op == LLVMStore ? 1 : 0);
+      LLVMTypeRef pt = ptr ? LLVMTypeOf(ptr) : NULL;
+      const unsigned as = pt && LLVMGetTypeKind(pt) == LLVMPointerTypeKind ? LLVMGetPointerAddressSpace(pt) : 3;
+      if (as != 0 && as != 1 && as != 2)
+         c->shared_epoch++;
+   } else if (op == LLVMFence)
       c->shared_epoch++;
    else if (op == LLVMCall) {
       size_t nl;
