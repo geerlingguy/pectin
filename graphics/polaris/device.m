@@ -627,6 +627,34 @@ static void ts_emit(uint64_t mc) {
     ib_emit(0);
     ib_emit(0);
 }
+/* Host memory completion marker: the GPU's fence lands in VRAM, and the Pi's
+ * PCIe can hand the GPU's earlier writes to host RAM to the memory system
+ * after the CPU has already seen that fence (round 29: a 64 KiB copy into host
+ * memory read back partly stale). So after copies into host memory the batch
+ * ends with an end-of-pipe write of a sequence number to host memory (after
+ * the L2 writeback), and the CPU waits for that word before reading. */
+static uint32_t gHostSeq;
+static void host_marker_emit(uint32_t seq) {
+    const uint64_t mc = gHost.mc + gHost.bytes; /* the page after the staging area */
+    ib_emit(pm4_type3(PM4_EVENT_WRITE_EOP, 4));
+    ib_emit(0x14u | 5u << 8 | 1u << 15 | 1u << 17); /* CACHE_FLUSH_AND_INV_TS_EVENT, TC_WB + TC_ACTION */
+    ib_emit((uint32_t)mc);
+    ib_emit(((uint32_t)(mc >> 32) & 0xffff) | 1u << 29); /* DATA_SEL 1: 32-bit data */
+    ib_emit(seq);
+    ib_emit(0);
+}
+static int host_marker_wait(uint32_t seq) {
+    volatile uint32_t *m = (volatile uint32_t *)(gHost.cpu + gHost.bytes);
+    const double t0 = now_s();
+    for (;;) {
+        __asm__ volatile("dc civac, %0\n\tdsb sy" ::"r"(m) : "memory");
+        if (*m == seq) return 1;
+        if (now_s() - t0 > 2.0) {
+            polaris_log("host memory marker %u never arrived (have %u)", seq, *m);
+            return 0;
+        }
+    }
+}
 static void gpu_ts_after_dispatch(void) {
     if (!ts_mode() || gTs.n + 1 >= kTsMax) return;
     if (!gTs.n) {
@@ -836,9 +864,11 @@ static int stage_download(void *dst, uint64_t src, uint64_t n) {
         for (uint64_t done = 0; done < n;) {
             const uint64_t len = n - done < gHost.bytes ? n - done : gHost.bytes;
             gCopyTag = "(host readback copy)";
-            const int ok = batch_copy_mc(gHost.mc, gHost.mc + gHost.bytes, vram_mc(src + done),
-                                         vram_mc(src + done + ((len + 7) & ~7ull)), len) &&
-                           batch_flush();
+            const uint32_t seq = ++gHostSeq;
+            int ok = batch_copy_mc(gHost.mc, gHost.mc + gHost.bytes, vram_mc(src + done),
+                                   vram_mc(src + done + ((len + 7) & ~7ull)), len);
+            if (ok) host_marker_emit(seq);
+            ok = ok && batch_flush() && host_marker_wait(seq);
             gCopyTag = NULL;
             if (!ok) return 0;
             const double t0 = now_s();
@@ -910,7 +940,14 @@ static void host_open(void) {
     }
     gHost.cpu = (volatile uint8_t *)addr;
     gHost.mc = out[0];
-    gHost.bytes = in;
+    gHost.bytes = in - 4096; /* the last page holds the completion marker */
+    /* the kernel keeps host regions between clients: a marker left by an
+     * earlier process must not match one of ours */
+    gHostSeq = (uint32_t)mach_absolute_time() | 1u;
+    {
+        const uint32_t zero[2] = {0, 0};
+        host_write(gHost.bytes, zero, sizeof zero);
+    }
     /* check: host -> VRAM staging (read over the BAR), then VRAM -> host */
     enum { kCheck = 64u << 10 };
     uint32_t *a = malloc(kCheck), *b = malloc(kCheck);
@@ -922,21 +959,37 @@ static void host_open(void) {
         ok = batch_copy_mc(vram_mc(stage), vram_mc(stage + kStageBytes), gHost.mc, gHost.mc + kCheck, kCheck) &&
              batch_flush();
         if (ok) vram_read_any(b, stage, kCheck);
-        ok = ok && !memcmp(a, b, kCheck);
-        if (!ok) fprintf(stderr, "PectinPolaris: GPU reads of host memory are wrong (first word 0x%08x, want 0x%08x)\n",
-                         b[0], a[0]);
+        uint32_t bad = 0;
+        while (ok && bad < kCheck / 4 && a[bad] == b[bad]) ++bad;
+        if (ok && bad < kCheck / 4) {
+            fprintf(stderr, "PectinPolaris: GPU reads of host memory are wrong from word %u (0x%08x, want 0x%08x)\n",
+                    bad, b[bad], a[bad]);
+            ok = 0;
+        }
     }
     if (ok) {
         for (uint32_t i = 0; i < kCheck / 4; ++i) a[i] = ~a[i] * 3u;
         vram_write_any(stage, a, kCheck);
         vram_barrier();
+        const uint32_t seq = ++gHostSeq;
         ok = batch_copy_mc(gHost.mc + kCheck, gHost.mc + 2 * kCheck, vram_mc(stage), vram_mc(stage + kStageBytes),
-                           kCheck) &&
-             batch_flush();
+                           kCheck);
+        if (ok) host_marker_emit(seq);
+        ok = ok && batch_flush();
+        if (ok && !host_marker_wait(seq)) {
+            fprintf(stderr, "PectinPolaris: the host memory completion marker never arrived\n");
+            ok = 0;
+        }
         if (ok) host_read(b, kCheck, kCheck);
-        ok = ok && !memcmp(a, b, kCheck);
-        if (!ok) fprintf(stderr, "PectinPolaris: GPU writes to host memory are wrong (first word 0x%08x, want 0x%08x)\n",
-                         b[0], a[0]);
+        uint32_t bad = 0;
+        while (ok && bad < kCheck / 4 && a[bad] == b[bad]) ++bad;
+        if (ok && bad < kCheck / 4) {
+            uint32_t nbad = 0;
+            for (uint32_t i = bad; i < kCheck / 4; ++i) nbad += a[i] != b[i];
+            fprintf(stderr, "PectinPolaris: GPU writes to host memory are wrong: %u of %u words, first at word %u "
+                            "(0x%08x, want 0x%08x)\n", nbad, kCheck / 4, bad, b[bad], a[bad]);
+            ok = 0;
+        }
     }
     free(a);
     free(b);
