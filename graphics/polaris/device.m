@@ -796,6 +796,10 @@ typedef struct {
  * partial[i], if not 0, is the size of the last threadgroup in dimension i
  * (dispatchThreads: with a grid that isn't a multiple of the threadgroup
  * size). */
+/* Set around batch_dispatch for a dispatch that may overlap the one before
+ * it (a concurrent compute encoder with no memory barrier in between): no
+ * wait for the previous dispatch and no cache invalidate. */
+static int gDispatchConcurrent;
 static uint64_t batch_dispatch(uint64_t codeOffset, const struct paco_header *h, const PolarisBinding table[PACO_TABLE_SLOTS],
                            const uint32_t groups[3], const uint32_t partial[3]) {
     /* only the slots the kernel declares (up to the highest): every byte goes through the BAR */
@@ -811,19 +815,22 @@ static uint64_t batch_dispatch(uint64_t codeOffset, const struct paco_header *h,
     vram_barrier();
     const int first = !gBatch.dispatches;
     if (first) ts_batch_start();
-    if (gBatch.dispatches++) {
+    static int fullSync = -1;
+    if (fullSync < 0) fullSync = getenv("PECTIN_POLARIS_FULLSYNC") != NULL; /* debug: L2 too, every dispatch */
+    const int overlap = gDispatchConcurrent && !first && !fullSync && !ts_mode(); /* GPU timestamps need one at a time */
+    if (gBatch.dispatches++ && !overlap) {
         /* the previous dispatch finishes before this one starts (Metal's
-         * serial dispatch type): EVENT_WRITE CS_PARTIAL_FLUSH */
+         * serial dispatch type, or a memory barrier): EVENT_WRITE CS_PARTIAL_FLUSH */
         ib_emit(pm4_type3(PM4_EVENT_WRITE, 0));
         ib_emit(7u | 4u << 8);
     }
-    ib_emit(pm4_type3(PM4_SURFACE_SYNC, 3));
-    static int fullSync = -1;
-    if (fullSync < 0) fullSync = getenv("PECTIN_POLARIS_FULLSYNC") != NULL; /* debug: L2 too, every dispatch */
-    ib_emit(first || fullSync ? COHER_ALL : COHER_CU);
-    ib_emit(0xffffffff);
-    ib_emit(0);
-    ib_emit(0x0a);
+    if (!overlap) {
+        ib_emit(pm4_type3(PM4_SURFACE_SYNC, 3));
+        ib_emit(first || fullSync ? COHER_ALL : COHER_CU);
+        ib_emit(0xffffffff);
+        ib_emit(0);
+        ib_emit(0x0a);
+    }
     const uint64_t pgm = vram_mc(codeOffset);
     /* COMPUTE_NUM_THREAD_*: NUM_THREAD_FULL, NUM_THREAD_PARTIAL << 16 */
     const uint32_t start[6] = {0, 0, 0, h->local[0] | partial[0] << 16, h->local[1] | partial[1] << 16,
@@ -1660,6 +1667,7 @@ struct PolarisDispatch {
     uint8_t *bytes[kSlots];           /* setBytes: copies */
     uint32_t len[kSlots];
     uint64_t tableMc; /* binding table of the last recording (debug output) */
+    BOOL concurrent;  /* may overlap the dispatch before it (concurrent encoder, no barrier between) */
 };
 static void free_dispatch(struct PolarisDispatch *d) {
     if (!d) return;
@@ -1698,7 +1706,9 @@ static int record_dispatch(const PolarisOp *op) {
     }
     const uint32_t *partial = d->partial[0] | d->partial[1] | d->partial[2] ? d->partial : kNone;
     gTsNext = d->pso->_name;
+    gDispatchConcurrent = d->concurrent;
     ((struct PolarisDispatch *)d)->tableMc = batch_dispatch(d->variant->codeOffset, &d->variant->h, table, d->groups, partial);
+    gDispatchConcurrent = 0;
     return 1;
 }
 
@@ -1712,6 +1722,8 @@ static int record_dispatch(const PolarisOp *op) {
     uint8_t *_bytes[kSlots];
     uint32_t _len[kSlots];
     uint32_t _tgLen[PACO_MAX_TG_BUFFERS];
+    BOOL _concurrent; /* MTLDispatchTypeConcurrent */
+    BOOL _overlapOK;  /* the next dispatch may overlap the previous one (no barrier since) */
 }
 @end
 
@@ -1736,7 +1748,7 @@ static int record_dispatch(const PolarisOp *op) {
     [_label release];
     _label = [label copy];
 }
-- (MTLDispatchType)dispatchType { return MTLDispatchTypeSerial; }
+- (MTLDispatchType)dispatchType { return _concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial; }
 - (void)setComputePipelineState:(id)pso {
     [_pso release];
     _pso = [pso retain];
@@ -1798,6 +1810,8 @@ static int record_dispatch(const PolarisOp *op) {
     d->variant = v;
     memcpy(d->groups, groups, sizeof d->groups);
     memcpy(d->partial, partial, sizeof d->partial);
+    d->concurrent = _overlapOK; /* never the encoder's first dispatch */
+    _overlapOK = _concurrent;
     for (uint32_t i = 0; i < kSlots; ++i) {
         d->buf[i] = [_buf[i] retain];
         d->off[i] = _off[i];
@@ -1833,8 +1847,15 @@ static int record_dispatch(const PolarisOp *op) {
     for (int i = 0; i < 3 && uneven; ++i) partial[i] = (uint32_t)(n[i] % l[i] ? n[i] % l[i] : l[i]);
     [self encodeGroups:g partial:partial local:tg];
 }
-- (void)memoryBarrierWithScope:(MTLBarrierScope)scope { (void)scope; }
-- (void)memoryBarrierWithResources:(const id __unsafe_unretained *)r count:(NSUInteger)n { (void)r; (void)n; }
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
+    (void)scope;
+    _overlapOK = NO;
+}
+- (void)memoryBarrierWithResources:(const id __unsafe_unretained *)r count:(NSUInteger)n {
+    (void)r;
+    (void)n;
+    _overlapOK = NO;
+}
 - (void)useResource:(id)r usage:(MTLResourceUsage)u { (void)r; (void)u; }
 - (void)useResources:(const id __unsafe_unretained *)r count:(NSUInteger)n usage:(MTLResourceUsage)u {
     (void)r; (void)n; (void)u;
@@ -2231,7 +2252,18 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
     _encoding = YES;
     return [e autorelease];
 }
-- (id)computeCommandEncoderWithDispatchType:(MTLDispatchType)t { (void)t; return [self computeCommandEncoder]; }
+/* Concurrent: dispatches between memory barriers may overlap on the GPU
+ * (PECTIN_POLARIS_CONCURRENT=0 runs them one after another anyway). */
+- (id)computeCommandEncoderWithDispatchType:(MTLDispatchType)t {
+    PectinPolarisComputeEncoder *e = [self computeCommandEncoder];
+    static int allow = -1;
+    if (allow < 0) {
+        const char *v = getenv("PECTIN_POLARIS_CONCURRENT");
+        allow = !v || atoi(v) != 0;
+    }
+    if (e && t == MTLDispatchTypeConcurrent && allow) e->_concurrent = YES;
+    return e;
+}
 - (id)computeCommandEncoderWithDescriptor:(id)desc { (void)desc; return [self computeCommandEncoder]; }
 - (id)renderCommandEncoderWithDescriptor:(id)desc { (void)desc; return nil; }
 - (void)addScheduledHandler:(MTLCommandBufferHandler)block {
