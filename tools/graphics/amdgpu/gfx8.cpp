@@ -1165,6 +1165,7 @@ constexpr uint16_t kPpsmcStopFanControl = 0x5C; // smu7_ppsmc.h
 constexpr uint32_t kXclk10kHz = 2700;           // Polaris reference clock, 27 MHz
 constexpr uint32_t kFeatureStatus = 0x3f010, kFeatureVoltageControllerOn = 0x2000; // smu_7_1_3: SMC soft register
 constexpr uint32_t kTargetAndCurrentProfileIndex = 0xc0200014;
+constexpr uint16_t kPpsmcGetCurrPkgPwr = 0x282;  // smu7_ppsmc.h PPSMC_MSG_GetCurrPkgPwr
 
 bool dpm_running(const Bus &bus) {
     Gpu g{bus};
@@ -1210,6 +1211,13 @@ void print_thermal(const Bus &bus) {
     printf("  Power management: on, engine %u MHz (level %u%s), memory %u MHz (level %u%s)\n", clk[0] / 100,
            (idx >> 16) & 0x1f, (features & 1) ? "" : ", DPM off", clk[1] / 100, (idx >> 8) & 0xf,
            (features & 2) ? "" : ", DPM off");
+    // smu7_get_gpu_power: Polaris answers PPSMC_MSG_GetCurrPkgPwr with the package power in
+    // 8.8 fixed point watts (what amdgpu's hwmon power1_average shows).
+    if (smc_msg(g, kPpsmcGetCurrPkgPwr, 0)) {
+        const uint32_t p = g.rd(mmSMC_MSG_ARG_0);
+        if (p) printf("  GPU package power: %u.%02u W\n", p >> 8, (p & 0xff) * 100 / 256);
+        else printf("  GPU package power: no reading\n");
+    }
 }
 
 // smu7_fan_ctrl_set_fan_speed_percent: static PWM duty, fan no longer follows
