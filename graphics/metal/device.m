@@ -736,10 +736,13 @@ static inline void rv_tex_mark_cpu_wrote(PectinV3DTexture *t) {
     r->_contentGen = ++gPectinTexGen;
     rv_tex_damage_all(r);
 }
+extern void mfws_rx_note_gen(uint32_t handle, uint64_t gen);
 /* a draw whose rectangles the caller reports to rv_sd_draw() */
 static inline void rv_tex_finish_gpu_draw(PectinV3DTexture *t, int skippedPostSync, uint64_t gen) {
     PectinV3DTexture *r = rv_tex_root(t);
     if (!r) return;
+    /* the RX 580's copy of a surface it just drew is current at this generation (graphics/metal/polaris_rx.inc) */
+    if (t->_boHandle) mfws_rx_note_gen(t->_boHandle, gen);
     r->_cpuDirty = 0;
     r->_gpuNeedsCpuSync = skippedPostSync ? 1 : 0;
     r->_uifDirty = 1;

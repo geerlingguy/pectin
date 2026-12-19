@@ -27,7 +27,7 @@ extern int mfws_rx_logf(const char *fmt, ...);
 #define RX_KEY_COPY_OUT (~2ull)
 
 enum {
-    RX_REC_BYTES = 8 << 20, RX_PARAM_BYTES = 1 << 20, RX_SLOTS = 512, RX_SURFS = 96,
+    RX_REC_BYTES = 4 << 20, RX_SLOTS = 512, RX_SURFS = 96, RX_KEEP = 256,
     RX_PRIVATE = 2 << 4 /* MTLResourceStorageModePrivate */
 };
 #define RX_VRAM_BUDGET (1536ull << 20)
@@ -38,17 +38,20 @@ typedef struct {
     int dirty;
     uint32_t x0, x1, y0, y1; /* dirty bytes of each row, dirty rows */
     uint64_t used;
+    uint64_t gen;            /* the surface's content generation the copy matches (0: unknown) */
+    int awaiting;            /* drawn; the new generation comes with MFWS_RX_NOTE */
 } RxSurf;
 
 static struct {
     volatile int state;      /* 0 not started, 1 opening, 2 up, 3 failed */
-    id dev, queue, rec, par; /* the device, its queue, rings for draw records and parameters (shared) */
-    id last;                 /* the last command buffer committed (retained) */
-    uint32_t recOff, parOff;
+    id dev, queue;
+    id last;                 /* the last command buffer committed (in keep) */
+    id keep[RX_KEEP];        /* command buffers and per-draw buffers, released once the card is idle */
+    int nkeep;
     struct { uint64_t key; int fmt; id pso; BOOL tried; } slot[RX_SLOTS];
     RxSurf surf[RX_SURFS];
     uint64_t tick, resident;
-    uint64_t logAt, draws, uploads, upBytes, downs, downBytes, drops, evicts, waits, waitTicks, vramTex, v3dTex;
+    uint64_t logAt, draws, uploads, upBytes, downs, downBytes, drops, evicts, waits, waitTicks, vramTex, v3dTex, stale;
 } gRx;
 
 static void *rx_open(void *arg) {
@@ -67,15 +70,11 @@ static void *rx_open(void *arg) {
             ((id (*)(id, SEL))objc_msgSend)(cls, @selector(alloc)), @selector(initWithAcceleratorPort:options:), svc,
             RX_DEVICE_OPTS);
     id q = dev ? ((id (*)(id, SEL))objc_msgSend)(dev, @selector(newCommandQueue)) : nil;
-    id rec = dev ? ((id (*)(id, SEL, NSUInteger, NSUInteger))objc_msgSend)(dev, @selector(newBufferWithLength:options:),
-                                                                            RX_REC_BYTES, 0) : nil;
-    id par = dev ? ((id (*)(id, SEL, NSUInteger, NSUInteger))objc_msgSend)(dev, @selector(newBufferWithLength:options:),
-                                                                            RX_PARAM_BYTES, 0) : nil;
-    const BOOL ok = dev && q && rec && par &&
+    const BOOL ok = dev && q &&
                     ((BOOL (*)(id, SEL, SEL))objc_msgSend)(dev, @selector(respondsToSelector:),
                                                           @selector(newPectinCompositorPipelineWithKey:format:error:));
     if (ok) {
-        gRx.dev = dev; gRx.queue = q; gRx.rec = rec; gRx.par = par;
+        gRx.dev = dev; gRx.queue = q;
     }
     mfws_rx_logf("mfws: RX 580 compositor %s (class %s, accelerator %s)", ok ? "ready" : "NOT available",
                  cls ? "found" : "missing", svc ? "found" : "missing");
@@ -101,34 +100,44 @@ static id rx_pipeline(uint64_t key, int fmt) {
     return nil; /* table full: the V3D keeps the rest */
 }
 
-/* Everything queued so far has finished. */
+/* Everything queued so far has finished; what was kept for it goes (released while the card is idle, so
+ * nothing waits in -dealloc). */
 static void rx_wait(void) {
-    if (!gRx.last) return;
-    const uint64_t t0 = mach_absolute_time();
-    ((void (*)(id, SEL))objc_msgSend)(gRx.last, @selector(waitUntilCompleted));
-    ((void (*)(id, SEL))objc_msgSend)(gRx.last, @selector(release));
-    gRx.last = nil;
-    gRx.waits++;
-    gRx.waitTicks += mach_absolute_time() - t0;
+    if (gRx.last) {
+        const uint64_t t0 = mach_absolute_time();
+        ((void (*)(id, SEL))objc_msgSend)(gRx.last, @selector(waitUntilCompleted));
+        gRx.waits++;
+        gRx.waitTicks += mach_absolute_time() - t0;
+        gRx.last = nil;
+    }
+    for (int i = 0; i < gRx.nkeep; i++) ((void (*)(id, SEL))objc_msgSend)(gRx.keep[i], @selector(release));
+    gRx.nkeep = 0;
 }
 
-/* Ring space for n bytes (256-aligned); waits for the card when the ring wraps. */
-static uint32_t rx_ring(uint32_t *off, uint32_t cap, uint32_t n) {
-    n = (n + 255u) & ~255u;
-    if (*off + n > cap) {
-        rx_wait();
-        *off = 0;
-    }
-    const uint32_t at = *off;
-    *off += n;
-    return at;
+/* Keep an object (owned: +1) until the card is idle. */
+static void rx_keep(id o) {
+    if (gRx.nkeep == RX_KEEP) rx_wait();
+    gRx.keep[gRx.nkeep++] = o;
 }
 
 static void rx_commit(id cb) {
     ((void (*)(id, SEL))objc_msgSend)(cb, @selector(commit));
-    ((id (*)(id, SEL))objc_msgSend)(cb, @selector(retain));
-    if (gRx.last) ((void (*)(id, SEL))objc_msgSend)(gRx.last, @selector(release));
+    rx_keep(((id (*)(id, SEL))objc_msgSend)(cb, @selector(retain)));
     gRx.last = cb;
+}
+
+/* A small shared buffer holding bytes (one upload with the command buffer); kept until the card is idle. */
+static id rx_bytes(const void *a, uint32_t na, const void *b, uint32_t nb, uint32_t *b_off) {
+    const uint32_t off = (na + 255u) & ~255u;
+    id buf = ((id (*)(id, SEL, NSUInteger, NSUInteger))objc_msgSend)(gRx.dev, @selector(newBufferWithLength:options:),
+                                                                    (NSUInteger)(off + (nb ? nb : 16u)), 0);
+    if (!buf) return nil;
+    uint8_t *p = ((void *(*)(id, SEL))objc_msgSend)(buf, @selector(contents));
+    memcpy(p, a, na);
+    if (nb) memcpy(p + off, b, nb);
+    if (b_off) *b_off = off;
+    rx_keep(buf);
+    return buf;
 }
 
 static void rx_set(id e, id buf, NSUInteger off, NSUInteger slot) {
@@ -141,8 +150,6 @@ static void rx_dispatch(id e, id pso, uint32_t gx, uint32_t gy) {
     ((void (*)(id, SEL, MTLSize, MTLSize))objc_msgSend)(e, @selector(dispatchThreadgroups:threadsPerThreadgroup:), grid, tg);
 }
 
-static void *rx_contents(id buf) { return ((void *(*)(id, SEL))objc_msgSend)(buf, @selector(contents)); }
-
 /* Copy rows [y0, y1), bytes [x0, x1) of each, between the V3D surface and its VRAM copy (queued). */
 static BOOL rx_copy(RxSurf *s, BOOL in, uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1) {
     id pso = rx_pipeline(in ? RX_KEY_COPY_IN : RX_KEY_COPY_OUT, 0);
@@ -152,17 +159,17 @@ static BOOL rx_copy(RxSurf *s, BOOL in, uint32_t x0, uint32_t x1, uint32_t y0, u
     if (y1 > s->rows) y1 = s->rows;
     if (!pso) return NO;
     if (x1 <= x0 || y1 <= y0) return YES;
-    const uint32_t at = rx_ring(&gRx.recOff, RX_REC_BYTES, 64);
-    struct mfws_rx_header *h = (struct mfws_rx_header *)((uint8_t *)rx_contents(gRx.rec) + at);
+    struct mfws_rx_header hh, *h = &hh;
     memset(h, 0, sizeof(*h));
     h->ox = (int32_t)x0; h->oy = (int32_t)y0;
     h->clip[0] = (int32_t)(x1 - x0); h->clip[1] = (int32_t)(y1 - y0);
     h->dst_pitch = (int32_t)s->pitch; h->write_mask = (int32_t)s->pitch;
     h->va[2] = s->va; h->size[2] = s->bytes;
-    id cb = ((id (*)(id, SEL))objc_msgSend)(gRx.queue, @selector(commandBuffer));
+    id hb = rx_bytes(h, sizeof(*h), NULL, 0, NULL);
+    id cb = hb ? ((id (*)(id, SEL))objc_msgSend)(gRx.queue, @selector(commandBuffer)) : nil;
     id e = cb ? ((id (*)(id, SEL))objc_msgSend)(cb, @selector(computeCommandEncoder)) : nil;
     if (!e) return NO;
-    rx_set(e, gRx.rec, at, 0);
+    rx_set(e, hb, 0, 0);
     rx_set(e, s->buf, 0, 4);
     rx_dispatch(e, pso, ((x1 - x0) / 16u + 63u) / 64u, y1 - y0);
     ((void (*)(id, SEL))objc_msgSend)(e, @selector(endEncoding));
@@ -202,13 +209,21 @@ static RxSurf *rx_containing(uint32_t handle, uint32_t va) {
 }
 
 /* A VRAM copy of the destination, uploaded the first time. */
-static RxSurf *rx_dest(uint32_t handle, uint32_t va, uint32_t pitch, uint32_t rows, const uint32_t keep[2]) {
+static RxSurf *rx_dest(uint32_t handle, uint32_t va, uint32_t pitch, uint32_t rows, uint64_t gen, const uint32_t keep[2]) {
     RxSurf *s = rx_find(handle, va);
     if (s && (s->pitch != pitch || s->rows != rows)) { /* the BO now holds another surface */
         rx_writeback(s);
         rx_wait();
         rx_free(s);
         s = NULL;
+    }
+    /* current: changes not yet written back (anything else writing it asks for them first), or the
+     * generation the copy was made at */
+    if (s && !s->dirty && (s->awaiting || !gen || s->gen != gen)) {
+        gRx.stale++;
+        if (!rx_copy(s, YES, 0, pitch, 0, rows)) { rx_wait(); rx_free(s); return NULL; }
+        s->awaiting = 0;
+        s->gen = gen;
     }
     if (s) return s;
     if ((va & 15u) || (pitch & 15u) || !pitch || !rows) return NULL;
@@ -234,6 +249,7 @@ static RxSurf *rx_dest(uint32_t handle, uint32_t va, uint32_t pitch, uint32_t ro
                                                                     (NSUInteger)bytes, RX_PRIVATE);
     if (!buf) return NULL;
     s->handle = handle; s->va = va; s->pitch = pitch; s->rows = rows; s->bytes = (uint32_t)bytes; s->buf = buf;
+    s->gen = gen;
     gRx.resident += bytes;
     if (!rx_copy(s, YES, 0, pitch, 0, rows)) {
         rx_wait();
@@ -247,10 +263,11 @@ static void rx_log(void) {
     const uint64_t now = mach_absolute_time();
     if (now - gRx.logAt < 270000000ull) return; /* ~5 s at the Pi's 54 MHz timebase */
     if (gRx.logAt)
-        mfws_rx_logf("rx vram: %llu draws, textures %llu from VRAM %llu in place, %llu uploads %.1f MB, "
+        mfws_rx_logf("rx vram: %llu draws, textures %llu from VRAM %llu in place, %llu uploads %.1f MB (%llu stale), "
                      "%llu writebacks %.1f MB, %llu drops, %llu evictions, %.0f MB resident, %llu waits %.1f ms",
                      (unsigned long long)gRx.draws, (unsigned long long)gRx.vramTex, (unsigned long long)gRx.v3dTex,
-                     (unsigned long long)gRx.uploads, gRx.upBytes / 1e6, (unsigned long long)gRx.downs,
+                     (unsigned long long)gRx.uploads, gRx.upBytes / 1e6, (unsigned long long)gRx.stale,
+                     (unsigned long long)gRx.downs,
                      gRx.downBytes / 1e6, (unsigned long long)gRx.drops, (unsigned long long)gRx.evicts,
                      gRx.resident / 1e6, (unsigned long long)gRx.waits, gRx.waitTicks / 54e3);
     gRx.logAt = now;
@@ -258,29 +275,29 @@ static void rx_log(void) {
 
 static int rx_draw(const struct mfws_rx_draw *r) {
     const struct mfws_rx_header *rh = r->rec;
-    if (r->rec_bytes > RX_REC_BYTES / 4 || r->param_bytes > RX_PARAM_BYTES / 4 || !r->groups_x || !r->groups_y) return 0;
+    if (r->rec_bytes > RX_REC_BYTES || r->param_bytes > (64u << 10) || !r->groups_x || !r->groups_y) return 0;
     const uint32_t keep[2] = { r->handle[0], r->handle[1] };
-    RxSurf *d = rx_dest(r->handle[2], rh->va[2], (uint32_t)rh->dst_pitch, r->dst_rows, keep);
+    RxSurf *d = rx_dest(r->handle[2], rh->va[2], (uint32_t)rh->dst_pitch, r->dst_rows, r->gen[2], keep);
     if (!d) return 0;
     d->used = ++gRx.tick;
     RxSurf *t[2] = { NULL, NULL };
     int fmt = r->dst_fmt;
     for (int i = 0; i < 2; i++) {
         if (r->handle[i]) t[i] = rx_containing(r->handle[i], rh->va[i]);
+        /* the VRAM copy if it is current (as for destinations); else the surface in place */
+        if (t[i] && !t[i]->dirty && (t[i]->awaiting || !r->gen[i] || t[i]->gen != r->gen[i])) t[i] = NULL;
         if (t[i]) { t[i]->used = gRx.tick; gRx.vramTex++; }
         else { fmt |= i ? RX_FMT_V3D_TEX1 : RX_FMT_V3D_TEX0; gRx.v3dTex += r->handle[i] != 0; }
     }
     id pso = rx_pipeline(r->key, fmt);
     if (!pso) return 0;
-    const uint32_t ra = rx_ring(&gRx.recOff, RX_REC_BYTES, r->rec_bytes);
-    const uint32_t pa = rx_ring(&gRx.parOff, RX_PARAM_BYTES, r->param_bytes);
-    memcpy((uint8_t *)rx_contents(gRx.rec) + ra, r->rec, r->rec_bytes);
-    memcpy((uint8_t *)rx_contents(gRx.par) + pa, r->params, r->param_bytes);
-    id cb = ((id (*)(id, SEL))objc_msgSend)(gRx.queue, @selector(commandBuffer));
+    uint32_t pa = 0;
+    id rb = rx_bytes(r->rec, r->rec_bytes, r->params, r->param_bytes, &pa);
+    id cb = rb ? ((id (*)(id, SEL))objc_msgSend)(gRx.queue, @selector(commandBuffer)) : nil;
     id e = cb ? ((id (*)(id, SEL))objc_msgSend)(cb, @selector(computeCommandEncoder)) : nil;
     if (!e) return 0;
-    rx_set(e, gRx.rec, ra, 0);
-    rx_set(e, gRx.par, pa, 1);
+    rx_set(e, rb, 0, 0);
+    rx_set(e, rb, pa, 1);
     for (int i = 0; i < 2; i++)
         if (t[i]) rx_set(e, t[i]->buf, rh->va[i] - t[i]->va, 2 + i);
     rx_set(e, d->buf, 0, 4);
@@ -300,6 +317,7 @@ static int rx_draw(const struct mfws_rx_draw *r) {
         if (y0 < d->y0) d->y0 = y0;
         if (y1 > d->y1) d->y1 = y1;
     }
+    d->awaiting = 1; /* its generation changes now: MFWS_RX_NOTE brings the new one */
     gRx.draws++;
     rx_log();
     return 1;
@@ -322,8 +340,19 @@ static void rx_sync(const struct mfws_rx_draw *r) {
         for (int i = 0; i < n; i++) { rx_free(hit[i]); gRx.drops++; }
 }
 
+static void rx_note(const struct mfws_rx_draw *r) {
+    for (int i = 0; i < RX_SURFS; i++) {
+        RxSurf *s = &gRx.surf[i];
+        if (s->buf && s->awaiting && s->handle == r->handle[2]) { s->gen = r->gen[2]; s->awaiting = 0; }
+    }
+}
+
 static int rx_hook(const struct mfws_rx_draw *r) {
     int st = __atomic_load_n(&gRx.state, __ATOMIC_ACQUIRE);
+    if (r->op == MFWS_RX_NOTE) {
+        if (st == 2) rx_note(r);
+        return 1;
+    }
     if (r->op == MFWS_RX_SYNC) {
         if (st != 2) return 1;
         void *pool = objc_autoreleasePoolPush();

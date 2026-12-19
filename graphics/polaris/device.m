@@ -1365,6 +1365,7 @@ static void verify_forget(PectinPolarisBuffer *b) {
  * host copy if it changed since they last matched. */
 - (void)prepareForGPU {
     if (!_host || _preparedGen == gPol.commitGen) return;
+    const BOOL fresh = !_preparedGen; /* no command buffer has used it yet */
     _preparedGen = gPol.commitGen;
     if (_readGen != gPol.commitGen) {
         /* only written (whole 8-byte words, by blits): nothing of the host
@@ -1375,7 +1376,7 @@ static void verify_forget(PectinPolarisBuffer *b) {
     if (_synced && _readOnlyHost) return;
     const uint64_t h = hash_bytes_timed(_host, _hostBytes);
     if (_synced && h == _syncedHash) return;
-    gpu_wait_idle(); /* a command buffer still running may read the old contents */
+    if (!fresh) gpu_wait_idle(); /* a command buffer still running may read the old contents */
     if (_high) {
         if (!stage_upload(_offset, _host, _hostBytes)) {
             polaris_log("staged upload of %llu bytes failed", (unsigned long long)_hostBytes);

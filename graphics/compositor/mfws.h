@@ -310,7 +310,8 @@ enum {
    MFWS_RX_CHECK,  /* is there a kernel for (key, dst_fmt)? nothing is drained yet */
    MFWS_RX_DRAW,   /* queue the draw (the V3D is idle); 0 = not drawn, nothing changed */
    MFWS_RX_SYNC,   /* write back VRAM copies of handles[0..nhandles) (all if nhandles == 0) and wait for the
-                    * RX 580; drop: also forget them (something else is about to write them) */
+                    * RX 580; drop: also forget them */
+   MFWS_RX_NOTE,   /* the destination handle[2] the RX 580 just drew is now at content generation gen[2] */
 };
 struct mfws_rx_draw {
    int op;
@@ -323,11 +324,15 @@ struct mfws_rx_draw {
    uint32_t groups_x, groups_y;
    uint32_t handle[3];      /* DRAW: BO handles of texture 0, texture 1, destination (0 = unused) */
    uint32_t dst_rows;       /* DRAW: destination height (its V3D copy is va[2], dst_pitch * dst_rows bytes) */
+   uint64_t gen[3];         /* DRAW: content generations (mfws_surface.gen; 0 = unknown) before the draw. A VRAM
+                             * copy is current while its generation is the surface's */
    const uint32_t *handles; /* SYNC */
    unsigned nhandles;
    int drop;
 };
 void mfws_set_rx(int (*fn)(const struct mfws_rx_draw *));
+/* The caller marked a destination mfws_draw just drew with a new content generation (MFWS_RX_NOTE). */
+void mfws_rx_note_gen(uint32_t handle, uint64_t gen);
 /* Runs first in every mfws_flush and mfws_flush_for, for work queued outside mfws; NULL clears. */
 void mfws_set_pre_flush(void (*fn)(void));
 /* clearkeep: submit and wait for everything, like mfws_flush, except a held clear (clearfold) whose

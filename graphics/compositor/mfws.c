@@ -1318,6 +1318,19 @@ static struct {
    uint32_t rec_cap; /* floats */
 } g_rx; /* under g_lock */
 
+void
+mfws_rx_note_gen(uint32_t handle, uint64_t gen)
+{
+   pthread_mutex_lock(&g_lock);
+   if (g_rx.any && g_rx_fn && handle) {
+      struct mfws_rx_draw r = { .op = MFWS_RX_NOTE };
+      r.handle[2] = handle;
+      r.gen[2] = gen;
+      g_rx_fn(&r);
+   }
+   pthread_mutex_unlock(&g_lock);
+}
+
 /* polaris_rx.inc's log lines, into mfws's log (any thread) */
 int
 mfws_rx_logf(const char *fmt, ...)
@@ -1465,6 +1478,9 @@ rx_draw_locked(uint64_t key, const struct mfws_draw *d, const struct stage_draw 
       r.handle[t] = n->used[t] ? tb[t]->handle : 0;
    r.handle[2] = d->dst.handle;
    r.dst_rows = d->dst.height;
+   for (int t = 0; t < 2; t++)
+      r.gen[t] = n->used[t] ? d->tex[t].gen : 0;
+   r.gen[2] = d->dst.gen;
    r.rec = h;
    r.rec_bytes = (16 + nt * 3 * 10) * sizeof(float);
    r.params = dp;
@@ -1943,7 +1959,7 @@ draw_locked(const struct mfws_draw *d)
       const uint32_t th[2] = { n.used[0] ? d->tex[0].handle : 0, n.used[1] ? d->tex[1].handle : 0 };
       if (th[0] || th[1])
          rx_sync_locked(th, 2, false);
-      rx_sync_locked(&d->dst.handle, 1, true);
+      rx_sync_locked(&d->dst.handle, 1, false); /* the V3D's write changes its generation */
    }
    if (g_cap.armed)
       cap_record_locked(key | cp_key | (uint64_t)((f16 && d->unbounded) ? 1u : 0u) << 44 | (uint64_t)tiled << 46, &n, dp,
@@ -2526,7 +2542,7 @@ mfws_clear(uint32_t conn, const struct mfws_surface *dst, const float rgba[4])
        (uint64_t)dst->bo_offset + (uint64_t)dst->pitch * dst->height <= dst->len) {
       pthread_mutex_lock(&g_lock);
       if (init_locked(conn)) {
-         rx_sync_locked(&dst->handle, 1, true); /* the V3D clears it: the RX 580's copy is out of date */
+         rx_sync_locked(&dst->handle, 1, false); /* the clear changes its generation */
          if (g_batch.active && (!same_surface(&g_batch.dst, dst) || g_batch.draws > 0))
             submit_batch_locked(false);
          if (!g_dead && !g_batch.active && begin_locked(dst, MF_LOAD_CLEAR, c)) {
@@ -2642,7 +2658,7 @@ mfws_flush(void)
    const uint64_t t0 = mf_perf_now_ns();
    pthread_mutex_lock(&g_lock);
    const bool had_work = flush_locked();
-   rx_sync_locked(NULL, 0, true); /* the caller may touch any surface */
+   rx_sync_locked(NULL, 0, false); /* the caller may use any surface (later writes change its generation) */
    pthread_mutex_unlock(&g_lock);
    mf_perf_record_flush((uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0)),
                         mf_perf_now_ns() - t0, had_work);
@@ -2673,7 +2689,7 @@ mfws_flush_for(const uint32_t *handles, unsigned n)
    for (int k = 0; k < NSUB; k++)
       had_work = had_work || g_slots[k].pending;
    wait_all_locked();
-   rx_sync_locked(handles, n, true);
+   rx_sync_locked(handles, n, false);
    pthread_mutex_unlock(&g_lock);
    mf_perf_record_flush((uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0)),
                         mf_perf_now_ns() - t0, had_work);
