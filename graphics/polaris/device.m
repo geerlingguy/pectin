@@ -136,6 +136,7 @@ enum {
     PM4_DISPATCH_DIRECT = 0x15,
     PM4_SURFACE_SYNC = 0x43,
     PM4_EVENT_WRITE = 0x46,
+    PM4_EVENT_WRITE_EOP = 0x47,
     PM4_SET_SH_REG = 0x76,
     PM4_SET_SH_REG_START = 0x2c00,
     mmCOMPUTE_START_X = 0x2e04,
@@ -514,6 +515,56 @@ static void print_prof(void) {
                 gProf[i].total * 1e3, 100 * gProf[i].total / (all > 0 ? all : 1), (unsigned long long)gProf[i].count,
                 gProf[i].total / gProf[i].count * 1e6, gProf[i].max * 1e6, gProf[i].name);
 }
+/* PECTIN_POLARIS_PROFILE=gpu: GPU timestamps (EVENT_WRITE_EOP, BOTTOM_OF_PIPE_TS, 64-bit GPU
+ * clock) after every dispatch of a batch, so a kernel's time is measured inside the batch it
+ * normally runs in, without a submission per operation. The clock is the 27 MHz reference. */
+enum { kTsMax = 512, kTsHz = 27000000 };
+static int gTsMode = -1;
+static struct {
+    uint32_t n;
+    uint64_t at;               /* VRAM offset of the batch's timestamp slots */
+    const char *name[kTsMax];  /* name of dispatch i of the batch */
+} gTs;
+static const char *gTsNext;    /* set by record_op before a dispatch */
+static int ts_mode(void) {
+    if (gTsMode < 0) {
+        const char *e = getenv("PECTIN_POLARIS_PROFILE");
+        gTsMode = e && !strcmp(e, "gpu");
+    }
+    return gTsMode;
+}
+static void ts_emit(uint64_t mc) {
+    ib_emit(pm4_type3(PM4_EVENT_WRITE_EOP, 4));
+    ib_emit(0x28u | 5u << 8);                    /* BOTTOM_OF_PIPE_TS, EVENT_INDEX 5 */
+    ib_emit((uint32_t)mc);
+    ib_emit(((uint32_t)(mc >> 32) & 0xffff) | 3u << 29); /* DATA_SEL 3: 64-bit GPU clock */
+    ib_emit(0);
+    ib_emit(0);
+}
+static void gpu_ts_after_dispatch(void) {
+    if (!ts_mode() || gTs.n + 1 >= kTsMax) return;
+    if (!gTs.n) {
+        /* slot 0: the batch's start (after the first dispatch was queued: CP is idle before it) */
+        gTs.at = gPol.priv + kArenaOffset + kArenaBytes - kTsMax * 8u;
+    }
+    gTs.name[gTs.n] = gTsNext ? gTsNext : "(dispatch)";
+    ts_emit(vram_mc(gTs.at + 8u * (gTs.n + 1)));
+    gTs.n++;
+}
+static void ts_batch_start(void) {
+    if (!ts_mode()) return;
+    gTs.n = 0;
+    gTs.at = gPol.priv + kArenaOffset + kArenaBytes - kTsMax * 8u;
+    ts_emit(vram_mc(gTs.at));
+}
+static void ts_batch_done(void) {
+    if (!ts_mode() || !gTs.n) return;
+    uint64_t t[kTsMax];
+    vram_read_any(t, gTs.at, 8u * (gTs.n + 1));
+    for (uint32_t i = 0; i < gTs.n; ++i)
+        if (t[i + 1] >= t[i]) prof_add(gTs.name[i], (double)(t[i + 1] - t[i]) / kTsHz);
+    gTs.n = 0;
+}
 static int batch_flush(void) {
     int ok = 1;
     if (gBatch.n) {
@@ -522,6 +573,8 @@ static int batch_flush(void) {
         const double t0 = now_s();
         ok = gpu_submit_and_wait(gBatch.dw, gBatch.n);
         gStats.gpu += now_s() - t0;
+        if (ok) ts_batch_done();
+        gTs.n = 0;
         gStats.submits++;
         gStats.dispatches += gBatch.dispatches;
     }
@@ -532,7 +585,7 @@ static int batch_flush(void) {
 /* Room for one dispatch with arenaBytes of tables and data (each piece
  * rounded to 256 bytes). */
 static int batch_reserve(uint64_t arenaBytes) {
-    if (gBatch.n + 64 <= kIbBytes / 4 && gBatch.arena + arenaBytes <= kArenaBytes) return 1;
+    if (gBatch.n + 64 <= kIbBytes / 4 && gBatch.arena + arenaBytes <= kArenaBytes - (ts_mode() ? kTsMax * 8u : 0u)) return 1;
     return batch_flush();
 }
 /* Places data in the arena; returns its MC address. */
@@ -558,16 +611,19 @@ typedef struct {
  * size). */
 static uint64_t batch_dispatch(uint64_t codeOffset, const struct paco_header *h, const PolarisBinding table[PACO_TABLE_SLOTS],
                            const uint32_t groups[3], const uint32_t partial[3]) {
+    /* only the slots the kernel declares (up to the highest): every byte goes through the BAR */
+    const uint32_t slots = h->buffer_mask ? 32u - (uint32_t)__builtin_clz(h->buffer_mask) : PACO_TABLE_SLOTS;
     uint32_t entries[PACO_TABLE_SLOTS * 4];
-    for (uint32_t s = 0; s < PACO_TABLE_SLOTS; ++s) {
+    for (uint32_t s = 0; s < slots; ++s) {
         entries[4 * s] = (uint32_t)table[s].addr;
         entries[4 * s + 1] = (uint32_t)(table[s].addr >> 32);
         entries[4 * s + 2] = table[s].size;
         entries[4 * s + 3] = 0;
     }
-    const uint64_t tableMc = arena_put(entries, sizeof entries);
+    const uint64_t tableMc = arena_put(entries, slots * 16u);
     vram_barrier();
     const int first = !gBatch.dispatches;
+    if (first) ts_batch_start();
     if (gBatch.dispatches++) {
         /* the previous dispatch finishes before this one starts (Metal's
          * serial dispatch type): EVENT_WRITE CS_PARTIAL_FLUSH */
@@ -600,6 +656,7 @@ static uint64_t batch_dispatch(uint64_t codeOffset, const struct paco_header *h,
     ib_emit(groups[2]);
     /* COMPUTE_SHADER_EN, PARTIAL_TG_EN, FORCE_START_AT_000 */
     ib_emit(1u << 0 | (partial[0] | partial[1] | partial[2] ? 1u << 1 : 0) | 1u << 2);
+    gpu_ts_after_dispatch();
     return tableMc;
 }
 
@@ -617,6 +674,7 @@ static int batch_copy(uint64_t dst, uint64_t dstEnd, uint64_t src, uint64_t srcE
     table[1] = (PolarisBinding){vram_mc(sw), (uint32_t)(srcEnd - sw)};
     table[2] = (PolarisBinding){arena_put(params, sizeof params), sizeof params};
     const uint32_t groups[3] = {(threadsPerRow + local - 1) / local, 1, 1};
+    gTsNext = "(blit copy)";
     batch_dispatch(gPol.copy.codeOffset, &gPol.copy.h, table, groups, kFull);
     return 1;
 }
@@ -1250,6 +1308,7 @@ static int record_dispatch(const PolarisOp *op) {
         }
     }
     const uint32_t *partial = d->partial[0] | d->partial[1] | d->partial[2] ? d->partial : kNone;
+    gTsNext = d->pso->_name;
     ((struct PolarisDispatch *)d)->tableMc = batch_dispatch(d->variant->codeOffset, &d->variant->h, table, d->groups, partial);
     return 1;
 }
@@ -1427,6 +1486,7 @@ static int record_op(const PolarisOp *op) {
         table[0] = (PolarisBinding){vram_mc(word), (uint32_t)(op->dst->_allocLength - (word - op->dst->_offset))};
         table[1] = (PolarisBinding){arena_put(params, sizeof params), sizeof params};
         const uint32_t groups[3] = {(uint32_t)((threads + local - 1) / local), 1, 1};
+        gTsNext = "(blit fill)";
         batch_dispatch(gPol.fill.codeOffset, &gPol.fill.h, table, groups, kFull);
     } else if (!batch_copy(op->dst->_offset + op->dstOffset, op->dst->_offset + op->dst->_allocLength,
                            op->src->_offset + op->srcOffset, op->src->_offset + op->src->_allocLength, op->length)) {
@@ -1785,8 +1845,8 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
     const int watchOps = gWatchCount > 0 && getenv("PECTIN_POLARIS_WATCH_OPS");
     static int profile = -1;
     if (profile < 0) {
-        profile = getenv("PECTIN_POLARIS_PROFILE") != NULL;
-        if (profile) atexit(print_prof);
+        profile = getenv("PECTIN_POLARIS_PROFILE") != NULL && !ts_mode();
+        if (profile || ts_mode()) atexit(print_prof);
     }
     for (uint32_t i = 0; i < _opCount && ok; ++i) {
         ok = record_op(&_ops[i]);
