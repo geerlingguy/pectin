@@ -126,6 +126,7 @@ airgrep)
     grep -nE "alloca|llvm\.mem(cpy|set|move)|load <64|store <64|phi <64|load %\"struct.metal::simdgroup|store %\"struct.metal::simdgroup|select .*<64|insertelement <64|shufflevector <64" $f | head -60 | cut -c1-260
     ;;
 dump)
+    [ -n "$2" ] && model=$2
     PECTIN_POLARIS_TRACE=1 PECTIN_POLARIS_DUMP=$1 ./build/bin/llama-bench -m $model -ngl 99 -lm none -p 128 -n 0 -r 1 > /tmp/round-dump.log 2>&1
     grep -a "compiled .*$1" /tmp/round-dump.log | sort -u | cut -c1-250
     grep -a "\] DUMP" /tmp/round-dump.log | head -4
