@@ -307,6 +307,80 @@ build_cs(uint64_t key, int dst_fmt)
    return s;
 }
 
+/* MFWSP_FMT_V3D: textures and the destination are V3D memory, named by V3D virtual address and size in the
+ * header (va[3], size[3]); each access finds its page through the V3D's page table and goes to Pi RAM over
+ * PCIe through the AGP aperture. Out-of-range or unmapped accesses read 0 and don't write. */
+static nir_def *
+v3d_addr(nir_builder *b, int slot, nir_def *off, unsigned bytes, nir_def **ok)
+{
+   const int i = slot == MFWSP_SLOT_DST ? 2 : slot - MFWSP_SLOT_TEX0;
+   nir_def *va = ubo_load(b, 1, MFWSP_SLOT_DRAW, nir_imm_int(b, (int)offsetof(struct mfwsp_header, va) + 4 * i));
+   nir_def *size = ubo_load(b, 1, MFWSP_SLOT_DRAW, nir_imm_int(b, (int)offsetof(struct mfwsp_header, size) + 4 * i));
+   nir_def *a = nir_iadd(b, va, off);
+   nir_def *pte = nir_load_global(b, 1, 32, nir_iadd(b, nir_imm_int64(b, (int64_t)((1ull << 36) | MFWSP_V3D_PT_PHYS)),
+                                                     nir_u2u64(b, nir_ishl_imm(b, nir_ushr_imm(b, a, 12), 2))),
+                                  .align_mul = 4, .access = ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE);
+   nir_def *frame = nir_iand_imm(b, pte, 0x0fffffff);
+   *ok = nir_iand(b, nir_iand(b, nir_ine_imm(b, frame, 0), nir_ult_imm(b, frame, (16ull << 30) >> 12)),
+                  nir_ult(b, nir_iadd_imm(b, off, bytes - 1), size));
+   return nir_ior(b, nir_imm_int64(b, (int64_t)(1ull << 36)),
+                  nir_ior(b, nir_ishl_imm(b, nir_u2u64(b, frame), 12), nir_u2u64(b, nir_iand_imm(b, a, 4095))));
+}
+
+static nir_def *
+v3d_load(nir_builder *b, int slot, nir_def *off, unsigned ncomp, unsigned align)
+{
+   nir_def *ok, *addr = v3d_addr(b, slot, off, ncomp * 4, &ok);
+   nir_def *zero = nir_imm_zero(b, ncomp, 32);
+   nir_push_if(b, ok);
+   nir_def *v = nir_load_global(b, ncomp, 32, addr, .align_mul = align);
+   nir_pop_if(b, NULL);
+   return nir_if_phi(b, v, zero);
+}
+
+static bool
+lower_v3d_instr(nir_builder *b, nir_instr *instr, void *data)
+{
+   (void)data;
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+   const bool st = in->intrinsic == nir_intrinsic_store_ssbo;
+   if (in->intrinsic != nir_intrinsic_load_ubo && in->intrinsic != nir_intrinsic_load_ssbo && !st)
+      return false;
+   nir_src *idx = &in->src[st ? 1 : 0];
+   if (!nir_src_is_const(*idx))
+      return false;
+   const int slot = (int)nir_src_as_uint(*idx);
+   if (slot != MFWSP_SLOT_TEX0 && slot != MFWSP_SLOT_TEX1 && slot != MFWSP_SLOT_DST)
+      return false;
+   b->cursor = nir_before_instr(instr);
+   nir_def *off = in->src[st ? 2 : 1].ssa;
+   if (st) {
+      /* destination stores are naturally aligned (4 or 8 bytes), so never cross a page */
+      nir_def *v = in->src[0].ssa;
+      nir_def *ok, *addr = v3d_addr(b, slot, off, v->num_components * 4, &ok);
+      nir_push_if(b, ok);
+      nir_store_global(b, v, addr, .align_mul = v->num_components * 4, .write_mask = nir_component_mask(v->num_components));
+      nir_pop_if(b, NULL);
+      nir_instr_remove(instr);
+      return true;
+   }
+   const unsigned n = in->def.num_components;
+   nir_def *r;
+   if (in->intrinsic == nir_intrinsic_load_ssbo) {
+      r = v3d_load(b, slot, off, n, n * 4); /* the destination: naturally aligned */
+   } else {
+      /* texture loads are only 4-byte aligned and may straddle a page: one translated dword each */
+      nir_def *c[4];
+      for (unsigned i = 0; i < n; i++)
+         c[i] = v3d_load(b, slot, nir_iadd_imm(b, off, 4 * i), 1, 4);
+      r = nir_vec(b, c, n);
+   }
+   nir_def_replace(&in->def, r);
+   return true;
+}
+
 /* MFWSP_KEY_V3D_PROBE: thread i copies 16 bytes at V3D virtual address va + 16 i to dst + 16 i, finding
  * the physical page through the V3D's own page table (a flat table of 4 KiB entries in Pi RAM) and reading
  * Pi RAM over PCIe through the AGP aperture. Unmapped pages (or frames past 16 GiB) read as 0xdead0000 | page
@@ -358,6 +432,8 @@ mfwsp_compile(uint64_t key, int dst_fmt, bool print_nir, bool disasm, struct pac
       return paco_compile_nir(build_v3d_probe(), local, 1u << MFWSP_SLOT_DRAW | 1u << MFWSP_SLOT_DST, print_nir,
                               disasm, out, err, errlen);
    }
+   const bool v3d = (dst_fmt & MFWSP_FMT_V3D) != 0;
+   dst_fmt &= ~MFWSP_FMT_V3D;
    if (!supported(key, dst_fmt, err, errlen))
       return false;
    if (!paco_nir_options()) {
@@ -365,10 +441,15 @@ mfwsp_compile(uint64_t key, int dst_fmt, bool print_nir, bool disasm, struct pac
       return false;
    }
    nir_shader *s = build_cs(key, dst_fmt);
+   if (v3d) {
+      nir_shader_instructions_pass(s, lower_v3d_instr, nir_metadata_none, NULL);
+      s->info.name = ralloc_asprintf(s, "%s_v3d", s->info.name);
+   }
    nir_validate_shader(s, "mfws_polaris");
    static const unsigned local[3] = { MFWSP_LOCAL, 1, 1 };
-   const uint32_t used = 1u << MFWSP_SLOT_DRAW | 1u << MFWSP_SLOT_PARAMS | 1u << MFWSP_SLOT_TEX0 |
-                         1u << MFWSP_SLOT_TEX1 | 1u << MFWSP_SLOT_DST;
+   const uint32_t used = v3d ? 1u << MFWSP_SLOT_DRAW | 1u << MFWSP_SLOT_PARAMS
+                             : 1u << MFWSP_SLOT_DRAW | 1u << MFWSP_SLOT_PARAMS | 1u << MFWSP_SLOT_TEX0 |
+                                  1u << MFWSP_SLOT_TEX1 | 1u << MFWSP_SLOT_DST;
    return paco_compile_nir(s, local, used, print_nir, disasm, out, err, errlen);
 }
 

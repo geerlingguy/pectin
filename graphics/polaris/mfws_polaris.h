@@ -44,8 +44,11 @@ struct mfwsp_header {
    int32_t ntri;
    int32_t dst_pitch;   /* bytes */
    int32_t write_mask;  /* Metal: R 8, G 4, B 2, A 1 (0 = all) */
-   int32_t pad[7];
+   uint32_t va[3];      /* MFWSP_FMT_V3D only: V3D virtual addresses of texture 0, texture 1, destination */
+   uint32_t size[3];    /* and their sizes in bytes (accesses past them read 0 / are dropped) */
+   int32_t pad;
 };
+_Static_assert(sizeof(struct mfwsp_header) == 64, "mfwsp_header is 64 bytes");
 /* followed by 3 * ntri vertices: x, y (pixels), u0, v0, u1, v1, r, g, b, a (mfws's VERTEX_STRIDE) */
 enum { MFWSP_VERTEX_FLOATS = 10 };
 
@@ -62,6 +65,10 @@ mfwsp_key(unsigned op, unsigned in0, unsigned in1, unsigned fmt0, bool lin0, uns
                      : (blend == MFWS_BLEND_NONE && !xr) ? (unsigned)SB_HW : map[blend];
    return KEY(op, in0, in1, fmt0, lin0 ? 1 : 0, fmt1, lin1 ? 1 : 0, 0, xr ? 1 : 0, sb, texfn, 0, f16 ? 1 : 0, 0, 0);
 }
+
+/* OR'd into dst_fmt: textures and destination are V3D memory named in the header (va, size), read and written
+ * in place over PCIe through the V3D's page table (Pi 5), instead of buffers in slots 2-4. */
+#define MFWSP_FMT_V3D 0x100
 
 /* Not a pipeline key: a test kernel that reads V3D virtual memory over PCIe. Slot 0: uint64 bus address of
  * the V3D page table, uint64 bus address of Pi RAM's physical address 0 (OR'd with the physical address),

@@ -130,6 +130,22 @@ compile_mfws(bool print_nir, bool disasm)
       bad += k.h.scratch_bytes_per_wave != 0;
       paco_kernel_free(&k);
    }
+   for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i += 4) { /* in place in V3D memory */
+      const uint64_t key = mfwsp_key(cases[i].op, cases[i].in0, cases[i].in1, cases[i].fmt0, cases[i].lin0,
+                                     cases[i].fmt1, cases[i].lin1, cases[i].blend, cases[i].tf, cases[i].dst);
+      char err[512] = "", name[48];
+      struct paco_kernel k;
+      snprintf(name, sizeof name, "%s (v3d)", cases[i].name);
+      if (!mfwsp_compile(key, cases[i].dst | MFWSP_FMT_V3D, print_nir, disasm, &k, err, sizeof(err))) {
+         printf("%-24s 0x%016llx FAILED: %s\n", name, (unsigned long long)key, err);
+         bad++;
+         continue;
+      }
+      printf("%-24s 0x%016llx %5u dwords, %3u SGPRs, %3u VGPRs, scratch %u\n", name, (unsigned long long)key,
+             k.h.code_dw, k.h.num_sgprs, k.h.num_vgprs, k.h.scratch_bytes_per_wave);
+      bad += k.h.scratch_bytes_per_wave != 0;
+      paco_kernel_free(&k);
+   }
    char err[512] = "";
    struct paco_kernel k;
    if (!mfwsp_compile(MFWSP_KEY_V3D_PROBE, 0, print_nir, disasm, &k, err, sizeof(err))) {

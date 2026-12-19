@@ -8,6 +8,7 @@
  *   polaris-metal-test --system    (the device Metal itself lists)
  *   polaris-metal-test --system --compositor   (the RX 580 compositor's kernels against a CPU reference)
  *   polaris-metal-test ~/PectinPolaris.bundle --v3d-probe   (the RX 580 reads V3D memory through the V3D page table)
+ *   polaris-metal-test ~/PectinPolaris.bundle --replay[-v3d] DIR   (captured WindowServer draws; -v3d: in V3D memory)
  */
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
@@ -970,10 +971,31 @@ static int v3d_probe(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     return fails ? 1 : 0;
 }
 
-static int replay(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *dir) {
+static void cache_clean(const void *p, size_t n) { /* EL0 dc civac: the CPU's cache to and from RAM */
+    for (uintptr_t a = (uintptr_t)p & ~(uintptr_t)63; a < (uintptr_t)p + n; a += 64)
+        __asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+/* --replay-v3d: textures and destination live in V3D (PectinMetal) buffers in Pi RAM, the way WindowServer's
+ * surfaces do, and the RX 580 reads and writes them in place (MFWSP_FMT_V3D). */
+static id<MTLBuffer> v3d_buffer(id<MTLDevice> v3d, const void *bytes, size_t n) {
+    id<MTLBuffer> b = bytes ? [v3d newBufferWithBytes:bytes length:n options:MTLResourceStorageModeShared]
+                            : [v3d newBufferWithLength:n options:MTLResourceStorageModeShared];
+    if (!b || !b.contents || ![(id)b gpuAddress] || [(id)b gpuAddress] >= (1ull << 32)) return nil;
+    cache_clean(b.contents, n);
+    return b;
+}
+
+static int replay(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *dir, bool inV3D) {
     SEL sel = @selector(newPectinCompositorPipelineWithKey:format:error:);
     if (![dev respondsToSelector:sel]) {
         fprintf(stderr, "this PectinPolaris has no compositor kernels\n");
+        return 1;
+    }
+    id<MTLDevice> v3d = inV3D ? MTLCreateSystemDefaultDevice() : nil;
+    if (inV3D && (!v3d || v3d == dev)) {
+        fprintf(stderr, "no V3D device\n");
         return 1;
     }
     NSArray<NSString *> *names = [[[NSFileManager defaultManager] contentsOfDirectoryAtPath:@(dir) error:nil]
@@ -1020,7 +1042,7 @@ static int replay(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *dir) {
             k->key = key;
             k->dst = h.dst_fmt;
             NSError *err = nil;
-            id pso = ((id (*)(id, SEL, uint64_t, int, NSError **))objc_msgSend)(dev, sel, key, h.dst_fmt, &err);
+            id pso = ((id (*)(id, SEL, uint64_t, int, NSError **))objc_msgSend)(dev, sel, key, h.dst_fmt | (inV3D ? MFWSP_FMT_V3D : 0), &err);
             if (pso) [keep addObject:pso];
             k->pso = pso;
             if (!k->pso) snprintf(k->err, sizeof k->err, "%s", err.localizedDescription.UTF8String);
@@ -1058,10 +1080,22 @@ static int replay(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *dir) {
         memset(par.contents, 0, 3 * 1024);
         memcpy(par.contents, params, h.param_bytes < 3 * 1024 ? h.param_bytes : 3 * 1024);
         id<MTLBuffer> tb[2];
-        for (int t = 0; t < 2; t++)
-            tb[t] = tex[t] ? [dev newBufferWithBytes:tex[t] length:h.tex[t].bytes options:MTLResourceStorageModeShared]
-                           : [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> dst = [dev newBufferWithBytes:before length:rectBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> dst;
+        if (inV3D) {
+            for (int t = 0; t < 2; t++) {
+                tb[t] = v3d_buffer(v3d, tex[t], tex[t] ? h.tex[t].bytes : 256);
+                hd->va[t] = tb[t] ? (uint32_t)[(id)tb[t] gpuAddress] : 0;
+                hd->size[t] = tex[t] ? (uint32_t)h.tex[t].bytes : 256;
+            }
+            dst = v3d_buffer(v3d, before, rectBytes);
+            hd->va[2] = dst ? (uint32_t)[(id)dst gpuAddress] : 0;
+            hd->size[2] = (uint32_t)rectBytes;
+        } else {
+            for (int t = 0; t < 2; t++)
+                tb[t] = tex[t] ? [dev newBufferWithBytes:tex[t] length:h.tex[t].bytes options:MTLResourceStorageModeShared]
+                               : [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+            dst = [dev newBufferWithBytes:before length:rectBytes options:MTLResourceStorageModeShared];
+        }
         if (!par || !tb[0] || !tb[1] || !dst) { failedDraws++; continue; } /* out of VRAM */
         BOOL okRun = YES;
         double ms = 0;
@@ -1074,14 +1108,17 @@ static int replay(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *dir) {
                 [e setComputePipelineState:pso];
                 [e setBuffer:rec offset:0 atIndex:MFWSP_SLOT_DRAW];
                 [e setBuffer:par offset:0 atIndex:MFWSP_SLOT_PARAMS];
-                [e setBuffer:tex0 offset:0 atIndex:MFWSP_SLOT_TEX0];
-                [e setBuffer:tex1 offset:0 atIndex:MFWSP_SLOT_TEX1];
-                [e setBuffer:dst offset:0 atIndex:MFWSP_SLOT_DST];
+                if (!inV3D) { /* V3D buffers are named in the header instead */
+                    [e setBuffer:tex0 offset:0 atIndex:MFWSP_SLOT_TEX0];
+                    [e setBuffer:tex1 offset:0 atIndex:MFWSP_SLOT_TEX1];
+                    [e setBuffer:dst offset:0 atIndex:MFWSP_SLOT_DST];
+                }
                 [e dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(MFWSP_LOCAL, 1, 1)];
             });
             ms = (now_s() - t0) * 1e3;
         }
         if (!okRun) { failedDraws++; continue; }
+        if (inV3D) cache_clean(dst.contents, rectBytes); /* drop stale lines: the RX wrote RAM behind the CPU */
         ran++;
         k->gpuMs += ms;
         const uint8_t *got = dst.contents;
@@ -1119,7 +1156,7 @@ static int replay(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *dir) {
         allPx += (uint64_t)rw * rh;
         allBad += bad;
     }
-    printf("\n===== Replay of captured WindowServer draws =====\n");
+    printf("\n===== Replay of captured WindowServer draws%s =====\n", inV3D ? " (RX 580 reading and writing V3D memory in place)" : "");
     printf("%u files, %u run on the RX 580, %u skipped (kernel can't do them yet), %u failed to run\n", files, ran,
            skipped, failedDraws);
     printf("%-18s %-4s %6s %6s %10s %8s %8s %8s  %s\n", "key", "dst", "draws", "bad", "pixels", "bad px", "worst",
@@ -1201,7 +1238,9 @@ int main(int argc, char **argv) {
         for (int i = 1; i < argc; ++i)
             if (!strcmp(argv[i], "--v3d-probe")) return v3d_probe(dev, q);
         for (int i = 1; i + 1 < argc; ++i)
-            if (!strcmp(argv[i], "--replay")) return replay(dev, q, argv[i + 1]);
+            if (!strcmp(argv[i], "--replay")) return replay(dev, q, argv[i + 1], false);
+        for (int i = 1; i + 1 < argc; ++i)
+            if (!strcmp(argv[i], "--replay-v3d")) return replay(dev, q, argv[i + 1], true);
         for (int i = 1; i + 1 < argc; ++i)
             if (!strcmp(argv[i], "--vram-find")) return vram_find(dev, q, argv[i + 1]);
 
