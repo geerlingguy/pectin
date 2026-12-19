@@ -1267,7 +1267,7 @@ void usage() {
             "       pectin-amdgpu client-run FILE.paco [--check fill-buffer]   (no sudo; after gfx-init)\n"
             "       pectin-amdgpu host-test [STEPS]   (no sudo; GPU access to host memory, step by step)\n"
             "       sudo pectin-amdgpu clocks [--sclk MHZ] [--mclk MHZ] [--fan PCT]   (show clocks/temp/fan, or set)\n"
-            "       sudo pectin-amdgpu pcie   (the card's side of the PCIe link: speed and width)\n"
+            "       sudo pectin-amdgpu pcie [--gen N]   (the card's side of the PCIe link; --gen: retrain at Gen N)\n"
             "       pectin-amdgpu --rom FILE info\n"
             "options:\n"
             "  --connector N   connector index from 'info' (default: first with a monitor, else 0)\n"
@@ -1306,6 +1306,7 @@ int main(int argc, char **argv) {
     int connectorIndex = -1;
     bool hdmi = false, left = false;
     uint32_t sclkMHz = 0, mclkMHz = 0;
+    int pcieGen = 0;
     int fanPct = -1;
     bool noPm = false, mclkHigh = false;
     uint32_t powerLimitW = 0, sclkMaxMHz = 0;
@@ -1321,6 +1322,7 @@ int main(int argc, char **argv) {
         else if (a == "--direct") directLoad = true;
         else if (a == "--check" && i + 1 < argc) check = argv[++i];
         else if (a == "--left") left = true;
+        else if (a == "--gen" && i + 1 < argc) pcieGen = atoi(argv[++i]);
         else if (a == "--sclk" && i + 1 < argc) sclkMHz = uint32_t(strtoul(argv[++i], nullptr, 10));
         else if (a == "--mclk" && i + 1 < argc) mclkMHz = uint32_t(strtoul(argv[++i], nullptr, 10));
         else if (a == "--no-pm") noPm = true;
@@ -1369,18 +1371,49 @@ int main(int argc, char **argv) {
     if (cmd == "pcie") {
         /* The card's side of the PCIe link, through the BIF's indirect port
          * registers (vi.c vi_pcie_rreg: mmPCIE_INDEX 0xe, mmPCIE_DATA 0xf;
-         * bif_5_0 ixPCIE_LC_LINK_WIDTH_CNTL / ixPCIE_LC_SPEED_CNTL). Read only. */
+         * bif_5_0 ixPCIE_LC_LINK_WIDTH_CNTL 0x100100a2, ixPCIE_LC_SPEED_CNTL
+         * 0x100100a4, fields from bif_5_0_sh_mask.h).
+         * --gen N: ask the card to retrain the link at Gen N (1-3): target
+         * speed override (LC_TARGET_LINK_SPEED_OVERRIDE, 0 = Gen 1), software
+         * speed change allowed, then LC_INITIATE_LINK_SPEED_CHANGE, which the
+         * hardware clears when the change is done. If the other side or the
+         * cable can't hold the speed, the link falls back to the old one
+         * (LC_SPEED_CHANGE_ATTEMPT_FAILED). Found Dec 19 on the RX 580 behind
+         * the DEG-I dock: the link had trained at Gen 3 (the root port says
+         * so), but the card's override held it at Gen 1 (~160 MB/s DMA). */
         auto port = [&](uint32_t reg) {
             dev.wr(0xe, reg);
             (void)dev.rd(0xe);
             return dev.rd(0xf);
         };
-        const uint32_t width = port(0x100100a2), speed = port(0x100100a4);
-        static const char *const kWidth[8] = {"x0", "x1", "x2", "x4", "x8", "x12", "x16", "?"};
+        auto port_wr = [&](uint32_t reg, uint32_t v) {
+            dev.wr(0xe, reg);
+            (void)dev.rd(0xe);
+            dev.wr(0xf, v);
+            (void)dev.rd(0xf);
+        };
+        constexpr uint32_t kSpeed = 0x100100a4, kWidth = 0x100100a2;
+        auto show = [&](const char *when) {
+            const uint32_t width = port(kWidth), speed = port(kSpeed);
+            static const char *const kWidthName[8] = {"x0", "x1", "x2", "x4", "x8", "x12", "x16", "?"};
+            printf("%s: PCIE_LC_SPEED_CNTL 0x%08x: current Gen%u, override %s Gen%u, advertised Gen%u, "
+                   "other side supports Gen3 %u, last change failed %u, change pending %u; width %s\n",
+                   when, speed, ((speed >> 13) & 3u) + 1u, speed & 0x4u ? "on" : "off", ((speed >> 3) & 3u) + 1u,
+                   ((speed >> 24) & 3u) + 1u, (speed >> 21) & 1u, (speed >> 12) & 1u, (speed >> 9) & 1u,
+                   kWidthName[(width >> 4) & 7u]);
+            return speed;
+        };
         printf("\n===== Results =====\n");
-        printf("PCIE_LC_SPEED_CNTL 0x%08x: current Gen%u, gen2 strap %u, gen3 strap %u, speed change failed %u\n", speed,
-               ((speed >> 13) & 3u) + 1u, speed & 1u, (speed >> 1) & 1u, (speed >> 11) & 1u);
-        printf("PCIE_LC_LINK_WIDTH_CNTL 0x%08x: width %s\n", width, kWidth[(width >> 4) & 7u]);
+        uint32_t speed = show("before");
+        if (pcieGen >= 1 && pcieGen <= 3) {
+            speed = (speed & ~(0x18u | 0x40u | 0x200u | 0x1000u)) | 0x4u | 0x20u | uint32_t(pcieGen - 1) << 3;
+            port_wr(kSpeed, speed);
+            port_wr(kSpeed, speed | 0x200u);
+            int ms = 0;
+            for (; ms < 1000 && (port(kSpeed) & 0x200u); ++ms) usleep(1000);
+            printf("speed change to Gen%d %s after %d ms\n", pcieGen, ms < 1000 ? "finished" : "still pending", ms);
+            show("after");
+        }
         atom::destroy(ctx);
         return 0;
     }
