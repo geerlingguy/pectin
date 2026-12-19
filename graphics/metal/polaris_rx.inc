@@ -31,7 +31,7 @@ extern int mfws_rx_logf(const char *fmt, ...);
 #define RX_KEY_COPY_OUT (~2ull)
 
 enum {
-    RX_REC_BYTES = 4 << 20, RX_SLOTS = 512, RX_SURFS = 96, RX_KEEP = 1024, RX_INPLACE = 64, RX_BATCH = 256,
+    RX_REC_BYTES = 4 << 20, RX_SLOTS = 512, RX_SURFS = 384, RX_KEEP = 1024, RX_INPLACE = 64, RX_BATCH = 256,
     RX_PRIVATE = 2 << 4 /* MTLResourceStorageModePrivate */
 };
 #define RX_VRAM_BUDGET (1536ull << 20)
@@ -613,6 +613,7 @@ typedef struct {
     const struct mfrp_draw *dr;
     const uint8_t *buf[2][16];           /* CPU address of each bound buffer's binding (vertex, fragment) */
     uint32_t bufBytes[2][16];            /* and its bytes from there */
+    uint32_t bufHandle[2][16], bufVa[2][16]; /* a V3D buffer's BO and V3D address of the binding (0: setBytes:) */
     const uint8_t *index;                /* CPU address of the first index */
     uint32_t dstHandle, dstVa, dstPitch, dstRows, dstFmt;
     uint64_t dstGen;
@@ -723,6 +724,10 @@ static int rx_air_key(const RxAirRec *a, const RxAirPipe *p, struct airp_key *k)
         k->tex_kind[t] = tx->kind;
         if (!rx_air_tex_copy(a, t)) k->in_place |= 1u << (AIRP_SLOT_TEX0 + t);
     }
+    /* the vertex function's V3D buffers are read in place (only what it reads crosses PCIe), unless the fragment
+     * function uses the same slot (the header has one address per slot) */
+    for (unsigned i = 0; i < 16; i++)
+        if ((p->info.vs_buffers & (1u << i)) && !(p->info.fs_buffers & (1u << i)) && a->bufVa[0][i]) k->in_place |= 1u << i;
     for (unsigned s = 0; s < 16; s++) {
         const struct mfcs_sampler *m = &a->st->fs.samplers[s];
         if (!(p->info.fs_samplers & (1u << s))) continue;
@@ -840,6 +845,12 @@ static int rx_air(const RxAirRec *a, int op) {
             off[s][i] = len[s][i] = src[s][i] = 0;
             const uint32_t mask = s ? p->info.fs_buffers : p->info.vs_buffers;
             if (!(mask & (1u << i))) continue;
+            if (!s && (k.in_place & (1u << i))) {
+                h.va[i] = a->bufVa[0][i];
+                h.size[i] = a->bufBytes[0][i];
+                rx_inplace_add(a->bufHandle[0][i]);
+                continue;
+            }
             if (!a->buf[s][i]) return 0;   /* a buffer the function reads is not bound */
             uint32_t n = a->bufBytes[s][i], from = 0;
             const uint32_t air = s ? p->info.fs_buffer_size[i] : p->info.vs_buffer_size[i];

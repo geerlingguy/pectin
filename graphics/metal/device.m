@@ -12741,7 +12741,8 @@ static BOOL rv_ws_air_rx(PectinV3DRenderCommandEncoder *e, RvWsAir *w, PectinV3D
                          const struct mfcs_texture *mt, const struct mfrp_draw_state *st, const struct mfrp_draw *dr,
                          id ibObj, NSUInteger ibo) {
     const uint32_t pf = (uint32_t)dst->_pixelFormat;
-    if ((pf != 115 && pf != 80 && pf != 70) || !mt->handle || !mt->va || dst->_parentBuf) return NO;
+    /* the desktop's half-float surfaces only: those are what the card composites (round AIR-3) */
+    if (pf != 115 || !mt->handle || !mt->va || dst->_parentBuf) return NO;
     RxAirRec a;
     memset(&a, 0, sizeof(a));
     a.slot = &w->rx;
@@ -12760,6 +12761,8 @@ static BOOL rv_ws_air_rx(PectinV3DRenderCommandEncoder *e, RvWsAir *w, PectinV3D
             if (!base) return NO;
             a.buf[s][i] = base + (s ? e->_foffs[i] : e->_voffs[i]);
             a.bufBytes[s][i] = b->size;
+            a.bufHandle[s][i] = b->handle;
+            a.bufVa[s][i] = b->va + b->offset;
         }
     }
     if (dr->indexed) {
@@ -12779,9 +12782,10 @@ static BOOL rv_ws_air_rx(PectinV3DRenderCommandEncoder *e, RvWsAir *w, PectinV3D
     }
     if (r[2] <= r[0] || r[3] <= r[1]) return NO;
     memcpy(a.box, r, sizeof(r));
-    uint32_t sync[MFCS_MAX_TEXTURES + 1];
+    uint32_t sync[MFCS_MAX_TEXTURES + 16 + 1];
     unsigned ns = 0;
     sync[ns++] = mt->handle;
+    for (int i = 0; i < 16; ++i) if (a.bufHandle[0][i]) sync[ns++] = a.bufHandle[0][i];   /* read in place */
     for (int t = 0; t < MFCS_MAX_TEXTURES; ++t) {
         const struct mfcs_texture *tx = &st->fs.textures[t];
         if (!tx->handle) continue;
