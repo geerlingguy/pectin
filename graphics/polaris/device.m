@@ -361,6 +361,61 @@ static void vram_read_parallel(void *dst, uint64_t offset, uint64_t n) {
 /* n a multiple of 8, offset 8-byte aligned */
 static void vram_write(uint64_t offset, const void *src, uint64_t n) { vram_write_any(offset, src, n); }
 
+/* --- host memory (selector 6 HOSTALLOC): contiguous Pi RAM the GPU reaches
+ * through its GART. Uploads and readbacks go through it with one GPU copy
+ * each, instead of CPU accesses across PCIe (~100 MB/s). The mapping is
+ * write-combined (uncached), or with PECTIN_POLARIS_HOST_CACHED=1 cacheable
+ * with cache maintenance around GPU use. --- */
+static struct {
+    volatile uint8_t *cpu; /* NULL: no host memory (an older kernel, or it failed its check) */
+    uint64_t mc, bytes, index, minBytes;
+    int cached;
+} gHost;
+static inline void cache_lines(const volatile uint8_t *p, uint64_t n, int invalidate) {
+    const uintptr_t end = (uintptr_t)p + n;
+    for (uintptr_t a = (uintptr_t)p & ~63ull; a < end; a += 64) {
+        if (invalidate)
+            __asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
+        else
+            __asm__ volatile("dc cvac, %0" ::"r"(a) : "memory");
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+static void host_write(uint64_t offset, const void *src, uint64_t n) {
+    volatile uint8_t *d = gHost.cpu + offset;
+    if (gHost.cached) {
+        memcpy((void *)d, src, n);
+        cache_lines(d, n, 0);
+        return;
+    }
+    const uint8_t *b = (const uint8_t *)src;
+    uint64_t i = 0;
+    for (; i + 64 <= n; i += 64) bar_put64(d + i, b + i);
+    for (; i + 8 <= n; i += 8) bar_put8(d + i, b + i);
+    if (n & 7) {
+        uint64_t last = 0;
+        memcpy(&last, b + i, n & 7);
+        *(volatile uint64_t *)(d + i) = last;
+    }
+    vram_barrier();
+}
+static void host_read(void *dst, uint64_t offset, uint64_t n) {
+    const volatile uint8_t *s = gHost.cpu + offset;
+    if (gHost.cached) {
+        cache_lines(s, n, 1);
+        memcpy(dst, (const void *)s, n);
+        return;
+    }
+    uint8_t *b = (uint8_t *)dst;
+    uint64_t i = 0;
+    for (; i + 64 <= n; i += 64) bar_get64(b + i, s + i);
+    for (; i + 8 <= n; i += 8) bar_get8(b + i, s + i);
+    if (n & 7) {
+        const uint64_t last = *(const volatile uint64_t *)(s + i);
+        memcpy(b + i, &last, n & 7);
+    }
+}
+
 /* --- VRAM: the kernel allocates (PectinPolarisAccelerator ALLOC/FREE), so
  * processes using the GPU at once get separate ranges; a process's blocks
  * are freed when it exits. --- */
@@ -482,8 +537,8 @@ static void ib_sh_regs(uint32_t reg, const uint32_t *v, uint32_t count) {
 static struct {
     double prepare, record, gpu, finish;
     uint64_t commits, submits, dispatches, uploaded, staged;
-    double hashT, readT;
-    uint64_t hashed, readBytes;
+    double hashT, readT, hostT;
+    uint64_t hashed, readBytes, hostUp, hostDown;
 } gStats;
 static void print_stats(void) {
     fprintf(stderr,
@@ -494,6 +549,8 @@ static void print_stats(void) {
             gStats.staged / 1048576.0, gStats.record * 1e3, gStats.gpu * 1e3, gStats.finish * 1e3);
     fprintf(stderr, "[PectinPolaris] hashing %.1f ms (%.1f MiB), readback reads %.1f ms (%.1f MiB)\n",
             gStats.hashT * 1e3, gStats.hashed / 1048576.0, gStats.readT * 1e3, gStats.readBytes / 1048576.0);
+    fprintf(stderr, "[PectinPolaris] host memory: %.1f MiB up, %.1f MiB down through it, CPU copies %.1f ms\n",
+            gStats.hostUp / 1048576.0, gStats.hostDown / 1048576.0, gStats.hostT * 1e3);
 }
 static double now_s(void) {
     struct timespec ts;
@@ -691,7 +748,8 @@ static uint64_t batch_dispatch(uint64_t codeOffset, const struct paco_header *h,
 /* Adds a GPU copy of length bytes from VRAM offset src to dst (any
  * alignment); dstEnd and srcEnd bound the buffers they are in. */
 static const char *gCopyTag; /* profile name of the copies being issued (staging), else by size */
-static int batch_copy(uint64_t dst, uint64_t dstEnd, uint64_t src, uint64_t srcEnd, uint64_t length) {
+/* The same between any GPU (MC) addresses: VRAM or host memory through the GART. */
+static int batch_copy_mc(uint64_t dst, uint64_t dstEnd, uint64_t src, uint64_t srcEnd, uint64_t length) {
     static const uint32_t kFull[3] = {0, 0, 0};
     if (!batch_reserve(arena_need(PACO_TABLE_SLOTS * PACO_TABLE_ENTRY_BYTES) + arena_need(32))) return 0;
     PolarisBinding table[PACO_TABLE_SLOTS];
@@ -699,8 +757,8 @@ static int batch_copy(uint64_t dst, uint64_t dstEnd, uint64_t src, uint64_t srcE
     const uint64_t dw = dst & ~3ull, sw = src & ~3ull;
     const uint32_t threadsPerRow = (uint32_t)(((dst & 3) + length + 3) / 4), local = gPol.copy.h.local[0];
     const uint32_t params[8] = {(uint32_t)(dst & 3), (uint32_t)(src & 3), (uint32_t)length, 1, 0, 0, threadsPerRow, 0};
-    table[0] = (PolarisBinding){vram_mc(dw), (uint32_t)(dstEnd - dw)};
-    table[1] = (PolarisBinding){vram_mc(sw), (uint32_t)(srcEnd - sw)};
+    table[0] = (PolarisBinding){dw, (uint32_t)(dstEnd - dw)};
+    table[1] = (PolarisBinding){sw, (uint32_t)(srcEnd - sw)};
     table[2] = (PolarisBinding){arena_put(params, sizeof params), sizeof params};
     const uint32_t groups[3] = {(threadsPerRow + local - 1) / local, 1, 1};
     if (!gCopyTag) {
@@ -711,6 +769,9 @@ static int batch_copy(uint64_t dst, uint64_t dstEnd, uint64_t src, uint64_t srcE
     }
     batch_dispatch(gPol.copy.codeOffset, &gPol.copy.h, table, groups, kFull);
     return 1;
+}
+static int batch_copy(uint64_t dst, uint64_t dstEnd, uint64_t src, uint64_t srcEnd, uint64_t length) {
+    return batch_copy_mc(vram_mc(dst), vram_mc(dstEnd), vram_mc(src), vram_mc(srcEnd), length);
 }
 
 /* PECTIN_POLARIS_WATCH=<VRAM byte offset>[:<bytes>] (debug): after every
@@ -735,6 +796,24 @@ static int stage_upload(uint64_t dst, const void *src, uint64_t n) {
     const uint64_t stage = gPol.priv + kStageOffset;
     watch_note_upload(dst, n);
     if (!batch_flush()) return 0;
+    if (gHost.cpu) {
+        for (uint64_t done = 0; done < n;) {
+            const uint64_t len = n - done < gHost.bytes ? n - done : gHost.bytes;
+            const double t0 = now_s();
+            host_write(0, (const uint8_t *)src + done, len);
+            gStats.hostT += now_s() - t0;
+            gCopyTag = "(host upload copy)";
+            const int ok = batch_copy_mc(vram_mc(dst + done), vram_mc(dst + done + ((len + 7) & ~7ull)), gHost.mc,
+                                         gHost.mc + gHost.bytes, len) &&
+                           batch_flush();
+            gCopyTag = NULL;
+            if (!ok) return 0;
+            done += len;
+        }
+        gStats.staged += n;
+        gStats.hostUp += n;
+        return 1;
+    }
     for (uint64_t done = 0; done < n;) {
         const uint64_t len = n - done < kStageBytes ? n - done : kStageBytes;
         vram_write_any(stage, (const uint8_t *)src + done, len);
@@ -752,6 +831,23 @@ static int stage_upload(uint64_t dst, const void *src, uint64_t n) {
 static int stage_download(void *dst, uint64_t src, uint64_t n) {
     const uint64_t stage = gPol.priv + kStageOffset;
     if (!batch_flush()) return 0;
+    if (gHost.cpu) {
+        for (uint64_t done = 0; done < n;) {
+            const uint64_t len = n - done < gHost.bytes ? n - done : gHost.bytes;
+            gCopyTag = "(host readback copy)";
+            const int ok = batch_copy_mc(gHost.mc, gHost.mc + gHost.bytes, vram_mc(src + done),
+                                         vram_mc(src + done + ((len + 7) & ~7ull)), len) &&
+                           batch_flush();
+            gCopyTag = NULL;
+            if (!ok) return 0;
+            const double t0 = now_s();
+            host_read((uint8_t *)dst + done, 0, len);
+            gStats.hostT += now_s() - t0;
+            done += len;
+        }
+        gStats.hostDown += n;
+        return 1;
+    }
     for (uint64_t done = 0; done < n;) {
         const uint64_t len = n - done < kStageBytes ? n - done : kStageBytes;
         gCopyTag = "(staged readback copy)";
@@ -776,6 +872,81 @@ static int load_kernel(PolarisKernel *k, const uint32_t *file, size_t words, uin
     for (uint32_t i = 0; i < k->h.code_dw; ++i) *vram32(k->codeOffset + 4u * i) = code[i];
     *codeOffset += (k->h.code_dw * 4u + 255u) & ~255u; /* COMPUTE_PGM_LO is addr >> 8 */
     return 1;
+}
+
+static void host_close(void) {
+    if (gHost.cpu) IOConnectUnmapMemory64(gPol.conn, (uint32_t)(gHost.index + 1) | (gHost.cached ? 0x100u : 0u),
+                                          mach_task_self(), (mach_vm_address_t)gHost.cpu);
+    IOConnectCallScalarMethod(gPol.conn, 7, &gHost.index, 1, NULL, NULL);
+    gHost.cpu = NULL;
+}
+/* After the built-in kernels are loaded: get host memory (PECTIN_POLARIS_HOST
+ * MiB, 16 by default, 0 for none) and check the GPU reads and writes it. */
+static void host_open(void) {
+    const char *e = getenv("PECTIN_POLARIS_HOST");
+    uint64_t mib = e ? strtoull(e, NULL, 0) : 16;
+    if (!mib) return;
+    if (mib > 32) mib = 32;
+    const char *m = getenv("PECTIN_POLARIS_HOST_MIN"); /* smaller copies stay CPU accesses over PCIe */
+    gHost.minBytes = m ? strtoull(m, NULL, 0) : (16u << 10);
+    const char *c = getenv("PECTIN_POLARIS_HOST_CACHED");
+    gHost.cached = c && atoi(c);
+    uint64_t in = mib << 20, out[2] = {0, 0};
+    uint32_t n = 2;
+    if (IOConnectCallScalarMethod(gPol.conn, 6, &in, 1, out, &n) != KERN_SUCCESS) {
+        polaris_log("no host memory (kernel without HOSTALLOC, or gfx-init without a GART)");
+        return;
+    }
+    gHost.index = out[1];
+    mach_vm_address_t addr = 0;
+    mach_vm_size_t size = 0;
+    if (IOConnectMapMemory64(gPol.conn, (uint32_t)(out[1] + 1) | (gHost.cached ? 0x100u : 0u), mach_task_self(), &addr,
+                             &size, kIOMapAnywhere) != KERN_SUCCESS ||
+        size < in) {
+        fprintf(stderr, "PectinPolaris: can't map host memory; using PCIe CPU copies\n");
+        host_close();
+        return;
+    }
+    gHost.cpu = (volatile uint8_t *)addr;
+    gHost.mc = out[0];
+    gHost.bytes = in;
+    /* check: host -> VRAM staging (read over the BAR), then VRAM -> host */
+    enum { kCheck = 64u << 10 };
+    uint32_t *a = malloc(kCheck), *b = malloc(kCheck);
+    int ok = a && b;
+    const uint64_t stage = gPol.priv + kStageOffset;
+    for (uint32_t i = 0; ok && i < kCheck / 4; ++i) a[i] = 0x9e3779b9u * (i + 1) ^ (uint32_t)(uintptr_t)a;
+    if (ok) {
+        host_write(0, a, kCheck);
+        ok = batch_copy_mc(vram_mc(stage), vram_mc(stage + kStageBytes), gHost.mc, gHost.mc + kCheck, kCheck) &&
+             batch_flush();
+        if (ok) vram_read_any(b, stage, kCheck);
+        ok = ok && !memcmp(a, b, kCheck);
+        if (!ok) fprintf(stderr, "PectinPolaris: GPU reads of host memory are wrong (first word 0x%08x, want 0x%08x)\n",
+                         b[0], a[0]);
+    }
+    if (ok) {
+        for (uint32_t i = 0; i < kCheck / 4; ++i) a[i] = ~a[i] * 3u;
+        vram_write_any(stage, a, kCheck);
+        vram_barrier();
+        ok = batch_copy_mc(gHost.mc + kCheck, gHost.mc + 2 * kCheck, vram_mc(stage), vram_mc(stage + kStageBytes),
+                           kCheck) &&
+             batch_flush();
+        if (ok) host_read(b, kCheck, kCheck);
+        ok = ok && !memcmp(a, b, kCheck);
+        if (!ok) fprintf(stderr, "PectinPolaris: GPU writes to host memory are wrong (first word 0x%08x, want 0x%08x)\n",
+                         b[0], a[0]);
+    }
+    free(a);
+    free(b);
+    if (!ok) {
+        fprintf(stderr, "PectinPolaris: host memory disabled; using PCIe CPU copies\n");
+        host_close();
+        return;
+    }
+    if (getenv("PECTIN_POLARIS_STATS") || getenv("PECTIN_POLARIS_TRACE"))
+        fprintf(stderr, "[PectinPolaris] host memory: %llu MiB at GPU 0x%llx (%s), checked\n", (unsigned long long)mib,
+                (unsigned long long)gHost.mc, gHost.cached ? "cached" : "write-combined");
 }
 
 static int polaris_open(io_service_t service) {
@@ -826,6 +997,7 @@ static int polaris_open(io_service_t service) {
         return 0;
     }
     vram_barrier();
+    host_open();
     gPol.service = service;
     IOObjectRetain(service);
     snprintf(gPol.model, sizeof gPol.model, "AMD Radeon Graphics");
@@ -938,6 +1110,11 @@ static void verify_forget(PectinPolarisBuffer *b) {
             polaris_log("staged upload of %llu bytes failed", (unsigned long long)_hostBytes);
             return;
         }
+    } else if (gHost.cpu && _hostBytes >= gHost.minBytes) {
+        if (!stage_upload(_offset, _host, _hostBytes)) {
+            polaris_log("upload of %llu bytes through host memory failed", (unsigned long long)_hostBytes);
+            return;
+        }
     } else {
         watch_note_upload(_offset, _hostBytes);
         vram_write_any(_offset, _host, _hostBytes);
@@ -972,7 +1149,7 @@ static void verify_forget(PectinPolarisBuffer *b) {
     end = (end + 7) & ~7ull;
     if (end > _hostBytes) end = _hostBytes;
     if (end <= start) return;
-    if (_high) {
+    if (_high || (gHost.cpu && end - start >= gHost.minBytes)) {
         if (!stage_download(_host + start, _offset + start, end - start)) {
             polaris_log("staged readback of %llu bytes failed", (unsigned long long)(end - start));
             _synced = NO;

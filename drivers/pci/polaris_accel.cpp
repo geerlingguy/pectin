@@ -1,4 +1,5 @@
 #include "polaris_accel.hpp"
+#include "platform.hpp"
 
 namespace pectin::pci::polaris {
 namespace {
@@ -9,6 +10,7 @@ constexpr uint32_t kHdpDebug0 = 0xbcc;          // mmHDP_DEBUG0: invalidate the 
 constexpr uint32_t kHdpFlush = 0x1520;          // mmHDP_MEM_COHERENCY_FLUSH_CNTL
 constexpr uint32_t kRb0Rptr = 0x21c0;           // mmCP_RB0_RPTR
 constexpr uint32_t kRb0Wptr = 0x3045;           // mmCP_RB0_WPTR
+constexpr uint32_t kVmInvalidate = 0x51e;       // mmVM_INVALIDATE_REQUEST
 constexpr uint32_t kIndirectBuffer = 0x3f, kEventWriteEop = 0x47, kNop = 0x10;
 constexpr uint32_t packet3(uint32_t op, uint32_t count) { return 3u << 30 | (count & 0x3fffu) << 16 | op << 8; }
 // gfx_v8_0_ring_emit_fence_gfx: flush and invalidate TC L1/L2, then write a
@@ -26,6 +28,15 @@ struct Block {
 };
 constexpr unsigned kMaxBlocks = 1024;
 
+// Host memory a client got with HOSTALLOC: contiguous pages the GPU reaches through the GART.
+struct Host {
+    platform::DeviceDmaRegion dma;
+    uint32_t page, pages; // GART entries
+    const void *owner;    // null: free slot
+};
+constexpr unsigned kMaxHosts = 16;
+constexpr uint64_t kHostMax = 32u << 20;
+
 struct Accel {
     CustomMetaClass svc, client;
     uint64_t *svcMethods, *clientMethods;
@@ -38,6 +49,10 @@ struct Accel {
     bool ready;
     uint32_t blockCount;
     Block *blocks; // kMaxBlocks
+    MmioRegion gart;   // the GART table (gfx-init's, in the aperture)
+    uint64_t gartMc, gartOffset;
+    uint32_t gartPages;
+    Host *hosts;       // kMaxHosts
 };
 // The kext's RW section is full: state lives on the heap, reached through
 // the cloned method tables' unused type slot.
@@ -92,21 +107,83 @@ void release(Accel *a, const void *client, uint64_t offset, bool all) {
     a->blockCount = kept;
 }
 
+// GART entries [page, page + pages) point at host memory from phys (0: invalid).
+void gart_map(Accel *a, uint32_t page, uint32_t pages, uint64_t phys) {
+    for (uint32_t i = 0; i < pages; ++i) {
+        // VALID | SYSTEM | READABLE | WRITEABLE; PCIe address of the page (inbound window)
+        const uint64_t pte = phys ? platform::phys_to_bcm2712_dma(phys + uint64_t(i) * 4096u) | 0x63u : 0;
+        a->gart.wr32((page + i) * 8u, uint32_t(pte));
+        a->gart.wr32((page + i) * 8u + 4, uint32_t(pte >> 32));
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    wr(a, kHdpFlush, 1);
+    (void)rd(a, kHdpFlush);
+    wr(a, kVmInvalidate, 1);
+}
+void host_free(Accel *a, Host &h) {
+    gart_map(a, h.page, h.pages, 0);
+    h.dma.release();
+    h.owner = nullptr;
+}
+// HOSTALLOC: out[0] GPU (MC) address, out[1] index (clientMemoryForType index + 1 maps it).
+IOReturn host_alloc(Accel *a, const void *client, uint64_t bytes, uint64_t *out) {
+    const uint64_t size = (bytes + 0xffff) & ~uint64_t(0xffff);
+    if (!a->gartPages || !a->hosts || !bytes || size > kHostMax) return kIOReturnBadArgument;
+    const uint32_t pages = uint32_t(size >> 12);
+    unsigned slot = kMaxHosts;
+    for (unsigned i = 0; i < kMaxHosts && slot == kMaxHosts; ++i)
+        if (!a->hosts[i].owner) slot = i;
+    if (slot == kMaxHosts) return kIOReturnNoMemory;
+    // first fit in the GART
+    uint32_t at = 0;
+    for (bool moved = true; moved;) {
+        moved = false;
+        for (unsigned i = 0; i < kMaxHosts; ++i) {
+            const Host &h = a->hosts[i];
+            if (h.owner && at < h.page + h.pages && h.page < at + pages) {
+                at = h.page + h.pages;
+                moved = true;
+            }
+        }
+    }
+    if (at + pages > a->gartPages) return kIOReturnNoMemory;
+    Host &h = a->hosts[slot];
+    if (!h.dma.alloc(size, 0x10000)) return kIOReturnNoMemory;
+    h.page = at;
+    h.pages = pages;
+    h.owner = client;
+    gart_map(a, at, pages, h.dma.phys);
+    out[0] = a->gartMc + uint64_t(at) * 4096u;
+    out[1] = slot;
+    return kIOReturnSuccess;
+}
+
 IOReturn client_close(void *self) {
     Accel *a = owner(self);
     kpi_IOLockLock(a->lock);
     release(a, self, 0, true);
+    for (unsigned i = 0; a->hosts && i < kMaxHosts; ++i)
+        if (a->hosts[i].owner == self) host_free(a, a->hosts[i]);
     kpi_IOLockUnlock(a->lock);
     kpi_IOService_terminate(static_cast<IOService *>(self), 0);
     return kIOReturnSuccess;
 }
 IOReturn client_memory(void *self, uint32_t type, IOOptionBits *options, IOMemoryDescriptor **memory) {
     Accel *a = owner(self);
-    if (!memory || type) return kIOReturnBadArgument;
-    auto *md = kpi_IOMemoryDescriptor_withPhysicalAddress(a->vramCpu, a->vramBytes, kIODirectionInOut);
+    const bool cached = type & 0x100u; // host memory only: a cacheable mapping (the client cleans)
+    type &= ~0x100u;
+    if (!memory || type > kMaxHosts || (cached && !type)) return kIOReturnBadArgument;
+    uint64_t phys = a->vramCpu, bytes = a->vramBytes;
+    if (type) { // host memory from HOSTALLOC, index type - 1
+        if (!a->hosts || a->hosts[type - 1].owner != self) return kIOReturnBadArgument;
+        const Host &h = a->hosts[type - 1];
+        phys = h.dma.phys;
+        bytes = h.dma.size_bytes;
+    }
+    auto *md = kpi_IOMemoryDescriptor_withPhysicalAddress(phys, bytes, kIODirectionInOut);
     if (!md) return kIOReturnNoMemory;
     *memory = md;
-    if (options) *options = 0x400u; // kIOMapWriteCombineCache
+    if (options) *options = cached ? 0u : 0x400u; // kIOMapDefaultCache / kIOMapWriteCombineCache
     return kIOReturnSuccess;
 }
 
@@ -118,7 +195,7 @@ bool map(Accel *a, MmioRegion &r, uint64_t &mapped, uint64_t offset, uint32_t by
     return true;
 }
 
-IOReturn handoff(Accel *a, const uint64_t *in) {
+IOReturn handoff(Accel *a, const uint64_t *in, uint32_t count) {
     const uint64_t dwords = in[1];
     if (!dwords || dwords > (1u << 16) || (dwords & (dwords - 1)) || in[2] >= dwords) return kIOReturnBadArgument;
     a->ready = false;
@@ -131,6 +208,14 @@ IOReturn handoff(Accel *a, const uint64_t *in) {
     a->clientOffset = in[6];
     a->clientBytes = in[7];
     a->blockCount = 0; // a new GPU start: earlier allocations are gone
+    // optional in[8..10]: GART MC address, table aperture offset, entries
+    a->gartPages = 0;
+    if (count > 10 && in[10] && in[10] <= (1u << 20) && !(in[9] & 7) && in[9] + in[10] * 8 <= a->vramBytes &&
+        ((a->gart.valid() && a->gartOffset == in[9]) || a->gart.map(a->vramCpu + in[9], uint32_t(in[10] * 8)))) {
+        a->gartMc = in[8];
+        a->gartOffset = in[9];
+        a->gartPages = uint32_t(in[10]);
+    }
     a->ready = true;
     return kIOReturnSuccess;
 }
@@ -176,8 +261,8 @@ IOReturn wait(Accel *a, uint32_t seq, uint64_t timeoutUs, uint64_t *last) {
 IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *,
                        OSObject *, void *) {
     Accel *a = owner(self);
-    static constexpr uint8_t kIn[] = {0, 2, 2, 8, 1, 1}, kOut[] = {7, 1, 1, 0, 1, 0};
-    if (!args || selector > 5 || args->scalarInputCount < kIn[selector] ||
+    static constexpr uint8_t kIn[] = {0, 2, 2, 8, 1, 1, 1, 1}, kOut[] = {7, 1, 1, 0, 1, 0, 2, 0};
+    if (!args || selector > 7 || args->scalarInputCount < kIn[selector] ||
         (kOut[selector] && (!args->scalarOutput || args->scalarOutputCount < kOut[selector])))
         return kIOReturnBadArgument;
     const uint64_t *in = args->scalarInput;
@@ -198,8 +283,12 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
         r = alloc(a, self, in[0], args->scalarInputCount > 1 && (in[1] & 1), out);
     } else if (selector == 5) {
         release(a, self, in[0], false);
+    } else if (selector == 6) {
+        r = host_alloc(a, self, in[0], out);
+    } else if (selector == 7) {
+        if (in[0] < kMaxHosts && a->hosts && a->hosts[in[0]].owner == self) host_free(a, a->hosts[in[0]]);
     } else {
-        r = handoff(a, in);
+        r = handoff(a, in, args->scalarInputCount);
     }
     kpi_IOLockUnlock(a->lock);
     return r;
@@ -293,6 +382,8 @@ void publish(IOService *nub, uint64_t vramCpu, uint64_t vramBytes, uint64_t regs
                      *reinterpret_cast<const volatile uint64_t *>(&kpi_gMetaClass_IOGPU);
     a->lock = kpi_IOLockAlloc();
     a->blocks = static_cast<Block *>(kpi_IOMallocData(kMaxBlocks * sizeof(Block)));
+    a->hosts = static_cast<Host *>(kpi_IOMallocData(kMaxHosts * sizeof(Host)));
+    if (a->hosts) mem_zero(a->hosts, kMaxHosts * sizeof(Host));
     a->vramCpu = vramCpu;
     a->vramBytes = vramBytes;
     a->vramMiB = vramMiB;

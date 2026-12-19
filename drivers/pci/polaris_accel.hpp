@@ -6,8 +6,10 @@
  * the GFX ring in VRAM, then hands the ring to this service. From then on any
  * process can open PectinPolarisUserClient, map the VRAM aperture and submit
  * indirect buffers (IBs) it wrote there. The kernel owns the ring and the
- * register BAR: apps never map registers. Bus mastering stays off, so the GPU
- * can reach only its own VRAM, but any client can still hang the GPU.
+ * register BAR: apps never map registers. Any client can hang the GPU, and as
+ * clients run in VMID 0 with physical VRAM access they could also rewrite the
+ * GART table in VRAM and so reach any host memory: treat the accelerator as a
+ * root-equivalent device (as the card is only on test setups).
  *
  * externalMethod selectors (scalars only):
  *   0 INFO:    out[0] ring ready, [1] VRAM aperture bytes, [2] VRAM MiB,
@@ -20,15 +22,22 @@
  *   3 HANDOFF: root only. in[0] ring aperture offset, [1] ring dwords (power of
  *              two), [2] current write pointer, [3] fence aperture offset,
  *              [4] last fence value, [5] MC address of aperture offset 0,
- *              [6] client area offset, [7] client area bytes
+ *              [6] client area offset, [7] client area bytes; optional
+ *              [8] GART MC address, [9] GART table aperture offset, [10] entries
  *   4 ALLOC:   in[0] bytes, optional in[1] flags -> out[0] VRAM offset of a
  *              block (64 KiB granules), the client's until FREE or it closes.
  *              Without flags the block is in the client area (CPU-visible
  *              through the aperture); flag 1 puts it in the VRAM above the
  *              aperture, up to 16 MiB below the top: GPU-only memory
  *   5 FREE:    in[0] VRAM offset ALLOC returned
- * A new HANDOFF forgets all allocations.
+ *   6 HOSTALLOC: in[0] bytes (up to 32 MiB) -> out[0] GPU (MC) address of
+ *              contiguous host memory mapped through the GART, out[1] index.
+ *              Needs a HANDOFF with the GART inputs.
+ *   7 HOSTFREE: in[0] index
+ * A new HANDOFF forgets all VRAM allocations.
  * clientMemoryForType(0): the VRAM aperture, write-combined.
+ * clientMemoryForType(index + 1): host memory, write-combined; with 0x100
+ * added, cacheable (the client cleans and invalidates around GPU use).
  */
 
 #include "vma2_kpi.hpp"

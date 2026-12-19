@@ -53,6 +53,13 @@ enum : uint32_t {
     mmVM_L2_CNTL3 = 0x502,
     mmVM_CONTEXT0_CNTL = 0x504,
     mmVM_CONTEXT1_CNTL = 0x505,
+    mmVM_CONTEXT0_CNTL2 = 0x50c,
+    mmVM_INVALIDATE_REQUEST = 0x51e,
+    mmVM_CONTEXT0_PROTECTION_FAULT_DEFAULT_ADDR = 0x546,
+    mmVM_CONTEXT0_PAGE_TABLE_BASE_ADDR = 0x54f,
+    mmVM_CONTEXT0_PAGE_TABLE_START_ADDR = 0x557,
+    mmVM_CONTEXT0_PAGE_TABLE_END_ADDR = 0x55f,
+    mmVM_L2_CNTL4 = 0x578,
     mmMC_VM_FB_LOCATION = 0x809,
     mmMC_VM_AGP_TOP = 0x80a,
     mmMC_VM_AGP_BOT = 0x80b,
@@ -284,6 +291,11 @@ constexpr uint64_t kTocOffset = 1u << 20;                 // SMU_DRAMData_TOC (h
 constexpr uint64_t kImagesOffset = kTocOffset + (64u << 10); // microcode images, 4 KiB aligned
 constexpr uint64_t kSmuBufferOffset = 2u << 20;           // SMU scratch (smu_buffer, 200 pages)
 constexpr uint32_t kSmuBufferSize = 200u * 4096u;
+// GART (VM context 0 page table): 8-byte PTEs mapping kGartPages system pages at kGartMc. The
+// kernel's accelerator fills entries for host memory it gives clients (HOSTALLOC).
+constexpr uint64_t kGartTableOffset = 3u << 20;
+constexpr uint32_t kGartPages = 64u << 10;             // 256 MiB, a 512 KiB table
+static_assert(kGartTableOffset + kGartPages * 8ull <= kAreaSize, "GART table outside the area");
 constexpr uint32_t kPage = 4096;
 
 // Test 4's compute shader, GCN 3 (gfx803). Each lane stores 0xC0DE0000 | its
@@ -696,6 +708,36 @@ bool smu_load_ucode(const Gpu &g, const Firmware &rlc, const Firmware &ce, const
 // ---------------------------------------------------------------------------
 // Memory controller: VMID 0 with no page table, physical access to VRAM
 // ---------------------------------------------------------------------------
+// gmc_v8_0_gart_enable for context 0 only: a one-level page table in our area, all entries
+// invalid (accesses fault to the scratch page) until the kernel maps host pages. The GART sits
+// above VRAM in the MC address space.
+uint64_t gart_mc(const Gpu &g) { return (g.fbEnd + (1ull << 32)) & ~((1ull << 32) - 1); }
+void setup_gart(const Gpu &g) {
+    for (uint32_t i = 0; i < kGartPages * 2; ++i) *g.cpu(kGartTableOffset + 4ull * i) = 0;
+    g.publish();
+    g.wr(mmMC_VM_AGP_BASE, 0);
+    g.wr(mmMC_VM_AGP_TOP, 0);
+    g.wr(mmMC_VM_AGP_BOT, 0x3fffffff);
+    // VM_L2_CNTL: L2 cache, fragment processing, PTE/PDE0 LRU update by write, queue size 7,
+    // context 1 identity access, default page out to system memory
+    g.wr(mmVM_L2_CNTL, (g.rd(mmVM_L2_CNTL) & ~((7u << 15) | (1u << 19))) | 1u << 0 | 1u << 1 | 1u << 9 |
+                           1u << 10 | 1u << 11 | 7u << 15 | 1u << 19);
+    g.wr(mmVM_L2_CNTL2, 1u << 0 | 1u << 1); // invalidate all L1 TLBs and the L2 cache
+    g.wr(mmVM_L2_CNTL3, (g.rd(mmVM_L2_CNTL3) & ~(0x1fu | 0x1fu << 15 | 1u << 20)) | 4u | 4u << 15 | 1u << 20);
+    g.wr(mmVM_L2_CNTL4, 0);
+    const uint64_t start = gart_mc(g), end = start + uint64_t(kGartPages) * 4096u - 1;
+    g.wr(mmVM_CONTEXT0_PAGE_TABLE_START_ADDR, uint32_t(start >> 12));
+    g.wr(mmVM_CONTEXT0_PAGE_TABLE_END_ADDR, uint32_t(end >> 12));
+    g.wr(mmVM_CONTEXT0_PAGE_TABLE_BASE_ADDR, uint32_t(g.mc(kGartTableOffset) >> 12));
+    g.wr(mmVM_CONTEXT0_PROTECTION_FAULT_DEFAULT_ADDR, uint32_t(g.mc(kScratchPageOffset) >> 12));
+    g.wr(mmVM_CONTEXT0_CNTL2, 0);
+    // ENABLE_CONTEXT, PAGE_TABLE_DEPTH 0, RANGE_PROTECTION_FAULT_ENABLE_DEFAULT
+    g.wr(mmVM_CONTEXT0_CNTL, (g.rd(mmVM_CONTEXT0_CNTL) & ~(3u << 1)) | 1u << 0 | 1u << 4);
+    g.wr(mmVM_INVALIDATE_REQUEST, 1u);
+    printf("  GART: %u MiB at MC 0x%llx, table at MC 0x%llx\n", kGartPages / 256u, (unsigned long long)start,
+           (unsigned long long)g.mc(kGartTableOffset));
+}
+
 void program_mc(const Gpu &g) {
     // gmc_v8_0_mc_program: the system aperture covers VRAM, and stray accesses
     // land on a scratch page in our area instead of address 0.
@@ -707,8 +749,8 @@ void program_mc(const Gpu &g) {
     g.mask(mmMC_VM_MX_L1_TLB_CNTL, L1_TLB__ACCESS_MODE_MASK | L1_TLB__UNMAPPED_PASS_THRU,
            L1_TLB__ENABLE | L1_TLB__FRAGMENT | (3u << 3) | L1_TLB__ADVANCED_DRIVER_MODEL);
     if (!(g.rd(mmVM_L2_CNTL) & VM_L2_CNTL__ENABLE_L2_CACHE)) g.mask(mmVM_L2_CNTL, 0, VM_L2_CNTL__ENABLE_L2_CACHE);
-    g.mask(mmVM_CONTEXT0_CNTL, VM_CONTEXT__ENABLE, 0);
     g.mask(mmVM_CONTEXT1_CNTL, VM_CONTEXT__ENABLE, 0);
+    setup_gart(g);
 }
 
 // ---------------------------------------------------------------------------
@@ -1622,7 +1664,7 @@ int gfx_init(const Bus &bus, const char *fwDir, const char *chip, bool direct, H
     *g.cpu(kWritebackOffset + kKernelFenceSlot) = 0;
     g.publish();
     out = {g.area + kRingOffset, kRingBytes / 4, ring.wptr & Ring::kMask, g.area + kWritebackOffset + kKernelFenceSlot,
-           0, g.fbStart, kClientOffset, g.area - kClientOffset};
+           0, g.fbStart, kClientOffset, g.area - kClientOffset, gart_mc(g), g.area + kGartTableOffset, kGartPages};
     return 0;
 }
 

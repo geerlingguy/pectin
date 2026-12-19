@@ -513,8 +513,10 @@ unsigned publish_pcie1(MmioRegion &rc, uint8_t link_gen, uint8_t link_width) noe
 
     for (unsigned i = 0; i < state->count; ++i) {
         auto &f = state->functions[i];
-        // Memory decode only. Bus mastering stays off until a driver owns the device.
-        if (end) cfg_wr(rc, f.fn, 0x04, (cfg_rd(rc, f.fn, 0x04) & 0xFFFFu & ~0x7u) | 0x2u);
+        // Memory decode. Bus mastering only for an AMD GPU, whose accelerator gives it host
+        // memory through its GART (PectinPolarisAccelerator HOSTALLOC).
+        const bool amdGpu = (f.id & 0xFFFFu) == 0x1002u && (f.classRevision >> 24) == 0x03;
+        if (end) cfg_wr(rc, f.fn, 0x04, (cfg_rd(rc, f.fn, 0x04) & 0xFFFFu & ~0x7u) | (amdGpu ? 0x6u : 0x2u));
         for (unsigned b = 0; b < state->barCount; ++b) {
             const auto &bar = state->bars[b];
             if (bar.function == f.fn && bar.address)
