@@ -851,6 +851,7 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
     uint64_t wFrames = 0, wFull = 0, wBytes = 0;
     double wGpuMs = 0, lastCopy = -1, lastFull = -1, reportAt = 5, windowStart = 0;
     DamageReader damage;
+    uint64_t wHead = 0; // WindowServer's record count at the window's start: frames it presented
     printf("Mirroring the Pi's scanout to the card%s%s; Ctrl-C to stop.\n", curMc ? " with its cursor" : "",
            useDamage ? ", changed areas only" : "");
     for (;;) {
@@ -975,6 +976,9 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
             if (surf[1])
                 printf(", flips %s, %llu late", pendingSeen ? "wait for vblank" : "show no pending bit",
                        (unsigned long long)lateFlips);
+            if (damage.f && wHead && damage.used >= wHead)
+                printf(", Pi presented %.1f fps", (damage.used - wHead) / span);
+            wHead = damage.used;
             printf("\n");
             fflush(stdout);
             wFrames = wFull = wBytes = 0;
