@@ -30,7 +30,8 @@ while :; do
     echo "$(date '+%H:%M:%S') display on connector $con: setting its preferred mode"
     sudo "$name" modeset --connector "$con" --mode edid || { sleep 5; continue; }
     echo "$(date '+%H:%M:%S') mirroring the main display"
-    sudo "$name" desktop --fps 60 --capture-main
+    # --scanout costs WindowServer nothing; older kernels lack it, so fall back to screen capture.
+    sudo "$name" desktop --fps 60 --scanout || sudo "$name" desktop --fps 60 --capture-main
     echo "$(date '+%H:%M:%S') mirror stopped (status $?)"
     last=""
     sleep 3

@@ -2774,6 +2774,20 @@ void scanout_release(uintptr_t owner) noexcept {
     scanout_release_for_display(g_primary, owner);
 }
 
+bool scanout_view(ScanoutView &out) noexcept {
+    DisplayState &d = g_primary;
+    if (!d.fb.phys_addr) return false;
+    if (d.fb_lock) kpi_IOLockLock(d.fb_lock);
+    out.phys = d.scan_address && !d.scan_broken ? d.scan_address : d.fb.phys_addr;
+    const Raster r = d.scan_layout.width ? d.scan_layout : Raster{d.fb.width, d.fb.height, d.fb.stride};
+    out.width = r.width;
+    out.height = r.height;
+    out.pitch = r.pitch;
+    out.flip = d.scan_arm_frcnt;
+    if (d.fb_lock) kpi_IOLockUnlock(d.fb_lock);
+    return true;
+}
+
 IOMemoryDescriptor *retain_scanout_memory(uint32_t index) noexcept {
     if (index == 0u) return retain_fb_memory();
     if (index != 1u || !g_primary.scan1.valid()) return nullptr;

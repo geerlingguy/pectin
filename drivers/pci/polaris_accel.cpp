@@ -1,5 +1,6 @@
 #include "polaris_accel.hpp"
 #include "platform.hpp"
+#include "display_bcm2712.hpp"
 
 namespace pectin::pci::polaris {
 namespace {
@@ -232,13 +233,20 @@ IOReturn wait(Accel *a, uint32_t seq, uint64_t timeoutUs, uint64_t *last) {
 IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *,
                        OSObject *, void *) {
     Accel *a = owner(self);
-    static constexpr uint8_t kIn[] = {0, 2, 2, 8, 1, 1, 1, 1}, kOut[] = {7, 1, 1, 0, 1, 0, 2, 0};
-    if (!args || selector > 7 || args->scalarInputCount < kIn[selector] ||
+    static constexpr uint8_t kIn[] = {0, 2, 2, 8, 1, 1, 1, 1, 0}, kOut[] = {7, 1, 1, 0, 1, 0, 2, 0, 4};
+    if (!args || selector > 8 || args->scalarInputCount < kIn[selector] ||
         (kOut[selector] && (!args->scalarOutput || args->scalarOutputCount < kOut[selector])))
         return kIOReturnBadArgument;
     const uint64_t *in = args->scalarInput;
     uint64_t *out = args->scalarOutput;
-    if (selector == 3 && !is_root(self)) return kIOReturnNotPrivileged;
+    if ((selector == 3 || selector == 8) && !is_root(self)) return kIOReturnNotPrivileged;
+    if (selector == 8) { // the Pi's scanout, for a mirror that reads it over PCIe
+        display::ScanoutView v{};
+        if (!display::scanout_view(v)) return kIOReturnNotReady;
+        args->scalarOutputCount = 4;
+        out[0] = platform::phys_to_bcm2712_dma(v.phys), out[1] = v.width | uint64_t(v.height) << 32, out[2] = v.pitch, out[3] = v.flip;
+        return kIOReturnSuccess;
+    }
     if (selector && selector != 3 && !a->ready) return kIOReturnNotReady;
     args->scalarOutputCount = kOut[selector];
     if (selector == 2) return wait(a, uint32_t(in[0]), in[1], out); // no lock: reads only

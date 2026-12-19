@@ -684,6 +684,71 @@ bool open(uint64_t scanMc, uint32_t W, uint32_t H, uint32_t pitch) {
     printf("Copying frames with GPU DMA through %llu MiB of host memory\n", (unsigned long long)(g.hostBytes >> 20));
     return true;
 }
+
+// desktop --scanout: the GPU reads the Pi's own scanout buffer straight out of Pi RAM
+// (accelerator selector 8 names it) and copies it into the card's scanout. No virtual
+// display, no ScreenCaptureKit, no CPU copies: WindowServer does no extra work. Each new
+// flip is copied once; single-buffered scanout (no flips) is refreshed at --fps.
+// Not shown: the Pi's hardware cursor, which is a separate display plane.
+int scanout_mirror(double fps, double seconds) {
+    if (!g.aperture) return 1;
+    const uint64_t rowBytes = uint64_t(g.pitch) * 4;
+    uint64_t last[2] = {~0ull, ~0ull};
+    timespec start, now, lastCopy{};
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    const double period = 1.0 / (fps > 0 ? fps : 30);
+    uint64_t frames = 0, polls = 0;
+    double reportAt = 5;
+    printf("Mirroring the Pi's scanout to the card; Ctrl-C to stop.\n");
+    for (;;) {
+        uint64_t v[4] = {};
+        uint32_t n = 4;
+        const kern_return_t kr = IOConnectCallScalarMethod(g_accel, 8, nullptr, 0, v, &n);
+        if (kr != KERN_SUCCESS) {
+            fprintf(stderr, "the kernel does not report the Pi's scanout (0x%x): it needs a kernel with selector 8\n", kr);
+            return 1;
+        }
+        ++polls;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        const double t = double(now.tv_sec - start.tv_sec) + (now.tv_nsec - start.tv_nsec) / 1e9;
+        const double since = double(now.tv_sec - lastCopy.tv_sec) + (now.tv_nsec - lastCopy.tv_nsec) / 1e9;
+        const bool flipped = v[0] != last[0] || v[3] != last[1];
+        if (flipped || since >= period) {
+            const uint64_t src = v[0];
+            const uint32_t sw = uint32_t(v[1]), sh = uint32_t(v[1] >> 32), spitch = uint32_t(v[2]);
+            const uint32_t w = std::min(sw, g.W), h = std::min(sh, g.H);
+            if (frames == 0)
+                printf("  Pi scanout %ux%u pitch %u bytes at bus 0x%llx -> card %ux%u\n", sw, sh, spitch,
+                       (unsigned long long)src, g.W, g.H);
+            if (spitch == rowBytes && w == g.W) {
+                for (uint64_t off = 0, total = uint64_t(h) * rowBytes; off < total; off += kPiece) {
+                    if (g.n + 7 + 8 > kIbBytes / 4 && !flush()) return 1;
+                    const uint64_t bytes = std::min<uint64_t>(kPiece, total - off);
+                    packet(src + off - g.hostMc, off, uint32_t(bytes));
+                }
+            } else {
+                for (uint32_t r = 0; r < h; ++r) {
+                    if (g.n + 7 + 8 > kIbBytes / 4 && !flush()) return 1;
+                    packet(src + uint64_t(r) * spitch - g.hostMc, uint64_t(r) * rowBytes, w * 4);
+                }
+            }
+            if (!flush()) return 1;
+            last[0] = v[0];
+            last[1] = v[3];
+            lastCopy = now;
+            ++frames;
+        } else {
+            usleep(2000);
+        }
+        if (t >= reportAt) {
+            printf("  %.1f fps, GPU copies %.1f ms each, %llu polls\n", frames / t, frames ? g.gpuMs / frames : 0.0,
+                   (unsigned long long)polls);
+            fflush(stdout);
+            reportAt += 5;
+        }
+        if (seconds > 0 && t >= seconds) return 0;
+    }
+}
 } // namespace dmadesk
 
 #else
@@ -1425,7 +1490,7 @@ void usage() {
     fprintf(stderr,
             "usage: sudo pectin-amdgpu [options] info|modeset|pattern|off\n"
             "       sudo pectin-amdgpu play FILE|- [--size WxH] [--fps N] [--gray]\n"
-            "       sudo pectin-amdgpu desktop [--fps N] [--left] [--seconds S] [--cpu-copy]\n"
+            "       sudo pectin-amdgpu desktop [--fps N] [--left] [--seconds S] [--cpu-copy] [--capture-main | --scanout]\n"
             "                                         (macOS: extend the desktop onto the card; frames go by GPU DMA\n"
             "                                          after gfx-init, else or with --cpu-copy by CPU stores)\n"
             "       sudo pectin-amdgpu gfx-status | gfx-test [--fw DIR] [--chip NAME]\n"
@@ -1525,7 +1590,7 @@ int main(int argc, char **argv) {
     const char *fwDir = "firmware", *chip = nullptr, *check = "fill-buffer";
     bool directLoad = false;
     int connectorIndex = -1;
-    bool hdmi = false, left = false, cpuCopy = false, captureMain = false;
+    bool hdmi = false, left = false, cpuCopy = false, captureMain = false, scanout = false;
     uint32_t sclkMHz = 0, mclkMHz = 0;
     int pcieGen = 0;
     int fanPct = -1;
@@ -1563,6 +1628,7 @@ int main(int argc, char **argv) {
         else if (a == "--seconds" && i + 1 < argc) video.seconds = atof(argv[++i]);
         else if (a == "--cpu-copy") cpuCopy = true;
         else if (a == "--capture-main") captureMain = true;
+        else if (a == "--scanout") scanout = true;
         else if ((a[0] != '-' || a == "-") && command && !video.path) video.path = argv[i];
         else if (a[0] != '-' && !command) command = argv[i];
         else usage();
@@ -1654,6 +1720,12 @@ int main(int argc, char **argv) {
                                       [](void *c) { flush_hdp(*static_cast<const Device *>(c)); }, &dev};
         const uint64_t scanMc = uint64_t(dev.rd(mmGRPH_PRIMARY_SURFACE_ADDRESS_HIGH)) << 32 |
                                 dev.rd(mmGRPH_PRIMARY_SURFACE_ADDRESS);
+        if (scanout) {
+            const bool ok = dmadesk::open(scanMc, so.W, so.H, so.pitch);
+            const int r = ok ? dmadesk::scanout_mirror(video.fps, video.seconds) : 1;
+            atom::destroy(ctx);
+            return r;
+        }
         if (!cpuCopy && dmadesk::open(scanMc, so.W, so.H, so.pitch)) {
             target.copy_rects = dmadesk::copy_rects;
             target.gpu_stats = dmadesk::stats;

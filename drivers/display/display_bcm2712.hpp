@@ -91,5 +91,12 @@ bool direct_finish(void *task, uintptr_t owner, uint32_t sid, uint32_t index, bo
 /* the GPU queue: job 'seqno' is over. A picture swapped before that is shown now. */
 void direct_job_done(uint64_t seqno, bool ok) noexcept;
 IOMemoryDescriptor *retain_scanout_memory(uint32_t index) noexcept;
+/* The primary output's picture as scanned out now: physical address, raster and the frame its flip
+ * was armed in (changes with every flip). For root-only readers such as an external GPU mirror. */
+struct ScanoutView {
+    uint64_t phys;
+    uint32_t width, height, pitch, flip;
+};
+bool scanout_view(ScanoutView &out) noexcept;
 
 }  // namespace pectin::display
