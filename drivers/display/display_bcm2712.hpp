@@ -96,6 +96,9 @@ IOMemoryDescriptor *retain_scanout_memory(uint32_t index) noexcept;
 struct ScanoutView {
     uint64_t phys;
     uint32_t width, height, pitch, flip;
+    uint64_t cursor;          /* the hardware cursor's image (0: none), BGRA rows of cursor_pitch bytes */
+    int32_t cursor_x, cursor_y; /* its top left on the output, may be negative */
+    uint32_t cursor_w, cursor_h, cursor_pitch;
 };
 bool scanout_view(ScanoutView &out) noexcept;
 

@@ -131,6 +131,14 @@ enum : uint32_t {
     mmGRPH_SECONDARY_SURFACE_ADDRESS = 0x1a05,
     mmGRPH_PITCH = 0x1a06,
     mmGRPH_PRIMARY_SURFACE_ADDRESS_HIGH = 0x1a07,
+    // CRTC 0 hardware cursor (dce_11_2_d.h); its image rows are 128 pixels apart.
+    mmCUR_CONTROL = 0x1a66,
+    mmCUR_SURFACE_ADDRESS = 0x1a67,
+    mmCUR_SIZE = 0x1a68,
+    mmCUR_SURFACE_ADDRESS_HIGH = 0x1a69,
+    mmCUR_POSITION = 0x1a6a,
+    mmCUR_HOT_SPOT = 0x1a6b,
+    mmCUR_UPDATE = 0x1a6e,
     mmGRPH_SECONDARY_SURFACE_ADDRESS_HIGH = 0x1a08,
     mmGRPH_SURFACE_OFFSET_X = 0x1a09,
     mmGRPH_SURFACE_OFFSET_Y = 0x1a0a,
@@ -690,19 +698,28 @@ bool open(uint64_t scanMc, uint32_t W, uint32_t H, uint32_t pitch) {
 // display, no ScreenCaptureKit, no CPU copies: WindowServer does no extra work. Each new
 // flip is copied once; single-buffered scanout (no flips) is refreshed at --fps.
 // Not shown: the Pi's hardware cursor, which is a separate display plane.
-int scanout_mirror(double fps, double seconds) {
+int scanout_mirror(const Device &dev, double fps, double seconds) {
     if (!g.aperture) return 1;
     const uint64_t rowBytes = uint64_t(g.pitch) * 4;
-    uint64_t last[2] = {~0ull, ~0ull};
+    // VRAM for the cursor image: 128 x 128 BGRA, rows 512 bytes apart
+    constexpr uint32_t kCurSide = 128;
+    uint64_t curMc = 0;
+    {
+        uint64_t in[2] = {kCurSide * kCurSide * 4, 0}, out[2] = {};
+        uint32_t n = 1;
+        if (IOConnectCallScalarMethod(g_accel, 4, in, 2, out, &n) == KERN_SUCCESS) curMc = g.fbMc + out[0];
+    }
+    uint64_t last[2] = {~0ull, ~0ull}, lastCur[3] = {~0ull, ~0ull, ~0ull};
     timespec start, now, lastCopy{};
     clock_gettime(CLOCK_MONOTONIC, &start);
     const double period = 1.0 / (fps > 0 ? fps : 30);
-    uint64_t frames = 0, polls = 0;
+    bool flips = false;
+    uint64_t frames = 0, polls = 0, cursorImages = 0;
     double reportAt = 5;
-    printf("Mirroring the Pi's scanout to the card; Ctrl-C to stop.\n");
+    printf("Mirroring the Pi's scanout to the card%s; Ctrl-C to stop.\n", curMc ? " with its cursor" : "");
     for (;;) {
-        uint64_t v[4] = {};
-        uint32_t n = 4;
+        uint64_t v[7] = {};
+        uint32_t n = 7;
         const kern_return_t kr = IOConnectCallScalarMethod(g_accel, 8, nullptr, 0, v, &n);
         if (kr != KERN_SUCCESS) {
             fprintf(stderr, "the kernel does not report the Pi's scanout (0x%x): it needs a kernel with selector 8\n", kr);
@@ -713,7 +730,9 @@ int scanout_mirror(double fps, double seconds) {
         const double t = double(now.tv_sec - start.tv_sec) + (now.tv_nsec - start.tv_nsec) / 1e9;
         const double since = double(now.tv_sec - lastCopy.tv_sec) + (now.tv_nsec - lastCopy.tv_nsec) / 1e9;
         const bool flipped = v[0] != last[0] || v[3] != last[1];
-        if (flipped || since >= period) {
+        if (flipped && frames) flips = true;
+        // A flipping desktop shows each new picture once; a single buffer is redrawn in place.
+        if (flipped || since >= (flips ? 1.0 : period)) {
             const uint64_t src = v[0];
             const uint32_t sw = uint32_t(v[1]), sh = uint32_t(v[1] >> 32), spitch = uint32_t(v[2]);
             const uint32_t w = std::min(sw, g.W), h = std::min(sh, g.H);
@@ -737,16 +756,54 @@ int scanout_mirror(double fps, double seconds) {
             last[1] = v[3];
             lastCopy = now;
             ++frames;
-        } else {
-            usleep(2000);
         }
+        // The Pi's cursor is its own display plane: show it as the card's hardware cursor.
+        if (curMc && n >= 7 && (v[4] != lastCur[0] || v[5] != lastCur[1] || v[6] != lastCur[2])) {
+            const uint32_t cw = uint32_t(v[6]) & 0xffff, ch = uint32_t(v[6] >> 16) & 0xffff, cp = uint32_t(v[6] >> 32);
+            const int32_t cx = int32_t(uint32_t(v[5])), cy = int32_t(uint32_t(v[5] >> 32));
+            const bool show = v[4] && cw && ch && cw <= kCurSide && ch <= kCurSide && cx > -int32_t(cw) &&
+                              cy > -int32_t(ch);
+            if (show && (v[4] != lastCur[0] || (v[6] != lastCur[2]))) {
+                // new image: copy its rows into the 128-pixel-pitched cursor surface
+                const uint64_t from = g.scanMc; // packet() writes relative to the scanout surface
+                g.scanMc = curMc;
+                for (uint32_t r = 0; r < ch; ++r) {
+                    if (g.n + 7 + 8 > kIbBytes / 4 && !flush()) return 1;
+                    packet(v[4] + uint64_t(r) * cp - g.hostMc, uint64_t(r) * kCurSide * 4, cw * 4);
+                }
+                const bool ok = flush();
+                g.scanMc = from;
+                if (!ok) return 1;
+                ++cursorImages;
+            }
+            dev.wr(mmCUR_UPDATE, 0x10000); // CURSOR_UPDATE_LOCK: the changes below land together
+            if (show) {
+                const uint32_t hx = cx < 0 ? uint32_t(-cx) : 0, hy = cy < 0 ? uint32_t(-cy) : 0;
+                dev.wr(mmCUR_SURFACE_ADDRESS_HIGH, uint32_t(curMc >> 32));
+                dev.wr(mmCUR_SURFACE_ADDRESS, uint32_t(curMc));
+                dev.wr(mmCUR_SIZE, (cw - 1) << 16 | (ch - 1));
+                dev.wr(mmCUR_HOT_SPOT, hx << 16 | hy);
+                dev.wr(mmCUR_POSITION, uint32_t(cx < 0 ? 0 : cx) << 16 | uint32_t(cy < 0 ? 0 : cy));
+                dev.wr(mmCUR_CONTROL, 1u | 2u << 8); // CURSOR_EN, 32-bit premultiplied alpha
+            } else {
+                dev.wr(mmCUR_CONTROL, 0);
+            }
+            dev.wr(mmCUR_UPDATE, 0);
+            lastCur[0] = v[4];
+            lastCur[1] = v[5];
+            lastCur[2] = v[6];
+        }
+        if (!flipped) usleep(2000);
         if (t >= reportAt) {
-            printf("  %.1f fps, GPU copies %.1f ms each, %llu polls\n", frames / t, frames ? g.gpuMs / frames : 0.0,
-                   (unsigned long long)polls);
+            printf("  %.1f fps, GPU copies %.1f ms each, %llu polls, %llu cursor images\n", frames / t,
+                   frames ? g.gpuMs / frames : 0.0, (unsigned long long)polls, (unsigned long long)cursorImages);
             fflush(stdout);
             reportAt += 5;
         }
-        if (seconds > 0 && t >= seconds) return 0;
+        if (seconds > 0 && t >= seconds) {
+            dev.wr(mmCUR_CONTROL, 0);
+            return 0;
+        }
     }
 }
 } // namespace dmadesk
@@ -1723,7 +1780,7 @@ int main(int argc, char **argv) {
                                 dev.rd(mmGRPH_PRIMARY_SURFACE_ADDRESS);
         if (scanout) {
             const bool ok = dmadesk::open(scanMc, so.W, so.H, so.pitch);
-            const int r = ok ? dmadesk::scanout_mirror(video.fps, video.seconds) : 1;
+            const int r = ok ? dmadesk::scanout_mirror(dev, video.fps, video.seconds) : 1;
             atom::destroy(ctx);
             return r;
         }

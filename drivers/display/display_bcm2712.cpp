@@ -2784,6 +2784,12 @@ bool scanout_view(ScanoutView &out) noexcept {
     out.height = r.height;
     out.pitch = r.pitch;
     out.flip = d.scan_arm_frcnt;
+    const auto &c = d.pointer.rect;
+    out.cursor = d.hvs_cursor_ready && d.cursor_memory.valid() && c.width > 0 && c.height > 0
+                     ? d.cursor_memory.phys + d.cursor_storage.current * cursor::bank_bytes : 0u;
+    out.cursor_x = c.x, out.cursor_y = c.y;
+    out.cursor_w = uint32_t(c.width), out.cursor_h = uint32_t(c.height);
+    out.cursor_pitch = cursor::row_bytes(uint32_t(c.width));
     if (d.fb_lock) kpi_IOLockUnlock(d.fb_lock);
     return true;
 }

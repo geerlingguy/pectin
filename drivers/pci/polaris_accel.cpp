@@ -243,8 +243,15 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
     if (selector == 8) { // the Pi's scanout, for a mirror that reads it over PCIe
         display::ScanoutView v{};
         if (!display::scanout_view(v)) return kIOReturnNotReady;
-        args->scalarOutputCount = 4;
         out[0] = platform::phys_to_bcm2712_dma(v.phys), out[1] = v.width | uint64_t(v.height) << 32, out[2] = v.pitch, out[3] = v.flip;
+        if (args->scalarOutputCount >= 7) { // and the hardware cursor
+            out[4] = v.cursor ? platform::phys_to_bcm2712_dma(v.cursor) : 0;
+            out[5] = uint32_t(v.cursor_x) | uint64_t(uint32_t(v.cursor_y)) << 32;
+            out[6] = v.cursor_w | uint64_t(v.cursor_h) << 16 | uint64_t(v.cursor_pitch) << 32;
+            args->scalarOutputCount = 7;
+        } else {
+            args->scalarOutputCount = 4;
+        }
         return kIOReturnSuccess;
     }
     if (selector && selector != 3 && !a->ready) return kIOReturnNotReady;
