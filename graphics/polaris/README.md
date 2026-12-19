@@ -77,7 +77,15 @@ threadgroup count times the threadgroup size, also for `dispatchThreads:`.
   `-newPectinCompositorPipelineWithKey:format:error:`; `pectin-aco --mfws`
   compiles a set of common draw kinds and reports their size, and
   `polaris-metal-test --compositor` runs some offscreen against a CPU model.
-  Nothing in WindowServer uses them yet.
+  With `MFWSP_FMT_V3D` the kernels read and write WindowServer's surfaces in
+  place: each access finds its page in the V3D's own page table (a flat table
+  at physical 0x06400000 on the Pi 5) and reaches Pi RAM over PCIe through the
+  AGP aperture. mfws can capture real draws (`/private/tmp/pectin_ws_capture`,
+  `graphics/compositor/mfws_capture.h`) for `polaris-metal-test --replay` and
+  `--replay-v3d`. In WindowServer, touching `/private/tmp/pectin_ws_rx` sends
+  draws whose textures are all GPU surfaces to the RX 580
+  (`graphics/metal/polaris_rx.inc`); it drains the V3D before each one and
+  waits for the card, so it is a correctness step, not yet a speed-up.
 
 ## Build and run
 

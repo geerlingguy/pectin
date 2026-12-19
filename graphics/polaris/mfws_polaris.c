@@ -456,3 +456,9 @@ mfwsp_compile(uint64_t key, int dst_fmt, bool print_nir, bool disasm, struct pac
 /* struct mfwsp_header's users (tests) fill the parameter block by these offsets */
 _Static_assert(offsetof(struct draw_params, tex[1]) == 32 && offsetof(struct draw_params, blend) == 64,
                "draw_params layout: tex[0] at 0, tex[1] at 32, blend at 64");
+/* mfws hands WindowServer's draws to the kernels in this layout (mfws.h, struct mfws_rx_header) */
+_Static_assert(sizeof(struct mfws_rx_header) == sizeof(struct mfwsp_header) &&
+                  offsetof(struct mfws_rx_header, va) == offsetof(struct mfwsp_header, va) &&
+                  offsetof(struct mfws_rx_header, size) == offsetof(struct mfwsp_header, size) &&
+                  offsetof(struct mfws_rx_header, write_mask) == offsetof(struct mfwsp_header, write_mask),
+               "struct mfws_rx_header matches struct mfwsp_header");

@@ -6421,6 +6421,7 @@ static BOOL rv_blit_copy_rows(PectinV3DCommandBuffer *cb, PectinV3DBuffer *dst, 
 @end
 
 #include "mfws_glue.inc"   /* V3D back end: rv_gpu_try(), mfws_flush() (PECTIN_WS_GPU=0: off) */
+#include "polaris_rx.inc"   /* RX 580 compositing hook for mfws (opt-in: /private/tmp/pectin_ws_rx) */
 static void rv_ws_air_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* 2l: the tile functions' bindings (-setTile*:) live on an internal compute encoder of the
  * command buffer; -dispatchThreadsPerTile: runs the tile render pipeline's kernel there. */

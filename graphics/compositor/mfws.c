@@ -1306,6 +1306,172 @@ cap_record_locked(uint64_t key, const struct stage_draw *n, const void *dp, uint
    g_cap.have = true;
 }
 
+/* RX 580 compositing (mfws.h). */
+static void cap_sync_locked(uint32_t handle);
+static int (*g_rx_fn)(const struct mfws_rx_draw *);
+static struct {
+   bool on;
+   uint64_t check_us, last_log_us;
+   uint64_t draws, declined, failed, us, drain_us, px;
+   float *rec;
+   uint32_t rec_cap; /* floats */
+} g_rx; /* under g_lock */
+
+/* polaris_rx.inc's log lines, into mfws's log (any thread) */
+int
+mfws_rx_logf(const char *fmt, ...)
+{
+   if (!g_log)
+      return 0;
+   va_list ap;
+   va_start(ap, fmt);
+   vfprintf(g_log, fmt, ap);
+   va_end(ap);
+   fputc('\n', g_log);
+   fflush(g_log);
+   return 1;
+}
+
+void
+mfws_set_rx(int (*fn)(const struct mfws_rx_draw *))
+{
+   pthread_mutex_lock(&g_lock);
+   g_rx_fn = fn;
+   pthread_mutex_unlock(&g_lock);
+}
+
+static bool
+rx_poll_locked(void)
+{
+   const uint64_t now = now_us();
+   if (!g_rx.check_us || now - g_rx.check_us > 500000u) {
+      g_rx.check_us = now;
+      struct stat st;
+      const bool on = g_rx_fn && stat("/private/tmp/pectin_ws_rx", &st) == 0;
+      if (on != g_rx.on)
+         logf_("mfws: RX 580 compositing %s", on ? "on" : "off");
+      g_rx.on = on;
+   }
+   if (g_rx.on && now - g_rx.last_log_us > 5000000u) {
+      if (g_rx.last_log_us)
+         logf_("rx: %llu draws (%llu Mpx) on the RX 580, %llu declined, %llu failed, %.1f ms run + %.1f ms V3D drain",
+               (unsigned long long)g_rx.draws, (unsigned long long)(g_rx.px >> 20), (unsigned long long)g_rx.declined,
+               (unsigned long long)g_rx.failed, g_rx.us / 1e3, g_rx.drain_us / 1e3);
+      g_rx.last_log_us = now;
+   }
+   return g_rx.on;
+}
+
+/* The draw on the RX 580, in place; false = the V3D draws it (nothing was written). */
+static bool
+rx_draw_locked(uint64_t key, const struct mfws_draw *d, const struct stage_draw *n, const void *dp,
+               uint32_t param_bytes, struct mf_bo *const tb[2], const uint32_t tb_off[2], const bool foreign[2],
+               uint32_t ntri, int x0, int y0, int x1, int y1, unsigned wm)
+{
+   const int fmt = d->dst.fmt;
+   if (fmt != MFWS_FMT_BGRA8 && fmt != MFWS_FMT_RGBA8 && fmt != MFWS_FMT_XR10 && fmt != MFWS_FMT_RGBA16F)
+      return false;
+   const uint32_t bpp = fmt == MFWS_FMT_RGBA16F ? 8u : 4u;
+   if (!d->dst.handle || !d->dst.va || (uint64_t)d->dst.pitch * d->dst.height > d->dst.len - (uint64_t)d->dst.bo_offset)
+      return false;
+   for (int t = 0; t < 2; t++)
+      if (n->used[t] && (!foreign[t] || !tb[t] || !tb[t]->offset))
+         return false; /* CPU-only textures are staged for the V3D: leave those draws to it */
+   /* the V3D's fixed-function blend: in the shader instead */
+   if (KEY_BLEND(key)) {
+      key &= ~((1ull << 25) | (15ull << 27));
+      key |= (uint64_t)(d->blend == MFWS_BLEND_SOVER ? SB_SOVER : SB_STATE) << 27;
+   }
+   struct mfws_rx_draw r = { .key = key, .dst_fmt = fmt, .check_only = 1 };
+   if (!g_rx_fn(&r)) {
+      g_rx.declined++;
+      return false;
+   }
+   const uint32_t need = 16 + ntri * 3 * 10;
+   if (need > g_rx.rec_cap) {
+      float *v = realloc(g_rx.rec, need * sizeof(float));
+      if (!v)
+         return false;
+      g_rx.rec = v;
+      g_rx.rec_cap = need;
+   }
+   struct mfws_rx_header *h = (struct mfws_rx_header *)g_rx.rec;
+   float *o = g_rx.rec + 16;
+   uint32_t nt = 0;
+   float bx0 = 1e30f, by0 = 1e30f, bx1 = -1e30f, by1 = -1e30f;
+   for (uint32_t t = 0; t < ntri; t++) {
+      const uint32_t i0 = d->strip ? t : t * 3;
+      const uint32_t idx[3] = { i0, i0 + 1, i0 + 2 };
+      if (d->vok && (!d->vok[idx[0]] || !d->vok[idx[1]] || !d->vok[idx[2]]))
+         continue;
+      for (int k = 0; k < 3; k++) {
+         const struct mfws_vertex *v = &d->verts[idx[k]];
+         float *q = o + (nt * 3 + k) * 10;
+         q[0] = v->x; q[1] = v->y; q[2] = v->u0; q[3] = v->v0; q[4] = v->u1; q[5] = v->v1;
+         q[6] = v->r; q[7] = v->g; q[8] = v->b; q[9] = v->a;
+         bx0 = fminf(bx0, v->x); by0 = fminf(by0, v->y); bx1 = fmaxf(bx1, v->x); by1 = fmaxf(by1, v->y);
+      }
+      nt++;
+   }
+   if (x0 < 0) x0 = 0;
+   if (y0 < 0) y0 = 0;
+   if (x1 > (int)d->dst.width) x1 = (int)d->dst.width;
+   if (y1 > (int)d->dst.height) y1 = (int)d->dst.height;
+   int ox = (int)floorf(bx0), oy = (int)floorf(by0), ex = (int)ceilf(bx1) + 1, ey = (int)ceilf(by1) + 1;
+   if (ox < x0) ox = x0;
+   if (oy < y0) oy = y0;
+   if (ex > x1) ex = x1;
+   if (ey > y1) ey = y1;
+   if (!nt || ex <= ox || ey <= oy)
+      return true; /* nothing to draw */
+   memset(h, 0, sizeof(*h));
+   h->ox = ox; h->oy = oy;
+   h->clip[0] = x0; h->clip[1] = y0; h->clip[2] = x1; h->clip[3] = y1;
+   h->ntri = (int32_t)nt;
+   h->dst_pitch = (int32_t)d->dst.pitch;
+   h->write_mask = wm == 15 ? 0 : (int32_t)wm;
+   for (int t = 0; t < 2; t++)
+      if (n->used[t]) {
+         h->va[t] = tb[t]->offset + tb_off[t];
+         h->size[t] = tb[t]->size - tb_off[t];
+      }
+   h->va[2] = d->dst.va + d->dst.bo_offset;
+   h->size[2] = d->dst.pitch * d->dst.height;
+   (void)bpp;
+   r.check_only = 0;
+   r.rec = h;
+   r.rec_bytes = (16 + nt * 3 * 10) * sizeof(float);
+   r.params = dp;
+   r.param_bytes = param_bytes;
+   r.groups_x = (uint32_t)(ex - ox + 7) / 8;
+   r.groups_y = (uint32_t)(ey - oy + 7) / 8;
+   /* the V3D finishes what it has queued for these surfaces, and CPU writes reach RAM */
+   const uint64_t t0 = now_us();
+   flush_locked();
+   if (g_pclear.active)
+      pclear_submit_locked();
+   wait_all_locked();
+   if (g_dead)
+      return false;
+   for (int t = 0; t < 2; t++)
+      if (n->used[t])
+         cap_sync_locked(tb[t]->handle);
+   cap_sync_locked(d->dst.handle);
+   const uint64_t t1 = now_us();
+   const bool ok = g_rx_fn(&r) != 0;
+   const uint64_t t2 = now_us();
+   cap_sync_locked(d->dst.handle); /* drop CPU cache lines the RX 580 wrote behind */
+   g_rx.drain_us += t1 - t0;
+   g_rx.us += t2 - t1;
+   if (!ok) {
+      g_rx.failed++;
+      return false;
+   }
+   g_rx.draws++;
+   g_rx.px += (uint64_t)(ex - ox) * (uint64_t)(ey - oy);
+   return true;
+}
+
 static int
 draw_locked(const struct mfws_draw *d)
 {
@@ -1735,6 +1901,12 @@ draw_locked(const struct mfws_draw *d)
    if (n.op == MFWS_OP_COPY_CLAMP || n.op == MFWS_OP_CS_BLUR || n.op == MFWS_OP_HDR_BACKDROP_QUARTER)
       memcpy(dp->copy_rc, d->copy_rc, sizeof(dp->copy_rc));
 
+   if (!g_cap.armed && !tiled && !cp_key && rx_poll_locked()) {
+      const bool foreign[2] = { !use_big[0] && !staged[0], !use_big[1] && !staged[1] };
+      if (rx_draw_locked(key | (uint64_t)((f16 && d->unbounded) ? 1u : 0u) << 44, d, &n, dp, param_need, tb, tb_off,
+                         foreign, ntri, x0, y0, x1, y1, wm))
+         return 1;
+   }
    if (g_cap.armed)
       cap_record_locked(key | cp_key | (uint64_t)((f16 && d->unbounded) ? 1u : 0u) << 44 | (uint64_t)tiled << 46, &n, dp,
                         param_need, d, ntri, x0, y0, x1, y1, wm);

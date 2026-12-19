@@ -293,6 +293,29 @@ int mfws_submit_async(void);
 
 /* Submit pending GPU work and wait for it. */
 void mfws_flush(void);
+
+/* RX 580 compositing (Pi 5 + a Polaris card, opt-in: /private/tmp/pectin_ws_rx exists). A draw whose
+ * textures are all GPU surfaces can run on the RX 580 instead of the V3D: mfws drains the V3D, then calls
+ * the hook, which runs graphics/polaris/mfws_polaris.c's kernel for (key, dst_fmt | MFWSP_FMT_V3D) and
+ * waits. The kernel reads and writes the surfaces in place by V3D address. rec is struct mfwsp_header
+ * (same layout as mfws_rx_header) followed by 3 * ntri vertices of 10 floats in destination pixels.
+ * check_only: only say whether the kernel exists (nothing is drained yet). */
+struct mfws_rx_header {
+   int32_t ox, oy, clip[4], ntri, dst_pitch, write_mask;
+   uint32_t va[3], size[3];
+   int32_t pad;
+};
+struct mfws_rx_draw {
+   uint64_t key;
+   int dst_fmt;
+   int check_only;
+   const struct mfws_rx_header *rec;
+   uint32_t rec_bytes;
+   const void *params;
+   uint32_t param_bytes;
+   uint32_t groups_x, groups_y;
+};
+void mfws_set_rx(int (*fn)(const struct mfws_rx_draw *));
 /* Runs first in every mfws_flush and mfws_flush_for, for work queued outside mfws; NULL clears. */
 void mfws_set_pre_flush(void (*fn)(void));
 /* clearkeep: submit and wait for everything, like mfws_flush, except a held clear (clearfold) whose
