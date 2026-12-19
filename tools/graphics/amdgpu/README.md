@@ -45,6 +45,16 @@ The scanout buffer is linear XRGB8888 at VRAM offset 16 MiB. DisplayPort is not 
 
 `desktop` needs no kernel display driver. It creates a virtual display through WindowServer's private `CGVirtualDisplay` interface (the same one Chromium's display tests use), captures that display with ScreenCaptureKit and copies each changed rectangle into the scanout surface. The CPU moves every pixel, so expect a usable desktop rather than smooth video. Run it from Terminal in the Pi's desktop session after `modeset`, and allow Screen & System Audio Recording for Terminal when macOS asks. The display goes away when the tool exits.
 
+`desktop --scanout` mirrors the Pi's own display instead: the card's DMA engine reads the Pi's scanout buffer straight out of Pi RAM (the kernel's accelerator names it) and shows the Pi's cursor as the card's hardware cursor. It needs `gfx-init` first, but no virtual display, no Screen Recording permission and no work from WindowServer. [desk-auto.sh](desk-auto.sh) waits for a display on an HDMI or DVI port, sets its preferred mode and mirrors. To keep it running without a Terminal window, install it as a login item (a LaunchAgent in `~/Library/LaunchAgents`, no admin rights needed):
+
+```
+sh desk-agent.sh install ~/pectin-amdgpu
+sh desk-agent.sh status
+sh desk-agent.sh uninstall
+```
+
+The agent waits until `gfx-init` has run after each boot. Its log is `~/Library/Logs/pectin-desk.log`. It calls `sudo pectin-amdgpu`, so that command must not ask for a password.
+
 This is a stopgap. A native display would be an IOMobileFramebuffer service for the card in the kext, with mode setting in the kernel.
 
 ## Graphics engine
