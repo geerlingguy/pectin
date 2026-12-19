@@ -995,12 +995,20 @@ static void host_open(void) {
     gHost.minBytes = m ? strtoull(m, NULL, 0) : (16u << 10);
     const char *c = getenv("PECTIN_POLARIS_HOST_CACHED");
     gHost.cached = c && atoi(c);
+    /* contiguous RAM: after the desktop has been up a while a big block may
+     * not be free, so try smaller ones down to 2 MiB */
     uint64_t in = mib << 20, out[2] = {0, 0};
-    uint32_t n = 2;
-    if (IOConnectCallScalarMethod(gPol.conn, 6, &in, 1, out, &n) != KERN_SUCCESS) {
-        polaris_log("no host memory (kernel without HOSTALLOC, or gfx-init without a GART)");
+    kern_return_t hk = KERN_FAILURE;
+    for (; in >= (2u << 20); in >>= 1) {
+        uint32_t n = 2;
+        hk = IOConnectCallScalarMethod(gPol.conn, 6, &in, 1, out, &n);
+        if (hk == KERN_SUCCESS) break;
+    }
+    if (hk != KERN_SUCCESS) {
+        fprintf(stderr, "PectinPolaris: no host memory (HOSTALLOC 0x%x); using PCIe CPU copies\n", hk);
         return;
     }
+    mib = in >> 20;
     gHost.index = out[1];
     mach_vm_address_t addr = 0;
     mach_vm_size_t size = 0;
@@ -1177,6 +1185,7 @@ static int polaris_open(io_service_t service) {
     uint64_t _syncedHash; /* hash of the host copy when it last matched VRAM */
     BOOL _synced;
     uint64_t _preparedGen, _writtenGen; /* commits that uploaded it / that the GPU wrote it in */
+    uint64_t _readGen, _writeOnlyGen; /* a commit that reads it / that only writes it (no upload) */
     uint64_t _writtenStart, _writtenEnd;
 }
 @end
@@ -1242,6 +1251,12 @@ static void verify_forget(PectinPolarisBuffer *b) {
 - (void)prepareForGPU {
     if (!_host || _preparedGen == gPol.commitGen) return;
     _preparedGen = gPol.commitGen;
+    if (_readGen != gPol.commitGen) {
+        /* only written (whole 8-byte words, by blits): nothing of the host
+         * copy is needed in VRAM; the written range is read back after */
+        _writeOnlyGen = gPol.commitGen;
+        return;
+    }
     if (_synced && _readOnlyHost) return;
     const uint64_t h = hash_bytes_timed(_host, _hostBytes);
     if (_synced && h == _syncedHash) return;
@@ -1301,6 +1316,11 @@ static void verify_forget(PectinPolarisBuffer *b) {
         vram_read_parallel(_host + start, _offset + start, end - start);
         gStats.readT += now_s() - t0;
         gStats.readBytes += end - start;
+    }
+    if (_writeOnlyGen == gPol.commitGen) {
+        /* VRAM outside the written range never got the host copy */
+        _synced = NO;
+        return;
     }
     _syncedHash = hash_bytes_timed(_host, _hostBytes);
     _synced = YES;
@@ -1821,6 +1841,19 @@ POLARIS_FORWARDING("MTLComputeCommandEncoder", "MTLCommandEncoder")
 
 
 /* Uploads what an operation reads or writes in part. Holds gpuLock. */
+/* Marks the buffers an operation reads (before any prepare_op of the commit):
+ * dispatch bindings always count as read; a blit destination doesn't when it
+ * covers whole 8-byte words (the readback granule). */
+static void mark_reads(const PolarisOp *op) {
+    const uint64_t gen = gPol.commitGen;
+    if (op->kind == OpDispatch) {
+        for (uint32_t s = 0; s < kSlots; ++s)
+            if (op->dispatch->buf[s]) op->dispatch->buf[s]->_readGen = gen;
+        return;
+    }
+    if (op->src) op->src->_readGen = gen;
+    if (op->dst && ((op->dstOffset | op->length) & 7)) op->dst->_readGen = gen;
+}
 static void prepare_op(const PolarisOp *op) {
     if (op->kind == OpDispatch) {
         prepare_dispatch(op);
@@ -2229,6 +2262,7 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
     ++gPol.commitGen;
     int ok = !_encodeFailed;
     const double t0 = now_s();
+    for (uint32_t i = 0; i < _opCount && ok; ++i) mark_reads(&_ops[i]);
     for (uint32_t i = 0; i < _opCount && ok; ++i) prepare_op(&_ops[i]);
     vram_barrier();
     const double t1 = now_s();
