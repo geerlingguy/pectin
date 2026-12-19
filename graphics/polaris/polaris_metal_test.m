@@ -879,7 +879,7 @@ typedef struct {
     __unsafe_unretained id<MTLComputePipelineState> pso; /* kept alive by replay's 'keep' */
     char err[160];
     unsigned draws, badDraws;
-    uint64_t px, badPx;
+    uint64_t px, badPx, chgPx, chgOk; /* chg: pixels the V3D's draw changed (the RX must too) */
     double worst, gpuMs;
 } RKind;
 
@@ -1129,13 +1129,19 @@ static int replay(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *dir, boo
             for (int x = 0; x < rw; x++) {
                 const size_t o = ((size_t)y * rw + x) * h.dst_bpp;
                 double worstHere = 0;
+                bool changed = false;
                 for (int i = 0; i < 4; i++) {
                     const double g = replay_chan(h.dst_fmt, got + o, i), w = replay_chan(h.dst_fmt, after + o, i);
                     double d = fabs(g - w);
                     if (h.dst_fmt == MFWS_FMT_RGBA16F) d /= fmax(1.0, fabs(w));
                     if (d != d) d = 1e9;
                     worstHere = fmax(worstHere, d);
+                    double c = fabs(replay_chan(h.dst_fmt, before + o, i) - w);
+                    if (h.dst_fmt == MFWS_FMT_RGBA16F) c /= fmax(1.0, fabs(w));
+                    changed |= c > tol || c != c;
                 }
+                k->chgPx += changed;
+                k->chgOk += changed && worstHere <= tol;
                 k->worst = fmax(k->worst, worstHere);
                 if (worstHere > tol) {
                     bad++;
@@ -1159,18 +1165,24 @@ static int replay(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *dir, boo
     printf("\n===== Replay of captured WindowServer draws%s =====\n", inV3D ? " (RX 580 reading and writing V3D memory in place)" : "");
     printf("%u files, %u run on the RX 580, %u skipped (kernel can't do them yet), %u failed to run\n", files, ran,
            skipped, failedDraws);
-    printf("%-18s %-4s %6s %6s %10s %8s %8s %8s  %s\n", "key", "dst", "draws", "bad", "pixels", "bad px", "worst",
-           "ms/draw", "op in0 in1 fmt0 fmt1 sb tf");
+    printf("%-18s %-4s %6s %6s %10s %10s %8s %8s %8s  %s\n", "key", "dst", "draws", "bad", "pixels", "changed",
+           "bad px", "worst", "ms/draw", "op in0 in1 fmt0 fmt1 sb tf");
+    uint64_t allChg = 0, allChgOk = 0;
     for (int i = 0; i < nk; i++) {
         const RKind *k = &kinds[i];
-        printf("0x%016llx %-4d %6u %6u %10llu %8llu %8.4f %8.2f  %u %u %u %u %u %u %u%s%s\n", (unsigned long long)k->key,
-               k->dst, k->draws, k->badDraws, (unsigned long long)k->px, (unsigned long long)k->badPx, k->worst,
+        allChg += k->chgPx;
+        allChgOk += k->chgOk;
+        printf("0x%016llx %-4d %6u %6u %10llu %10llu %8llu %8.4f %8.2f  %u %u %u %u %u %u %u%s%s\n",
+               (unsigned long long)k->key, k->dst, k->draws, k->badDraws, (unsigned long long)k->px,
+               (unsigned long long)k->chgPx, (unsigned long long)k->badPx, k->worst,
                k->draws && k->pso ? k->gpuMs / k->draws : 0.0, KEY_OP(k->key), KEY_IN(k->key, 0), KEY_IN(k->key, 1),
                KEY_FMT(k->key, 0), KEY_FMT(k->key, 1), KEY_SB(k->key), KEY_TF(k->key), k->pso ? "" : "  NOT RUN: ",
                k->pso ? "" : k->err);
     }
     printf("\nRESULT: %llu of %llu compared pixels differ beyond tolerance (%.3f%%)\n", (unsigned long long)allBad,
            (unsigned long long)allPx, allPx ? 100.0 * allBad / allPx : 0.0);
+    printf("        %llu pixels changed by the V3D's draws, %llu of them (%.3f%%) match on the RX 580\n",
+           (unsigned long long)allChg, (unsigned long long)allChgOk, allChg ? 100.0 * allChgOk / allChg : 0.0);
     return 0;
 }
 
