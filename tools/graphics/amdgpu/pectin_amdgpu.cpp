@@ -27,6 +27,7 @@
 #include <cerrno>
 #include <csignal>
 #include <cstdarg>
+#include <ctime>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -41,6 +42,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
+#include <libkern/OSCacheControl.h>
 #endif
 
 bool g_atom_trace = false;
@@ -474,24 +476,29 @@ int host_test(int steps) {
     say("  mapped %llu KiB; word 0 = 0x%08x (want 0x600df00d)", (unsigned long long)size >> 10, hw[0]);
     if (steps < 5) return 0;
 
-    say("step 5: CPU writes word 1 = 0x5eed1234, GPU reads it into VRAM");
-    hw[1] = 0x5eed1234;
+    // values differ per run: a kept (reused) region still holds the last run's
+    const uint32_t seed = uint32_t(time(nullptr)) << 8;
+    say("step 5: CPU writes word 1 = 0x%08x (dsb only), GPU reads it into VRAM", seed | 1);
+    hw[1] = seed | 1;
     __asm__ volatile("dsb sy" ::: "memory");
     copy_dword(host + 4, g_fbMc + data + 8);
     if (!run("read CPU-written host word")) return 1;
-    say("  VRAM now 0x%08x (want 0x5eed1234)", vw[2]);
+    say("  VRAM now 0x%08x (want 0x%08x)", vw[2], seed | 1);
     if (steps < 6) return 0;
 
-    say("step 6: CPU writes a word on a page the GPU never touched (+4096 = 0x7e57c0de), GPU reads it,");
-    say("        then re-reads word 1 in a new submission");
-    hw[1024] = 0x7e57c0de;
+    say("step 6: CPU writes +4096 = 0x%08x (dsb only) and +8192 = 0x%08x (dsb + sys_dcache_flush),", seed | 2,
+        seed | 3);
+    say("        GPU reads both in one submission");
+    hw[1024] = seed | 2;
+    hw[2048] = seed | 3;
     __asm__ volatile("dsb sy" ::: "memory");
+    sys_dcache_flush((void *)(hw + 2048), 64);
     copy_dword(host + 4096, g_fbMc + data + 12);
-    if (!run("read untouched page")) return 1;
-    copy_dword(host + 4, g_fbMc + data + 24);
-    if (!run("re-read word 1")) return 1;
-    say("  untouched page: 0x%08x (want 0x7e57c0de); word 1 again: 0x%08x (want 0x5eed1234)", vw[3], vw[6]);
-    say("  CPU view: word 1 0x%08x, +4096 0x%08x", hw[1], hw[1024]);
+    copy_dword(host + 8192, g_fbMc + data + 24);
+    if (!run("read both")) return 1;
+    say("  +4096 (no flush): 0x%08x (want 0x%08x); +8192 (flushed): 0x%08x (want 0x%08x)", vw[3], seed | 2, vw[6],
+        seed | 3);
+    say("  CPU view: +4096 0x%08x, +8192 0x%08x", hw[1024], hw[2048]);
     say("RESULT: host memory steps done; exiting (a hang after this line is teardown)");
     return 0;
 }

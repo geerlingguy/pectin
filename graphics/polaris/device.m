@@ -43,6 +43,7 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <mach/mach_vm.h>
+#include <libkern/OSCacheControl.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
 #include <pthread.h>
@@ -362,47 +363,39 @@ static void vram_read_parallel(void *dst, uint64_t offset, uint64_t n) {
 static void vram_write(uint64_t offset, const void *src, uint64_t n) { vram_write_any(offset, src, n); }
 
 /* --- host memory (selector 6 HOSTALLOC): contiguous Pi RAM the GPU reaches
- * through its GART. Uploads and readbacks go through it with one GPU copy
- * each, instead of CPU accesses across PCIe (~100 MB/s). The mapping is
- * write-combined (uncached), or with PECTIN_POLARIS_HOST_CACHED=1 cacheable
- * with cache maintenance around GPU use. --- */
+ * at its PCIe bus address (gfx-init's AGP aperture). Uploads and readbacks
+ * go through it with one GPU copy each, instead of CPU accesses across PCIe
+ * (~100 MB/s). Mapped write-combined, or cacheable with
+ * PECTIN_POLARIS_HOST_CACHED=1; lines are flushed around GPU use either way. --- */
 static struct {
     volatile uint8_t *cpu; /* NULL: no host memory (an older kernel, or it failed its check) */
     uint64_t mc, bytes, index, minBytes;
     int cached;
 } gHost;
-static inline void cache_lines(const volatile uint8_t *p, uint64_t n, int invalidate) {
-    const uintptr_t end = (uintptr_t)p + n;
-    for (uintptr_t a = (uintptr_t)p & ~63ull; a < end; a += 64) {
-        if (invalidate)
-            __asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
-        else
-            __asm__ volatile("dc cvac, %0" ::"r"(a) : "memory");
-    }
-    __asm__ volatile("dsb sy" ::: "memory");
-}
+/* Round 26/27 (host-test): a CPU store to the "write-combined" mapping was
+ * not visible to the GPU after a dsb, so the mapping behaves as cacheable:
+ * clean and invalidate the lines around every GPU use (sys_dcache_flush). */
 static void host_write(uint64_t offset, const void *src, uint64_t n) {
     volatile uint8_t *d = gHost.cpu + offset;
     if (gHost.cached) {
         memcpy((void *)d, src, n);
-        cache_lines(d, n, 0);
-        return;
+    } else {
+        const uint8_t *b = (const uint8_t *)src;
+        uint64_t i = 0;
+        for (; i + 64 <= n; i += 64) bar_put64(d + i, b + i);
+        for (; i + 8 <= n; i += 8) bar_put8(d + i, b + i);
+        if (n & 7) {
+            uint64_t last = 0;
+            memcpy(&last, b + i, n & 7);
+            *(volatile uint64_t *)(d + i) = last;
+        }
     }
-    const uint8_t *b = (const uint8_t *)src;
-    uint64_t i = 0;
-    for (; i + 64 <= n; i += 64) bar_put64(d + i, b + i);
-    for (; i + 8 <= n; i += 8) bar_put8(d + i, b + i);
-    if (n & 7) {
-        uint64_t last = 0;
-        memcpy(&last, b + i, n & 7);
-        *(volatile uint64_t *)(d + i) = last;
-    }
-    vram_barrier();
+    sys_dcache_flush((void *)d, (size_t)((n + 7) & ~7ull));
 }
 static void host_read(void *dst, uint64_t offset, uint64_t n) {
     const volatile uint8_t *s = gHost.cpu + offset;
+    sys_dcache_flush((void *)s, (size_t)n); /* drop lines cached before the GPU wrote */
     if (gHost.cached) {
-        cache_lines(s, n, 1);
         memcpy(dst, (const void *)s, n);
         return;
     }
