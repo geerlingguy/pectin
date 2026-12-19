@@ -68,6 +68,16 @@ threadgroup count times the threadgroup size, also for `dispatchThreads:`.
 - **Model name from the PCI IDs.** The kernel sets `model` (from libdrm's
   `amdgpu.ids` for Polaris 11) and `VRAM,totalMB` on the GPU's PCI nub and the
   accelerator. System Information and the Metal device's `name` show it.
+- **Compositor kernels (in progress).** `mfws_polaris.c` turns the WindowServer
+  compositor's fragment shaders (`graphics/compositor/mfws_shaders.inc`, the
+  ones V3D runs) into compute kernels: an 8x8 pixel tile per 64-thread
+  workgroup, arranged as 2x2 quads so derivatives work, every thread walking
+  the draw's triangles in order and blending in the shader, then storing the
+  pixel once. The device makes them through a private method,
+  `-newPectinCompositorPipelineWithKey:format:error:`; `pectin-aco --mfws`
+  compiles a set of common draw kinds and reports their size, and
+  `polaris-metal-test --compositor` runs some offscreen against a CPU model.
+  Nothing in WindowServer uses them yet.
 
 ## Build and run
 

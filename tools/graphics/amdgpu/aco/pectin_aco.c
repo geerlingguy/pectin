@@ -24,6 +24,8 @@
 #include "mfcs_copy_bytes_air.h"
 #include "mfcs_fill_buffer_air.h"
 #include "paco_compile.h"
+#include "../../../../graphics/compositor/mfws.h"
+#include "../../../../graphics/polaris/mfws_polaris.h"
 
 static void *
 read_file(const char *path, size_t *size)
@@ -89,12 +91,55 @@ compile_all(const void *bitcode, size_t size, const unsigned local[3], const uin
    return bad ? 1 : 0;
 }
 
+/* --mfws: compile the RX 580 compositor kernels for common draw kinds (graphics/polaris/mfws_polaris.c) */
+static int
+compile_mfws(bool print_nir, bool disasm)
+{
+   static const struct {
+      const char *name;
+      unsigned op, in0, in1, fmt0, lin0, fmt1, lin1, blend, tf;
+      int dst;
+   } cases[] = {
+      {"fill", MFWS_OP_COLOR, MFWS_IN_WHT, MFWS_IN_WHT, 0, 0, 0, 0, MFWS_BLEND_NONE, 0, MFWS_FMT_RGBA16F},
+      {"fill sover", MFWS_OP_COLOR, MFWS_IN_WHT, MFWS_IN_WHT, 0, 0, 0, 0, MFWS_BLEND_SOVER, 0, MFWS_FMT_RGBA16F},
+      {"fill state bgra8", MFWS_OP_COLOR, MFWS_IN_WHT, MFWS_IN_WHT, 0, 0, 0, 0, MFWS_BLEND_STATE, 0, MFWS_FMT_BGRA8},
+      {"img h4 nearest", MFWS_OP_IMG, MFWS_IN_TEX, MFWS_IN_WHT, MFWS_FMT_RGBA16F_RAW, 0, 0, 0, MFWS_BLEND_NONE, 0, MFWS_FMT_RGBA16F},
+      {"img h4 linear sover", MFWS_OP_IMG, MFWS_IN_TEX, MFWS_IN_WHT, MFWS_FMT_RGBA16F, 1, 0, 0, MFWS_BLEND_SOVER, 0, MFWS_FMT_RGBA16F},
+      {"img bgra8 linear sover", MFWS_OP_IMG, MFWS_IN_TEX, MFWS_IN_WHT, MFWS_FMT_BGRA8, 1, 0, 0, MFWS_BLEND_SOVER, 0, MFWS_FMT_RGBA16F},
+      {"img bgra8 -> bgra8", MFWS_OP_IMG, MFWS_IN_TEX, MFWS_IN_WHT, MFWS_FMT_BGRA8, 0, 0, 0, MFWS_BLEND_SOVER, 0, MFWS_FMT_BGRA8},
+      {"img r8 mask", MFWS_OP_IMG, MFWS_IN_AAAA, MFWS_IN_WHT, MFWS_FMT_R8, 1, 0, 0, MFWS_BLEND_SOVER, 0, MFWS_FMT_RGBA16F},
+      {"mua", MFWS_OP_MUA, MFWS_IN_TEX, MFWS_IN_TEX, MFWS_FMT_RGBA16F, 1, MFWS_FMT_R8, 1, MFWS_BLEND_SOVER, 0, MFWS_FMT_RGBA16F},
+      {"sdf rim", MFWS_OP_SDF_RIM, MFWS_IN_REF, MFWS_IN_WHT, 0, 0, 0, 0, MFWS_BLEND_SOVER, 0, MFWS_FMT_RGBA16F},
+      {"glass", MFWS_OP_GLASS, MFWS_IN_WHT, MFWS_IN_WHT, 0, 0, 0, 0, MFWS_BLEND_SOVER, 0, MFWS_FMT_RGBA16F},
+      {"blur", MFWS_OP_BLUR, MFWS_IN_TEX, MFWS_IN_WHT, MFWS_FMT_RGBA16F_RAW, 1, 0, 0, MFWS_BLEND_NONE, 0, MFWS_FMT_RGBA16F},
+      {"img xr10 sover", MFWS_OP_IMG, MFWS_IN_TEX, MFWS_IN_WHT, MFWS_FMT_BGRA8, 1, 0, 0, MFWS_BLEND_SOVER, 0, MFWS_FMT_XR10},
+   };
+   int bad = 0;
+   for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      const uint64_t key = mfwsp_key(cases[i].op, cases[i].in0, cases[i].in1, cases[i].fmt0, cases[i].lin0,
+                                     cases[i].fmt1, cases[i].lin1, cases[i].blend, cases[i].tf, cases[i].dst);
+      char err[512] = "";
+      struct paco_kernel k;
+      if (!mfwsp_compile(key, cases[i].dst, print_nir, disasm, &k, err, sizeof(err))) {
+         printf("%-24s 0x%016llx FAILED: %s\n", cases[i].name, (unsigned long long)key, err);
+         bad++;
+         continue;
+      }
+      printf("%-24s 0x%016llx %5u dwords, %3u SGPRs, %3u VGPRs, scratch %u\n", cases[i].name,
+             (unsigned long long)key, k.h.code_dw, k.h.num_sgprs, k.h.num_vgprs, k.h.scratch_bytes_per_wave);
+      bad += k.h.scratch_bytes_per_wave != 0;
+      paco_kernel_free(&k);
+   }
+   return bad ? 1 : 0;
+}
+
 static void
 usage(void)
 {
    fprintf(stderr, "usage: pectin-aco [--air FILE --kernel NAME | --builtin fill_buffer|copy_bytes] [--local X,Y,Z] [--tg INDEX=BYTES] [--nir] "
                    "[--disasm] -o OUT.paco\n"
-                   "       pectin-aco --air FILE --all   (compile every kernel in FILE, report each)\n");
+                   "       pectin-aco --air FILE --all   (compile every kernel in FILE, report each)\n"
+                   "       pectin-aco --mfws [--nir] [--disasm]   (compile the RX 580 compositor kernels, report each)\n");
    exit(2);
 }
 
@@ -103,7 +148,7 @@ main(int argc, char **argv)
 {
    const char *air_path = NULL, *kernel = NULL, *out = NULL, *builtin = NULL;
    unsigned local[3] = {64, 1, 1};
-   bool print_nir = false, disasm = false, all = false;
+   bool print_nir = false, disasm = false, all = false, mfws = false;
    uint32_t tg_len[PACO_MAX_TG_BUFFERS] = {0};
    for (int i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "--air") && i + 1 < argc)
@@ -128,9 +173,13 @@ main(int argc, char **argv)
          disasm = true;
       else if (!strcmp(argv[i], "--all"))
          all = true;
+      else if (!strcmp(argv[i], "--mfws"))
+         mfws = true;
       else
          usage();
    }
+   if (mfws)
+      return compile_mfws(print_nir, disasm);
    if (all && air_path) {
       size_t size;
       void *bitcode = read_file(air_path, &size);

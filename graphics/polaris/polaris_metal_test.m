@@ -6,6 +6,7 @@
  *
  *   polaris-metal-test [path/to/PectinPolaris.bundle]
  *   polaris-metal-test --system    (the device Metal itself lists)
+ *   polaris-metal-test --system --compositor   (the RX 580 compositor's kernels against a CPU reference)
  */
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
@@ -18,6 +19,9 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <unistd.h>
+
+#include "../compositor/mfws.h"
+#include "mfws_polaris.h"
 
 static int failures = 0;
 
@@ -563,6 +567,306 @@ static int vram_scan(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     return totalBad ? 1 : 0;
 }
 
+
+/* --compositor: mfws draws as RX 580 compute kernels (mfws_polaris.h), offscreen, against a CPU model of
+ * the same draw: coverage with the same tie rule, varyings interpolated, the shader, the blend, the target's
+ * precision after every triangle. Vertex coordinates sit on a half-pixel grid, so coverage ties are exact on
+ * both sides. */
+typedef struct { float x, y, u0, v0, u1, v1, r, g, b, a; } CVtx;
+typedef struct {
+    const char *name;
+    unsigned op, in0, fmt0, lin0, blend;
+    int dst, w, h, clip[4], wmask, st[6];
+    int ntri;
+    CVtx v[24];
+    int tw, th; /* texture 0 size (0: none) */
+} CCase;
+
+static float cedge(const CVtx *a, const CVtx *c, float px, float py) {
+    const int swap = c->y < a->y || (c->y == a->y && c->x < a->x);
+    const CVtx *lo = swap ? c : a, *hi = swap ? a : c;
+    const float e = (hi->x - lo->x) * (py - lo->y) - (hi->y - lo->y) * (px - lo->x);
+    return swap ? -e : e;
+}
+static int cinside(float e, const CVtx *a, const CVtx *c, float sgn) {
+    const float dx = (c->x - a->x) * sgn, dy = (c->y - a->y) * sgn, es = e * sgn;
+    const int owns = dy > 0 || (dy == 0 && dx < 0);
+    return es > 0 || (es == 0 && owns);
+}
+static double csat(double v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+static double cq8(double v) { return floor(csat(v) * 255 + 0.5) / 255; }
+static double chalf(double v) { return (double)(__fp16)(float)v; }
+
+static void cfetch(const CCase *c, const uint8_t *tex, int pitch, int x, int y, double out[4]) {
+    x = x < 0 ? 0 : x >= c->tw ? c->tw - 1 : x;
+    y = y < 0 ? 0 : y >= c->th ? c->th - 1 : y;
+    const uint8_t *px = tex + (size_t)y * pitch;
+    if (c->fmt0 == MFWS_FMT_RGBA16F_RAW) {
+        const __fp16 *h = (const __fp16 *)(px + x * 8);
+        for (int i = 0; i < 4; i++) out[i] = h[i];
+    } else { /* BGRA8 */
+        const uint8_t *b = px + x * 4;
+        out[0] = b[2] / 255.0; out[1] = b[1] / 255.0; out[2] = b[0] / 255.0; out[3] = b[3] / 255.0;
+    }
+}
+static void csample(const CCase *c, const uint8_t *tex, int pitch, double u, double v, double out[4]) {
+    double s = u * c->tw, t = v * c->th;
+    if (!c->lin0) {
+        cfetch(c, tex, pitch, (int)floor(s), (int)floor(t), out);
+        return;
+    }
+    s -= 0.5; t -= 0.5;
+    const int x0 = (int)floor(s), y0 = (int)floor(t);
+    const double fx = s - x0, fy = t - y0;
+    double c00[4], c10[4], c01[4], c11[4];
+    cfetch(c, tex, pitch, x0, y0, c00); cfetch(c, tex, pitch, x0 + 1, y0, c10);
+    cfetch(c, tex, pitch, x0, y0 + 1, c01); cfetch(c, tex, pitch, x0 + 1, y0 + 1, c11);
+    for (int i = 0; i < 4; i++) {
+        const double top = c00[i] + (c10[i] - c00[i]) * fx, bot = c01[i] + (c11[i] - c01[i]) * fx;
+        out[i] = top + (bot - top) * fy;
+    }
+}
+static double cfactor(int f, double sc, double dc, double sa, double da) {
+    switch (f) {
+    case 0: return 0; case 1: return 1; case 2: return sc; case 3: return 1 - sc; case 4: return sa;
+    case 5: return 1 - sa; case 6: return dc; case 7: return 1 - dc; case 8: return da; case 9: return 1 - da;
+    case 10: return fmin(sa, 1 - da); default: return 1;
+    }
+}
+
+/* the CPU model: one pixel through every triangle in order */
+static void cpixel(const CCase *c, const uint8_t *tex, int tpitch, int x, int y, double cur[4]) {
+    const int f16 = c->dst == MFWS_FMT_RGBA16F;
+    if (x < c->clip[0] || y < c->clip[1] || x >= c->clip[2] || y >= c->clip[3]) return;
+    const float px = x + 0.5f, py = y + 0.5f;
+    for (int t = 0; t < c->ntri; t++) {
+        const CVtx *v = &c->v[3 * t];
+        const float area = cedge(&v[0], &v[1], v[2].x, v[2].y);
+        if (area == 0) continue;
+        const float sgn = area < 0 ? -1.0f : 1.0f;
+        const float e0 = cedge(&v[1], &v[2], px, py), e1 = cedge(&v[2], &v[0], px, py), e2 = cedge(&v[0], &v[1], px, py);
+        if (!cinside(e0, &v[1], &v[2], sgn) || !cinside(e1, &v[2], &v[0], sgn) || !cinside(e2, &v[0], &v[1], sgn))
+            continue;
+        const double w0 = (double)e0 / area, w1 = (double)e1 / area, w2 = (double)e2 / area;
+        const double col[4] = {w0 * v[0].r + w1 * v[1].r + w2 * v[2].r, w0 * v[0].g + w1 * v[1].g + w2 * v[2].g,
+                               w0 * v[0].b + w1 * v[1].b + w2 * v[2].b, w0 * v[0].a + w1 * v[1].a + w2 * v[2].a};
+        const double u = w0 * v[0].u0 + w1 * v[1].u0 + w2 * v[2].u0, vv = w0 * v[0].v0 + w1 * v[1].v0 + w2 * v[2].v0;
+        double out[4];
+        if (c->op == MFWS_OP_IMG) {
+            double tc[4];
+            csample(c, tex, tpitch, u, vv, tc);
+            for (int i = 0; i < 4; i++) out[i] = tc[i] * col[i];
+        } else {
+            for (int i = 0; i < 4; i++) out[i] = col[i];
+        }
+        double d[4], res[4];
+        for (int i = 0; i < 4; i++) d[i] = f16 ? csat(cur[i]) : cur[i];
+        if (c->blend == MFWS_BLEND_NONE) {
+            for (int i = 0; i < 4; i++) res[i] = f16 ? csat(out[i]) : out[i];
+        } else if (c->blend == MFWS_BLEND_SOVER) {
+            const double sa = csat(out[3]);
+            for (int i = 0; i < 4; i++) res[i] = csat(csat(out[i]) + d[i] * (1 - sa));
+        } else { /* STATE */
+            double s4[4];
+            for (int i = 0; i < 4; i++) s4[i] = csat(out[i]);
+            for (int i = 0; i < 4; i++) {
+                const double fs = cfactor(i == 3 ? c->st[3] : c->st[0], s4[i], d[i], s4[3], d[3]);
+                const double fd = cfactor(i == 3 ? c->st[4] : c->st[1], s4[i], d[i], s4[3], d[3]);
+                const int op = i == 3 ? c->st[5] : c->st[2];
+                const double a = s4[i] * fs, b = d[i] * fd;
+                res[i] = csat(op == 1 ? a - b : op == 2 ? b - a : op == 3 ? fmin(a, b) : op == 4 ? fmax(a, b) : a + b);
+            }
+        }
+        for (int i = 0; i < 4; i++) {
+            const int on = !c->wmask || (c->wmask & (8 >> i));
+            const double r = on ? res[i] : cur[i];
+            cur[i] = f16 ? chalf(r) : cq8(r);
+        }
+    }
+}
+
+static void quad(CCase *c, float x0, float y0, float x1, float y1, const float col[4][4]) {
+    /* corners 0 (x0 y0), 1 (x1 y0), 2 (x0 y1), 3 (x1 y1); uv 0..1 */
+    const float xs[4] = {x0, x1, x0, x1}, ys[4] = {y0, y0, y1, y1}, us[4] = {0, 1, 0, 1}, vs[4] = {0, 0, 1, 1};
+    static const int idx[6] = {0, 1, 2, 2, 1, 3};
+    for (int k = 0; k < 6; k++) {
+        const int i = idx[k];
+        c->v[3 * c->ntri + k] = (CVtx){xs[i], ys[i], us[i], vs[i], us[i], vs[i], col[i][0], col[i][1], col[i][2], col[i][3]};
+    }
+    c->ntri += 2;
+}
+
+static int compositor_test(id<MTLDevice> dev, id<MTLCommandQueue> q) {
+    SEL sel = @selector(newPectinCompositorPipelineWithKey:format:error:);
+    if (![dev respondsToSelector:sel]) {
+        fprintf(stderr, "this PectinPolaris has no compositor kernels\n");
+        return 1;
+    }
+    enum { NCASE = 7 };
+    static CCase cs[NCASE];
+    memset(cs, 0, sizeof cs);
+    const float grad[4][4] = {{1, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1}, {1, 1, 1, 1}};
+    const float half[4][4] = {{0.5f, 0, 0, 0.5f}, {0, 0.5f, 0, 0.5f}, {0, 0, 0.5f, 0.5f}, {0.25f, 0.25f, 0.25f, 0.5f}};
+    const float tint[4][4] = {{0.8f, 0.8f, 0.8f, 0.8f}, {0.8f, 0.8f, 0.8f, 0.8f}, {0.8f, 0.8f, 0.8f, 0.8f}, {0.8f, 0.8f, 0.8f, 0.8f}};
+    const float white[4][4] = {{1, 1, 1, 1}, {1, 1, 1, 1}, {1, 1, 1, 1}, {1, 1, 1, 1}};
+    CCase *c = &cs[0];
+    *c = (CCase){"fill, gradient quad, RGBA16F", MFWS_OP_COLOR, MFWS_IN_WHT, 0, 0, MFWS_BLEND_NONE, MFWS_FMT_RGBA16F, 48, 40, {0, 0, 48, 40}};
+    quad(c, 4, 3, 44, 35, grad);
+    c = &cs[1];
+    *c = (CCase){"fill, source-over, clipped", MFWS_OP_COLOR, MFWS_IN_WHT, 0, 0, MFWS_BLEND_SOVER, MFWS_FMT_RGBA16F, 48, 40, {10, 8, 30, 25}};
+    quad(c, 4.5f, 3.5f, 44, 35, half);
+    c = &cs[2];
+    *c = (CCase){"two overlapping quads, one draw, source-over", MFWS_OP_COLOR, MFWS_IN_WHT, 0, 0, MFWS_BLEND_SOVER, MFWS_FMT_RGBA16F, 48, 40, {0, 0, 48, 40}};
+    quad(c, 2, 2, 30, 30, half);
+    quad(c, 14, 10, 46, 38, half);
+    c = &cs[3];
+    *c = (CCase){"triangle fan, shared diagonal edges, source-over", MFWS_OP_COLOR, MFWS_IN_WHT, 0, 0, MFWS_BLEND_SOVER, MFWS_FMT_RGBA16F, 48, 40, {0, 0, 48, 40}};
+    {
+        const float rim[7][2] = {{40, 4}, {44, 20}, {40, 36}, {8, 36}, {4, 20}, {8, 4}, {40, 4}};
+        for (int i = 0; i < 6; i++) {
+            const int rev = i == 2; /* one triangle wound the other way */
+            const float *p = rim[rev ? i + 1 : i], *n = rim[rev ? i : i + 1];
+            c->v[3 * i + 0] = (CVtx){24, 20, 0, 0, 0, 0, 0.5f, 0.25f, 0, 0.5f};
+            c->v[3 * i + 1] = (CVtx){p[0], p[1], 0, 0, 0, 0, 0, 0.5f, 0.25f, 0.5f};
+            c->v[3 * i + 2] = (CVtx){n[0], n[1], 0, 0, 0, 0, 0.25f, 0, 0.5f, 0.5f};
+        }
+        c->ntri = 6;
+    }
+    c = &cs[4];
+    *c = (CCase){"image, RGBA16F texture, nearest", MFWS_OP_IMG, MFWS_IN_TEX, MFWS_FMT_RGBA16F_RAW, 0, MFWS_BLEND_NONE, MFWS_FMT_RGBA16F, 48, 40, {0, 0, 48, 40}};
+    c->tw = 16; c->th = 16;
+    quad(c, 3, 5, 45, 37, tint);
+    c = &cs[5];
+    *c = (CCase){"image, BGRA8 texture, bilinear, source-over into BGRA8", MFWS_OP_IMG, MFWS_IN_TEX, MFWS_FMT_BGRA8, 1, MFWS_BLEND_SOVER, MFWS_FMT_BGRA8, 48, 40, {0, 0, 48, 40}};
+    c->tw = 16; c->th = 12;
+    quad(c, 3.5f, 2, 41, 39.5f, white);
+    c = &cs[6];
+    *c = (CCase){"fill, Metal blend state, BGRA8, write mask RGB", MFWS_OP_COLOR, MFWS_IN_WHT, 0, 0, MFWS_BLEND_STATE, MFWS_FMT_BGRA8, 48, 40, {0, 0, 48, 40}, 8 | 4 | 2, {1, 5, 0, 1, 5, 0}};
+    quad(c, 6, 6, 40, 30, half);
+
+    printf("\n===== Compositor kernels (RX 580) =====\n");
+    for (int n = 0; n < NCASE; n++) {
+        c = &cs[n];
+        const int f16 = c->dst == MFWS_FMT_RGBA16F, bpp = f16 ? 8 : 4;
+        const int pitch = c->w * bpp + 64;
+        const uint64_t key = mfwsp_key(c->op, c->in0, MFWS_IN_WHT, c->fmt0, c->lin0, 0, 0, c->blend, MFWS_TF_NONE, c->dst);
+        NSError *err = nil;
+        const double t0 = now_s();
+        id<MTLComputePipelineState> pso = ((id (*)(id, SEL, uint64_t, int, NSError **))objc_msgSend)(dev, sel, key, c->dst, &err);
+        const double compileMs = (now_s() - t0) * 1e3;
+        if (!pso) {
+            check(NO, [NSString stringWithFormat:@"%s: compile (%s)", c->name, err.localizedDescription.UTF8String]);
+            continue;
+        }
+        /* draw record */
+        const size_t recBytes = sizeof(struct mfwsp_header) + (size_t)c->ntri * 3 * sizeof(CVtx);
+        id<MTLBuffer> rec = [dev newBufferWithLength:recBytes options:MTLResourceStorageModeShared];
+        struct mfwsp_header *hd = rec.contents;
+        float bx0 = 1e9f, by0 = 1e9f, bx1 = -1e9f, by1 = -1e9f;
+        for (int i = 0; i < 3 * c->ntri; i++) {
+            bx0 = fminf(bx0, c->v[i].x); by0 = fminf(by0, c->v[i].y);
+            bx1 = fmaxf(bx1, c->v[i].x); by1 = fmaxf(by1, c->v[i].y);
+        }
+        int ox = (int)floorf(bx0), oy = (int)floorf(by0), ex = (int)ceilf(bx1), ey = (int)ceilf(by1);
+        ox = ox < c->clip[0] ? c->clip[0] : ox; oy = oy < c->clip[1] ? c->clip[1] : oy;
+        ex = ex > c->clip[2] ? c->clip[2] : ex; ey = ey > c->clip[3] ? c->clip[3] : ey;
+        *hd = (struct mfwsp_header){ox, oy, {c->clip[0], c->clip[1], c->clip[2], c->clip[3]}, c->ntri, pitch, c->wmask};
+        memcpy(hd + 1, c->v, (size_t)c->ntri * 3 * sizeof(CVtx));
+        /* parameters: tex[0] (sx sy fw fh w h pitch), blend[0..6] */
+        id<MTLBuffer> par = [dev newBufferWithLength:1024 options:MTLResourceStorageModeShared];
+        memset(par.contents, 0, 1024);
+        const int tpitch = c->tw * (c->fmt0 == MFWS_FMT_RGBA16F_RAW ? 8 : 4) + 32;
+        if (c->tw) {
+            float *pf = par.contents;
+            int32_t *pi = par.contents;
+            pf[0] = (float)c->tw; pf[1] = (float)c->th; pf[2] = (float)c->tw; pf[3] = (float)c->th;
+            pi[4] = c->tw; pi[5] = c->th; pi[6] = tpitch;
+        }
+        int32_t *bl = (int32_t *)((uint8_t *)par.contents + 64);
+        for (int k = 0; k < 6; k++) bl[k] = c->st[k];
+        bl[6] = c->wmask ? c->wmask : 15;
+        id<MTLBuffer> tex = [dev newBufferWithLength:(NSUInteger)(c->tw ? tpitch * c->th : 256) options:MTLResourceStorageModeShared];
+        uint8_t *tp = tex.contents;
+        for (int y = 0; y < c->th; y++)
+            for (int x = 0; x < c->tw; x++) {
+                if (c->fmt0 == MFWS_FMT_RGBA16F_RAW) {
+                    __fp16 *h = (__fp16 *)(tp + y * tpitch + x * 8);
+                    const float a = (float)((x * 3 + y * 5) % 11) / 10.0f;
+                    h[0] = (__fp16)(a * (float)x / 15.0f); h[1] = (__fp16)(a * (float)y / 15.0f); h[2] = (__fp16)(a * 0.5f); h[3] = (__fp16)a;
+                } else {
+                    uint8_t *b = tp + y * tpitch + x * 4;
+                    const uint8_t a = (uint8_t)((x * 37 + y * 91) & 0xff);
+                    b[3] = a; b[2] = (uint8_t)(a * x / 15); b[1] = (uint8_t)(a * y / 11); b[0] = (uint8_t)(a / 3);
+                }
+            }
+        id<MTLBuffer> dst = [dev newBufferWithLength:(NSUInteger)(pitch * c->h) options:MTLResourceStorageModeShared];
+        uint8_t *dp = dst.contents;
+        uint8_t *before = malloc((size_t)pitch * c->h);
+        for (int y = 0; y < c->h; y++)
+            for (int x = 0; x < c->w; x++) {
+                if (f16) {
+                    __fp16 *h = (__fp16 *)(dp + y * pitch + x * 8);
+                    for (int i = 0; i < 4; i++) h[i] = (__fp16)((float)(((x + 1) * (i + 3) + y * 7) % 17) / 16.0f);
+                } else {
+                    for (int i = 0; i < 4; i++) dp[y * pitch + x * 4 + i] = (uint8_t)((x * 29 + y * 53 + i * 71) & 0xff);
+                }
+            }
+        memcpy(before, dp, (size_t)pitch * c->h);
+        const NSUInteger gx = (NSUInteger)(ex - ox + MFWSP_TILE - 1) / MFWSP_TILE, gy = (NSUInteger)(ey - oy + MFWSP_TILE - 1) / MFWSP_TILE;
+        const double t1 = now_s();
+        const BOOL ran = ex > ox && ey > oy && run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+            [e setComputePipelineState:pso];
+            [e setBuffer:rec offset:0 atIndex:MFWSP_SLOT_DRAW];
+            [e setBuffer:par offset:0 atIndex:MFWSP_SLOT_PARAMS];
+            [e setBuffer:tex offset:0 atIndex:MFWSP_SLOT_TEX0];
+            [e setBuffer:tex offset:0 atIndex:MFWSP_SLOT_TEX1];
+            [e setBuffer:dst offset:0 atIndex:MFWSP_SLOT_DST];
+            [e dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(MFWSP_LOCAL, 1, 1)];
+        });
+        const double runMs = (now_s() - t1) * 1e3;
+        /* compare */
+        int bad = 0, changed = 0, shown = 0;
+        double worst = 0;
+        for (int y = 0; y < c->h; y++)
+            for (int x = 0; x < c->w; x++) {
+                double cur[4], got[4];
+                for (int i = 0; i < 4; i++) {
+                    if (f16) {
+                        cur[i] = ((__fp16 *)(before + y * pitch + x * 8))[i];
+                        got[i] = ((__fp16 *)(dp + y * pitch + x * 8))[i];
+                    } else {
+                        static const int rgba[4] = {2, 1, 0, 3}; /* BGRA in memory */
+                        cur[i] = before[y * pitch + x * 4 + rgba[i]] / 255.0;
+                        got[i] = dp[y * pitch + x * 4 + rgba[i]] / 255.0;
+                    }
+                }
+                double want[4] = {cur[0], cur[1], cur[2], cur[3]};
+                cpixel(c, tp, tpitch, x, y, want);
+                const double tol = f16 ? 3e-3 : 1.01 / 255.0;
+                int off = 0;
+                for (int i = 0; i < 4; i++) {
+                    const double d = fabs(got[i] - want[i]);
+                    worst = d > worst ? d : worst;
+                    off |= d > tol;
+                    changed |= want[i] != cur[i];
+                }
+                if (off) {
+                    if (shown++ < 4)
+                        printf("    (%d, %d): got %.4f %.4f %.4f %.4f, want %.4f %.4f %.4f %.4f\n", x, y, got[0], got[1],
+                               got[2], got[3], want[0], want[1], want[2], want[3]);
+                    bad++;
+                }
+            }
+        free(before);
+        check(ran && !bad && changed,
+              [NSString stringWithFormat:@"%s (%d triangles, %lux%lu tiles; %d of %d pixels off, worst %.4f; compile %.1f ms, run %.2f ms)",
+                                         c->name, c->ntri, (unsigned long)gx, (unsigned long)gy, bad, c->w * c->h, worst,
+                                         compileMs, runMs]);
+    }
+    printf("\nRESULT: %s\n", failures ? "compositor kernels FAILED" : "compositor kernels match the CPU model");
+    return failures ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     struct sigaction sa = {0};
@@ -622,6 +926,8 @@ int main(int argc, char **argv) {
             if (!strcmp(argv[i], "--vram-scan")) return vram_scan(dev, q);
         for (int i = 1; i < argc; ++i)
             if (!strcmp(argv[i], "--perf")) return perf(dev, q);
+        for (int i = 1; i < argc; ++i)
+            if (!strcmp(argv[i], "--compositor")) return compositor_test(dev, q);
         for (int i = 1; i + 1 < argc; ++i)
             if (!strcmp(argv[i], "--vram-find")) return vram_find(dev, q, argv[i + 1]);
 

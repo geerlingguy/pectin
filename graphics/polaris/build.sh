@@ -106,7 +106,7 @@ xcrun lipo -create "$OUT/PectinPolaris.arm64" "$OUT/PectinPolaris.arm64e" -outpu
 codesign --force --sign - --timestamp=none "$BUNDLE"
 codesign --verify --strict --all-architectures "$BUNDLE"
 
-xcrun clang "${COMMON[@]}" -fobjc-arc "$HERE/polaris_metal_test.m" \
+xcrun clang "${COMMON[@]}" -fobjc-arc -I"$PROJECT/tools/graphics/amdgpu" "$HERE/polaris_metal_test.m" \
     -framework Foundation -framework Metal -framework IOKit -o "$OUT/polaris-metal-test"
 codesign --force --sign - "$OUT/polaris-metal-test"
 echo "built $BUNDLE and $OUT/polaris-metal-test"

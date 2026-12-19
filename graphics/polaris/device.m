@@ -56,6 +56,7 @@
 #include "kernels.h" /* kPolarisFillPaco, kPolarisCopyPaco: PACO files (tools/graphics/amdgpu/paco.h) */
 #include "../../tools/graphics/amdgpu/paco.h"
 #include "../../tools/graphics/amdgpu/aco/paco_compile.h"
+#include "mfws_polaris.h"
 
 @interface _MTLDevice : NSObject
 @end
@@ -1617,6 +1618,36 @@ static pthread_mutex_t gCompileLock = PTHREAD_MUTEX_INITIALIZER; /* paco_compile
 }
 @end
 
+/* Copies a compiled kernel into VRAM as the pipeline's next variant (under gCompileLock). NULL with a
+ * reason in err if it can't run. */
+static const PolarisVariant *install_variant(PectinPolarisComputePipeline *p, const struct paco_kernel *k,
+                                             const uint32_t *tgLen, CFTimeInterval t0, char *err, size_t errlen) {
+    const uint32_t *l = k->h.local;
+    PolarisVariant v = {.h = k->h, .codeBytes = ((uint64_t)k->h.code_dw * 4 + kAlign - 1) & ~(uint64_t)(kAlign - 1)};
+    if (tgLen) memcpy(v.tgLen, tgLen, sizeof v.tgLen);
+    p->_tgMask = k->tg_mask;
+    if (k->h.scratch_bytes_per_wave) {
+        snprintf(err, errlen, "%s needs %u bytes of scratch per wave (register spills or a private array); "
+                 "scratch memory is not supported yet", p->_name, k->h.scratch_bytes_per_wave);
+    } else if (k->h.lds_bytes > kMaxLds) {
+        snprintf(err, errlen, "%s uses %u bytes of threadgroup memory, more than %d", p->_name, k->h.lds_bytes,
+                 kMaxLds);
+    } else if (p->_variantCount == kMaxVariants) {
+        snprintf(err, errlen, "%s: more than %d threadgroup sizes", p->_name, kMaxVariants);
+    } else if (!heap_alloc(v.codeBytes, &v.codeOffset)) {
+        snprintf(err, errlen, "%s: out of VRAM for the kernel's code", p->_name);
+    } else {
+        for (uint32_t i = 0; i < k->h.code_dw; ++i) *vram32(v.codeOffset + 4u * i) = k->code[i];
+        vram_barrier();
+        p->_variants[p->_variantCount] = v;
+        polaris_log("compiled %s for %ux%ux%u: %u dwords, %u SGPRs, %u VGPRs, %u bytes LDS, %.1f ms", p->_name,
+                    l[0], l[1], l[2], k->h.code_dw, k->h.num_sgprs, k->h.num_vgprs, k->h.lds_bytes,
+                    (CFAbsoluteTimeGetCurrent() - t0) * 1e3);
+        return &p->_variants[p->_variantCount++];
+    }
+    return NULL;
+}
+
 /* The variant for a threadgroup size, compiled on first use. NULL with a
  * reason in err if it doesn't compile. */
 static const PolarisVariant *pipeline_variant(PectinPolarisComputePipeline *p, const uint32_t local[3],
@@ -1636,6 +1667,11 @@ static const PolarisVariant *pipeline_variant(PectinPolarisComputePipeline *p, c
         pthread_mutex_unlock(&gCompileLock);
         return found;
     }
+    if (!p->_air) {
+        snprintf(err, errlen, "%s is compiled for %ux1x1 threads only", p->_name, p->_variants[0].h.local[0]);
+        pthread_mutex_unlock(&gCompileLock);
+        return NULL;
+    }
     struct paco_kernel k = {0};
     const CFTimeInterval t0 = CFAbsoluteTimeGetCurrent();
     polaris_log("compiling %s for %ux%ux%u", p->_name, local[0], local[1], local[2]);
@@ -1652,26 +1688,7 @@ static const PolarisVariant *pipeline_variant(PectinPolarisComputePipeline *p, c
                 fprintf(stderr, "\n");
             }
         }
-        PolarisVariant v = {.h = k.h, .codeBytes = ((uint64_t)k.h.code_dw * 4 + kAlign - 1) & ~(uint64_t)(kAlign - 1)};
-        memcpy(v.tgLen, tgLen, sizeof tgLen);
-        p->_tgMask = k.tg_mask;
-        if (k.h.scratch_bytes_per_wave) {
-            snprintf(err, errlen, "%s needs %u bytes of scratch per wave (register spills or a private array); "
-                     "scratch memory is not supported yet", p->_name, k.h.scratch_bytes_per_wave);
-        } else if (k.h.lds_bytes > kMaxLds) {
-            snprintf(err, errlen, "%s uses %u bytes of threadgroup memory, more than %d", p->_name, k.h.lds_bytes,
-                     kMaxLds);
-        } else if (!heap_alloc(v.codeBytes, &v.codeOffset)) {
-            snprintf(err, errlen, "%s: out of VRAM for the kernel's code", p->_name);
-        } else {
-            for (uint32_t i = 0; i < k.h.code_dw; ++i) *vram32(v.codeOffset + 4u * i) = k.code[i];
-            vram_barrier();
-            p->_variants[p->_variantCount] = v;
-            found = &p->_variants[p->_variantCount++];
-            polaris_log("compiled %s for %ux%ux%u: %u dwords, %u SGPRs, %u VGPRs, %u bytes LDS, %.1f ms", p->_name,
-                        l[0], l[1], l[2], k.h.code_dw, k.h.num_sgprs, k.h.num_vgprs, k.h.lds_bytes,
-                        (CFAbsoluteTimeGetCurrent() - t0) * 1e3);
-        }
+        found = install_variant(p, &k, tgLen, t0, err, errlen);
     }
     paco_kernel_free(&k);
     pthread_mutex_unlock(&gCompileLock);
@@ -1748,6 +1765,33 @@ static PectinPolarisComputePipeline *new_compute_pipeline(id device, id fn, NSSt
     if (max > 1024) max = 1024;
     if (descMax && descMax < max) max = descMax;
     p->_maxThreads = max;
+    p->_lds = v->h.lds_bytes;
+    return p;
+}
+
+/* A pipeline for one of the RX 580 compositor's kernels (mfws_polaris.h): mfws's fragment shader for the
+ * pipeline key, as a compute kernel for MFWSP_LOCAL x 1 x 1 threads, bound as mfws_polaris.h says. */
+static PectinPolarisComputePipeline *new_compositor_pipeline(id device, uint64_t key, int dstFormat, NSError **error) {
+    char err[400] = "", name[48];
+    snprintf(name, sizeof name, "mfws_cs_%016llx_%d", (unsigned long long)key, dstFormat);
+    PectinPolarisComputePipeline *p = [[PectinPolarisComputePipeline alloc] init];
+    p->_device = [device retain];
+    p->_name = strdup(name);
+    pthread_mutex_lock(&gCompileLock);
+    struct paco_kernel k = {0};
+    const CFTimeInterval t0 = CFAbsoluteTimeGetCurrent();
+    const PolarisVariant *v = NULL;
+    if (mfwsp_compile(key, dstFormat, false, false, &k, err, sizeof err))
+        v = install_variant(p, &k, NULL, t0, err, sizeof err);
+    paco_kernel_free(&k);
+    pthread_mutex_unlock(&gCompileLock);
+    if (!v) {
+        fprintf(stderr, "PectinPolaris: %s\n", err);
+        if (error) *error = library_error(err);
+        [p release];
+        return nil;
+    }
+    p->_maxThreads = MFWSP_LOCAL;
     p->_lds = v->h.lds_bytes;
     return p;
 }
@@ -2693,6 +2737,11 @@ POLARIS_FORWARDING("MTLCompiler")
 }
 - (id)newComputePipelineStateWithFunction:(id)fn error:(NSError **)err {
     return new_compute_pipeline(self, fn, nil, 0, err);
+}
+/* Pectin private: the RX 580 compositor's kernel for an mfws pipeline key and destination format
+ * (graphics/polaris/mfws_polaris.h), as a compute pipeline state for 64-thread threadgroups. */
+- (id)newPectinCompositorPipelineWithKey:(uint64_t)key format:(int)dstFormat error:(NSError **)err {
+    return new_compositor_pipeline(self, key, dstFormat, err);
 }
 - (id)newComputePipelineStateWithFunction:(id)fn options:(MTLPipelineOption)opts reflection:(id *)refl
                                     error:(NSError **)err {

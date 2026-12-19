@@ -35,6 +35,7 @@
 #include "util/ralloc.h"
 
 static nir_shader_compiler_options g_nir_options;
+static struct radeon_info g_info;
 
 /* air2nir asks the driver for its NIR options; this "driver" is ACO. */
 const struct nir_shader_compiler_options *
@@ -427,23 +428,41 @@ aco_done(void **priv, const aco_callback_params *p)
 }
 
 static bool
+paco_init(char *err, size_t errlen)
+{
+   static bool ready;
+   if (ready)
+      return true;
+   glsl_type_singleton_init_or_ref();
+   if (!polaris11_info(&g_info)) {
+      snprintf(err, errlen, "Mesa has no Polaris device description");
+      return false;
+   }
+   ac_nir_set_options(&g_info.compiler_info, false, &g_nir_options);
+   mf_air_keep_subgroup_ops(true); /* lower_simd32 */
+   mf_air_keep_int64(true);         /* nir_lower_int64 / ACO */
+   ready = true;
+   return true;
+}
+
+const struct nir_shader_compiler_options *
+paco_nir_options(void)
+{
+   char err[80];
+   return paco_init(err, sizeof err) ? &g_nir_options : NULL;
+}
+
+static bool compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const uint32_t *tg_len,
+                        const struct mf_air_info *air, bool print_nir, bool disasm, struct paco_kernel *out,
+                        char *err, size_t errlen);
+
+static bool
 paco_compile_once(const void *air_bytes, size_t air_size, const char *kernel, const unsigned local[3],
                   const uint32_t *tg_len, bool print_nir, bool disasm, struct paco_kernel *out, char *err,
                   size_t errlen)
 {
-   static struct radeon_info info;
-   static bool ready;
-   if (!ready) {
-      glsl_type_singleton_init_or_ref();
-      if (!polaris11_info(&info)) {
-         snprintf(err, errlen, "Mesa has no Polaris device description");
-         return false;
-      }
-      ac_nir_set_options(&info.compiler_info, false, &g_nir_options);
-      mf_air_keep_subgroup_ops(true); /* lower_simd32 */
-      mf_air_keep_int64(true);         /* nir_lower_int64 / ACO */
-      ready = true;
-   }
+   if (!paco_init(err, errlen))
+      return false;
    memset(out, 0, sizeof(*out));
    struct mf_air_varyings varyings;
    struct mf_air_info air;
@@ -462,6 +481,32 @@ paco_compile_once(const void *air_bytes, size_t air_size, const char *kernel, co
       ralloc_free(s);
       return false;
    }
+   return compile_nir(s, kernel, local, tg_len, &air, print_nir, disasm, out, err, errlen);
+}
+
+bool
+paco_compile_nir(nir_shader *s, const unsigned local[3], uint32_t buffer_mask, bool print_nir, bool disasm,
+                 struct paco_kernel *out, char *err, size_t errlen)
+{
+   memset(out, 0, sizeof(*out));
+   if (!paco_init(err, errlen)) {
+      ralloc_free(s);
+      return false;
+   }
+   struct mf_air_info air;
+   memset(&air, 0, sizeof(air));
+   air.buffer_mask = buffer_mask;
+   const char *name = s->info.name ? s->info.name : "nir";
+   return compile_nir(s, name, local, NULL, &air, print_nir, disasm, out, err, errlen);
+}
+
+/* The back end: a compute shader in NIR (from AIR, or built directly) to gfx803 code. Frees s. */
+static bool
+compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const uint32_t *tg_len,
+            const struct mf_air_info *airp, bool print_nir, bool disasm, struct paco_kernel *out, char *err,
+            size_t errlen)
+{
+   const struct mf_air_info air = *airp;
    s->info.workgroup_size[0] = local[0];
    s->info.workgroup_size[1] = local[1];
    s->info.workgroup_size[2] = local[2];
@@ -480,6 +525,8 @@ paco_compile_once(const void *air_bytes, size_t air_size, const char *kernel, co
 
    const unsigned wg = local[0] * local[1] * local[2];
    NIR_PASS(_, s, nir_lower_returns);
+   /* flrp, as the options ask (shaders built directly in NIR use it; AIR never does) */
+   NIR_PASS(_, s, nir_lower_flrp, 16 | 32 | 64, false);
    NIR_PASS(_, s, nir_lower_vars_to_ssa);
    NIR_PASS(_, s, nir_remove_dead_variables, nir_var_function_temp, NULL);
    optimize(s);
@@ -541,7 +588,7 @@ paco_compile_once(const void *air_bytes, size_t air_size, const char *kernel, co
    NIR_PASS(_, s, nir_lower_idiv, &(nir_lower_idiv_options){.allow_fp16 = false});
    NIR_PASS(_, s, ac_nir_lower_intrinsics_to_args, &args,
             &(ac_nir_lower_intrinsics_to_args_options){
-               .gfx_level = info.gfx_level,
+               .gfx_level = g_info.gfx_level,
                .hw_stage = AC_HW_COMPUTE_SHADER,
                .wave_size = 64,
                .workgroup_size = wg,
@@ -559,7 +606,7 @@ paco_compile_once(const void *air_bytes, size_t air_size, const char *kernel, co
             &(nir_load_store_vectorize_options){
                .modes = nir_var_mem_ssbo | nir_var_mem_ubo | nir_var_mem_shared | nir_var_mem_global,
                .callback = paco_vectorize_cb,
-               .cb_data = &(struct ac_nir_config){info.gfx_level, true},
+               .cb_data = &(struct ac_nir_config){g_info.gfx_level, true},
                .robust_modes = 0,
                .bounds_checked_modes = nir_var_mem_ssbo | nir_var_mem_ubo | nir_var_mem_shared,
                .has_shared2_amd = false,
@@ -568,26 +615,26 @@ paco_compile_once(const void *air_bytes, size_t air_size, const char *kernel, co
       NIR_PASS(_, s, nir_opt_copy_prop);
       NIR_PASS(_, s, nir_opt_shrink_stores, true);
    }
-   NIR_PASS(_, s, ac_nir_flag_smem_for_loads, info.gfx_level, false);
+   NIR_PASS(_, s, ac_nir_flag_smem_for_loads, g_info.gfx_level, false);
    if (g_unaligned_global)
       NIR_PASS(_, s, nir_shader_intrinsics_pass, assume_dword_aligned, nir_metadata_all, NULL);
-   NIR_PASS(_, s, ac_nir_lower_mem_access_bit_sizes, info.gfx_level, false);
+   NIR_PASS(_, s, ac_nir_lower_mem_access_bit_sizes, g_info.gfx_level, false);
    /* as RADV's late pass: pairs of LDS accesses become ds_read2/ds_write2 */
    NIR_PASS(_, s, nir_opt_load_store_vectorize,
             &(nir_load_store_vectorize_options){
                .modes = nir_var_mem_global | nir_var_mem_shared,
                .callback = ac_nir_mem_vectorize_callback,
-               .cb_data = &(struct ac_nir_config){info.gfx_level, true},
+               .cb_data = &(struct ac_nir_config){g_info.gfx_level, true},
                .robust_modes = 0,
                .bounds_checked_modes = nir_var_mem_ssbo | nir_var_mem_ubo | nir_var_mem_shared,
                .has_shared2_amd = true, /* ds_read2/ds_write2 */
             });
-   NIR_PASS(_, s, ac_nir_lower_mem_access_bit_sizes, info.gfx_level, false);
-   NIR_PASS(_, s, ac_nir_lower_global_access, info.gfx_level);
+   NIR_PASS(_, s, ac_nir_lower_mem_access_bit_sizes, g_info.gfx_level, false);
+   NIR_PASS(_, s, ac_nir_lower_global_access, g_info.gfx_level);
    NIR_PASS(_, s, nir_lower_int64);
    NIR_PASS(_, s, nir_normalize_sin_cos); /* ACO selects fsin/fcos_normalized_2_pi */
    if (ac_nir_might_lower_bit_size(s))
-      NIR_PASS(_, s, nir_lower_bit_size, ac_nir_lower_bit_size_callback, &info.gfx_level);
+      NIR_PASS(_, s, nir_lower_bit_size, ac_nir_lower_bit_size_callback, &g_info.gfx_level);
    optimize(s);
    /* the late rules turn what the driver options lower (ineg, isub, ...) into
     * instructions ACO selects (radv_optimize_nir_algebraic) */
@@ -602,7 +649,7 @@ paco_compile_once(const void *air_bytes, size_t air_size, const char *kernel, co
          NIR_PASS(_, s, nir_opt_cse);
       }
    } while (late);
-   NIR_PASS(_, s, nir_lower_alu_width, ac_nir_opt_vectorize_cb, &info.gfx_level);
+   NIR_PASS(_, s, nir_lower_alu_width, ac_nir_opt_vectorize_cb, &g_info.gfx_level);
    NIR_PASS(_, s, nir_lower_load_const_to_scalar);
    NIR_PASS(_, s, nir_opt_copy_prop);
    NIR_PASS(_, s, nir_opt_dce);
@@ -622,11 +669,11 @@ paco_compile_once(const void *air_bytes, size_t air_size, const char *kernel, co
       .lds_bytes = s->info.shared_size,
    };
    struct aco_compiler_options o = {
-      .compiler_info = &info.compiler_info,
+      .compiler_info = &g_info.compiler_info,
       .record_asm = disasm,
-      .family = info.family,
-      .gfx_level = info.gfx_level,
-      .address32_hi = info.address32_hi,
+      .family = g_info.family,
+      .gfx_level = g_info.gfx_level,
+      .address32_hi = g_info.address32_hi,
    };
    struct aco_shader_info si = {
       .hw_stage = AC_HW_COMPUTE_SHADER,

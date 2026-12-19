@@ -1,0 +1,64 @@
+/*
+ * mfws_polaris: the WindowServer compositor's draws (graphics/compositor/mfws.c)
+ * as compute kernels for Polaris GPUs (the RX 580).
+ *
+ * mfws builds one fragment shader per pipeline key (mfws_shaders.inc) and V3D
+ * rasterizes and blends. Here the same fragment shader becomes a compute
+ * kernel: each 64-thread workgroup shades an 8x8 pixel tile of the draw's
+ * bounding box, arranged as 2x2 quads so derivatives work. Every thread walks
+ * the draw's triangles in order: if a triangle covers its pixel centre
+ * (consistent tie rule on shared edges), the shader body runs with the
+ * interpolated varyings and its result, blended against the pixel's current
+ * value, becomes the new current value. The pixel is stored once at the end.
+ * Blending happens in the shader, so the result matches a GPU that draws the
+ * triangles one after another.
+ *
+ * Bindings (binding-table slots): 0 the draw record (struct mfwsp_header,
+ * then 3 vertices per triangle), 1 the per-draw parameters (mfws's struct
+ * draw_params), 2 and 3 texture memory, 4 the destination.
+ */
+#ifndef PECTIN_MFWS_POLARIS_H
+#define PECTIN_MFWS_POLARIS_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "../../tools/graphics/amdgpu/aco/paco_compile.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum { MFWSP_TILE = 8, MFWSP_LOCAL = 64 };
+enum { MFWSP_SLOT_DRAW = 0, MFWSP_SLOT_PARAMS = 1, MFWSP_SLOT_TEX0 = 2, MFWSP_SLOT_TEX1 = 3, MFWSP_SLOT_DST = 4 };
+
+/* Slot 0. Pixel coordinates: x right, y down, pixel (x, y) covers [x, x + 1) x [y, y + 1). The grid is
+ * ceil(w / 8) x ceil(h / 8) workgroups over the box at (ox, oy); the box must hold every pixel a
+ * triangle covers inside the clip rectangle, which must lie inside the destination. */
+struct mfwsp_header {
+   int32_t ox, oy;
+   int32_t clip[4];     /* x0, y0, x1, y1 (exclusive) */
+   int32_t ntri;
+   int32_t dst_pitch;   /* bytes */
+   int32_t write_mask;  /* Metal: R 8, G 4, B 2, A 1 (0 = all) */
+   int32_t pad[7];
+};
+/* followed by 3 * ntri vertices: x, y (pixels), u0, v0, u1, v1, r, g, b, a (mfws's VERTEX_STRIDE) */
+enum { MFWSP_VERTEX_FLOATS = 10 };
+
+/* A kernel key: mfws's pipeline key layout. 'blend' is MFWS_BLEND_*, 'dst_fmt' MFWS_FMT_BGRA8, RGBA8,
+ * XR10 or RGBA16F. */
+uint64_t mfwsp_key(unsigned op, unsigned in0, unsigned in1, unsigned fmt0, bool lin0, unsigned fmt1, bool lin1,
+                   unsigned blend, unsigned texfn, int dst_fmt);
+
+/* Compiles the kernel for (key, dst_fmt) for MFWSP_LOCAL x 1 x 1 threads. False with a reason in err when the
+ * key uses something the kernels can't do yet. */
+bool mfwsp_compile(uint64_t key, int dst_fmt, bool print_nir, bool disasm, struct paco_kernel *out, char *err,
+                   size_t errlen);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
