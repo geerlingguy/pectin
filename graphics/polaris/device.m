@@ -1084,6 +1084,17 @@ static void host_open(void) {
                 (unsigned long long)gHost.mc, gHost.cached ? "cached" : "write-combined");
 }
 
+/* Host memory is taken on first use (a commit, or a staged upload), not at
+ * open: every process that merely lists Metal devices (WindowServer, Siri,
+ * Spotlight...) opens this one, and each kept a 16 MiB region for its whole
+ * life, so real clients got none. Holds gpuLock, with no batch pending. */
+static void host_ensure(void) {
+    static int tried;
+    if (tried) return;
+    tried = 1;
+    host_open();
+}
+
 static int polaris_open(io_service_t service) {
     if (gPol.ready) return 1;
     if (IOServiceOpen(service, mach_task_self(), 0, &gPol.conn) != KERN_SUCCESS) return 0;
@@ -1144,7 +1155,6 @@ static int polaris_open(io_service_t service) {
         return 0;
     }
     vram_barrier();
-    host_open();
     gPol.service = service;
     IOObjectRetain(service);
     snprintf(gPol.model, sizeof gPol.model, "AMD Radeon Graphics");
@@ -2254,6 +2264,7 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
     [self retain];
     queue_wait_turn(self);
     os_unfair_lock_lock(&gPol.gpuLock);
+    host_ensure();
     _status = MTLCommandBufferStatusScheduled;
     for (id h in _scheduledHandlers) call_block1(h, self);
     _gpuStart = host_seconds();
@@ -2591,6 +2602,7 @@ static int is_private(NSUInteger options) {
         memcpy(b->_host, ptr, length);
     } else if (b->_high) {
         os_unfair_lock_lock(&gPol.gpuLock);
+        host_ensure();
         const int ok = stage_upload(b->_offset, ptr, length);
         os_unfair_lock_unlock(&gPol.gpuLock);
         if (!ok) {
