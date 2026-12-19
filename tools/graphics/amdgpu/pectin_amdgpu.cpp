@@ -703,7 +703,8 @@ struct DamageReader {
     double retryAt = 0;
     unsigned silentFlips = 0; // flips that came with no new record: the writer is not publishing
 
-    bool mask(double now, uint32_t W, uint32_t H, uint32_t rows[RV_DMG_ROWS]) {
+    // true once the file is mapped and holds this layout (WindowServer publishes damage)
+    bool live(double now) {
         if (!f) {
             if (now < retryAt) return false;
             retryAt = now + 1;
@@ -716,7 +717,11 @@ struct DamageReader {
             used = 0;
             gen = 0;
         }
-        if (f->magic != RV_DMG_MAGIC || f->version != RV_DMG_VERSION) return false;
+        return f->magic == RV_DMG_MAGIC && f->version == RV_DMG_VERSION;
+    }
+
+    bool mask(double now, uint32_t W, uint32_t H, uint32_t rows[RV_DMG_ROWS]) {
+        if (!live(now)) return false;
         const uint64_t g0 = __atomic_load_n(&f->generation, __ATOMIC_ACQUIRE);
         const uint64_t head = __atomic_load_n(&f->head, __ATOMIC_ACQUIRE);
         const uint64_t prev = used;
@@ -852,6 +857,9 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
     double wGpuMs = 0, lastCopy = -1, lastFull = -1, reportAt = 5, windowStart = 0;
     DamageReader damage;
     uint64_t wHead = 0; // WindowServer's record count at the window's start: frames it presented
+    // WindowServer publishing damage means the Pi flips between two buffers: no need to
+    // refresh at --fps until the first flip shows up (that was ~460 MB/s of copies at idle).
+    if (useDamage && damage.live(0)) flips = true;
     printf("Mirroring the Pi's scanout to the card%s%s; Ctrl-C to stop.\n", curMc ? " with its cursor" : "",
            useDamage ? ", changed areas only" : "");
     for (;;) {
