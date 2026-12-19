@@ -1704,6 +1704,12 @@ int main(int argc, char **argv) {
                    connector_name(c.id()), c.objectId, c.encoderId(), c.linkb() ? 'B' : 'A', c.i2cLine, c.hpd + 1,
                    dev.offline ? "" : monitor[i] ? ", monitor present" : ", no monitor answered on DDC");
             if (monitor[i]) print_edid(edid);
+            if (!dev.offline && c.hpd >= 0) {
+                // HPD sense needs the pin's block enabled; a sink that drives HPD high is plugged in.
+                dev.mask(mmDC_HPD_CONTROL + kHpdOffset[c.hpd], 0, 0x10000000);
+                usleep(20000);
+                printf("  HPD pin %s\n", dev.rd(mmDC_HPD_INT_STATUS + kHpdOffset[c.hpd]) & 2u ? "HIGH (sink connected)" : "low");
+            }
         }
     }
     if (cmd == "info") {
