@@ -119,7 +119,8 @@ def main():
     root = [] if installer else ["--root-dev", "disk0s3"]
     run("pack.py", *common, *root,
         "--trustcaches", ",".join(map(str, caches)),
-        "--extra-bins", ",".join([str(BUNDLE / "Contents/MacOS/PectinMetal")] + ([str(POLARIS)] if POLARIS.is_file() else [])),
+        "--extra-bins", ",".join([str(BUNDLE / "Contents/MacOS/PectinMetal")] + ([str(POLARIS)] if POLARIS.is_file() else [])
+                                 + sorted(str(p) for p in (BUNDLE.parent / "previous").glob("PectinMetal-*"))),
         "--extra-cdhashes", ",".join(records), "--out", BOOT / "kernel_2712.img")
     shutil.copyfile(ROOT / "config" / (board + ".txt"), BOOT / "config.txt")
     if not installer:

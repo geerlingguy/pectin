@@ -287,6 +287,17 @@ size_t strlen(const char *s);
     notices.parent.mkdir(exist_ok=True)
     notices.write_bytes(runtime_notices())
     exe = macos_dir / NAME
+    # Keep the binary this build replaces (the one a device may still have
+    # installed): kernel/build.py trusts these too, so a kernel rebuilt for
+    # another reason doesn't make the installed bundle untrusted (WindowServer
+    # refuses an untrusted PectinMetal and aborts at boot).
+    if exe.is_file():
+        previous = SCRATCH / "previous"
+        previous.mkdir(exist_ok=True)
+        old = exe.read_bytes()
+        (previous / f"{NAME}-{hashlib.sha256(old).hexdigest()[:12]}").write_bytes(old)
+        for stale in sorted(previous.glob(NAME + "-*"), key=lambda p: p.stat().st_mtime)[:-3]:
+            stale.unlink()
     build_slices(arm64_bin, exe)
     exe.chmod(0o755)
     subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none",
