@@ -1804,9 +1804,28 @@ int main(int argc, char **argv) {
         if (!f) die("cannot write %s: %s", video.path, strerror(errno));
         fprintf(f, "P6\n%u %u\n255\n", so.W, so.H);
         std::vector<uint8_t> row(size_t(so.W) * 3);
+        // the hardware cursor too, blended as the display does (premultiplied alpha)
+        const bool cur = dev.rd(mmCUR_CONTROL) & 1;
+        const uint32_t cpos = dev.rd(mmCUR_POSITION), csz = dev.rd(mmCUR_SIZE), chot = dev.rd(mmCUR_HOT_SPOT);
+        const int32_t cx = int32_t(cpos >> 16 & 0x3fff) - int32_t(chot >> 16 & 0x7f),
+                      cy = int32_t(cpos & 0x3fff) - int32_t(chot & 0x7f);
+        const int32_t cw = int32_t(csz >> 16 & 0x7f) + 1, chh = int32_t(csz & 0x7f) + 1;
+        const uint64_t cmc = uint64_t(dev.rd(mmCUR_SURFACE_ADDRESS_HIGH)) << 32 | dev.rd(mmCUR_SURFACE_ADDRESS);
+        const bool curOk = cur && cmc >= fb_base(dev) && cmc - fb_base(dev) + 128 * 128 * 4 <= dev.vramSize;
+        const volatile uint32_t *cimg =
+            curOk ? reinterpret_cast<const volatile uint32_t *>(dev.vram + (cmc - fb_base(dev))) : nullptr;
+        if (cur) printf("hardware cursor %dx%d at %d,%d%s\n", cw, chh, cx, cy, curOk ? "" : " (image outside the BAR)");
         for (uint32_t y = 0; y < so.H; ++y) {
             for (uint32_t x = 0; x < so.W; ++x) {
-                const uint32_t p = so.fb[size_t(y) * so.pitch + x];
+                uint32_t p = so.fb[size_t(y) * so.pitch + x];
+                const int32_t ux = int32_t(x) - cx, uy = int32_t(y) - cy;
+                if (cimg && ux >= 0 && uy >= 0 && ux < cw && uy < chh) {
+                    const uint32_t c = cimg[uy * 128 + ux], a = c >> 24;
+                    uint32_t o = 0;
+                    for (int k = 0; k < 24; k += 8)
+                        o |= std::min<uint32_t>(255, (c >> k & 255) + (p >> k & 255) * (255 - a) / 255) << k;
+                    p = o;
+                }
                 row[x * 3] = uint8_t(p >> 16), row[x * 3 + 1] = uint8_t(p >> 8), row[x * 3 + 2] = uint8_t(p);
             }
             fwrite(row.data(), 1, row.size(), f);
