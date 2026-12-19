@@ -366,7 +366,120 @@ int client_run_kernel(const char *path, const char *check) {
     bus.area = info[4];
     return pectin::amdgpu::gfx_client_run_kernel(bus, path, check);
 }
+
+// host-test: the GPU and host memory (HOSTALLOC) one small step at a time, a
+// line printed and flushed before each, so when a step hangs the machine the
+// last line over ssh shows which. No root needed (after gfx-init).
+namespace hosttest {
+constexpr uint32_t kCopyData = 0x40, kWriteData = 0x37, kNop = 0x10;
+constexpr uint32_t pk3(uint32_t op, uint32_t n) { return 3u << 30 | (n & 0x3fff) << 16 | op << 8; }
+volatile uint32_t *g_vram;
+uint64_t g_fbMc, g_blk;
+uint32_t g_n;
+void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void say(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vprintf(fmt, ap);
+    va_end(ap);
+    printf("\n");
+    fflush(stdout);
+}
+void emit(uint32_t v) { g_vram[(g_blk >> 2) + g_n++] = v; }
+// COPY_DATA one dword memory -> memory (SRC_SEL 1 memory, DST_SEL 5 memory, WR_CONFIRM)
+void copy_dword(uint64_t src, uint64_t dst) {
+    emit(pk3(kCopyData, 4));
+    emit(1u << 0 | 5u << 8 | 1u << 20);
+    emit(uint32_t(src));
+    emit(uint32_t(src >> 32));
+    emit(uint32_t(dst));
+    emit(uint32_t(dst >> 32));
+}
+void write_dword(uint64_t dst, uint32_t v) {
+    emit(pk3(kWriteData, 3));
+    emit(5u << 8 | 1u << 20);
+    emit(uint32_t(dst));
+    emit(uint32_t(dst >> 32));
+    emit(v);
+}
+bool run(const char *what) {
+    while (g_n & 7) emit(pk3(kNop, 0x3fff));
+    __asm__ volatile("dsb sy" ::: "memory");
+    say("  submitting: %s", what);
+    const uint32_t fence = accel_submit(nullptr, g_fbMc + g_blk, g_n);
+    g_n = 0;
+    const bool ok = fence && accel_wait(nullptr, fence);
+    say("  %s: %s", what, ok ? "fence signalled" : "FAILED (no fence)");
+    return ok;
+}
+} // namespace hosttest
+
+int host_test(int steps) {
+    using namespace hosttest;
+    g_accel = open_accelerator();
+    uint64_t info[7] = {};
+    uint32_t n = 7;
+    if (IOConnectCallScalarMethod(g_accel, 0, nullptr, 0, info, &n) != KERN_SUCCESS || !info[0])
+        die("the GPU is not running: run 'sudo pectin-amdgpu gfx-init' first");
+    mach_vm_address_t addr = 0;
+    mach_vm_size_t size = 0;
+    if (IOConnectMapMemory64(g_accel, 0, mach_task_self(), &addr, &size, kIOMapAnywhere) != KERN_SUCCESS)
+        die("could not map the VRAM aperture");
+    g_vram = reinterpret_cast<volatile uint32_t *>(addr);
+    g_fbMc = info[3];
+    uint64_t in[2] = {64u << 10, 0}, out[2] = {};
+    n = 1;
+    if (IOConnectCallScalarMethod(g_accel, 4, in, 2, out, &n) != KERN_SUCCESS) die("ALLOC failed");
+    g_blk = out[0];
+    const uint64_t data = g_blk + 0x8000; // VRAM words the GPU copies host words into
+    volatile uint32_t *vw = g_vram + (data >> 2);
+    for (int i = 0; i < 8; ++i) vw[i] = 0xdeadbeef;
+    __asm__ volatile("dsb sy" ::: "memory");
+    say("step 0: VRAM block at aperture 0x%llx, fbMc 0x%llx", (unsigned long long)g_blk, (unsigned long long)g_fbMc);
+    if (!run("VRAM -> VRAM COPY_DATA (sanity)") && steps > 0) return 1;
+
+    in[0] = 64u << 10;
+    n = 2;
+    if (IOConnectCallScalarMethod(g_accel, 6, in, 1, out, &n) != KERN_SUCCESS) die("HOSTALLOC failed (old kernel?)");
+    const uint64_t host = out[0], index = out[1];
+    say("step 1: HOSTALLOC 64 KiB -> bus/GPU address 0x%llx, index %llu", (unsigned long long)host,
+        (unsigned long long)index);
+    if (steps < 2) return 0;
+
+    say("step 2: GPU READS one host dword (COPY_DATA host -> VRAM); want 0 (zeroed by the kernel)");
+    copy_dword(host, g_fbMc + data);
+    if (!run("read host word 0")) return 1;
+    say("  VRAM now 0x%08x (0xdeadbeef: the copy didn't land)", vw[0]);
+    if (steps < 3) return 0;
+
+    say("step 3: GPU WRITES one host dword (WRITE_DATA 0x600df00d), then reads it back into VRAM");
+    write_dword(host, 0x600df00d);
+    copy_dword(host, g_fbMc + data + 4);
+    if (!run("write host word 0 + read back")) return 1;
+    say("  read back 0x%08x (want 0x600df00d)", vw[1]);
+    if (steps < 4) return 0;
+
+    say("step 4: CPU maps the host memory (write-combined) and reads word 0");
+    addr = 0;
+    size = 0;
+    if (IOConnectMapMemory64(g_accel, uint32_t(index + 1), mach_task_self(), &addr, &size, kIOMapAnywhere) !=
+        KERN_SUCCESS)
+        die("map failed");
+    volatile uint32_t *hw = reinterpret_cast<volatile uint32_t *>(addr);
+    say("  mapped %llu KiB; word 0 = 0x%08x (want 0x600df00d)", (unsigned long long)size >> 10, hw[0]);
+    if (steps < 5) return 0;
+
+    say("step 5: CPU writes word 1 = 0x5eed1234, GPU reads it into VRAM");
+    hw[1] = 0x5eed1234;
+    __asm__ volatile("dsb sy" ::: "memory");
+    copy_dword(host + 4, g_fbMc + data + 8);
+    if (!run("read CPU-written host word")) return 1;
+    say("  VRAM now 0x%08x (want 0x5eed1234)", vw[2]);
+    say("RESULT: host memory steps done");
+    return 0;
+}
 #else
+int host_test(int) { die("needs macOS"); }
 void open_hardware(Device &) { die("hardware access needs macOS; use --rom FILE"); }
 void hand_off(const pectin::amdgpu::Handoff &) { die("needs macOS"); }
 int client_run_kernel(const char *, const char *) { die("needs macOS"); }
@@ -1109,6 +1222,7 @@ void usage() {
             "       sudo pectin-amdgpu gfx-init [--fw DIR] [--chip NAME] [--no-pm] [--power-limit W] [--sclk-max MHZ] [--mclk-high]\n"
             "                                         (start the GPU with power management, give the ring to the kernel)\n"
             "       pectin-amdgpu client-run FILE.paco [--check fill-buffer]   (no sudo; after gfx-init)\n"
+            "       pectin-amdgpu host-test [STEPS]   (no sudo; GPU access to host memory, step by step)\n"
             "       sudo pectin-amdgpu clocks [--sclk MHZ] [--mclk MHZ] [--fan PCT]   (show clocks/temp/fan, or set)\n"
             "       pectin-amdgpu --rom FILE info\n"
             "options:\n"
@@ -1185,8 +1299,9 @@ int main(int argc, char **argv) {
     const std::string cmd = command;
     if (cmd != "info" && cmd != "modeset" && cmd != "pattern" && cmd != "off" && cmd != "play" &&
         cmd != "desktop" && cmd != "gfx-status" && cmd != "gfx-test" && cmd != "run-kernel" && cmd != "gfx-init" &&
-        cmd != "client-run" && cmd != "clocks")
+        cmd != "client-run" && cmd != "clocks" && cmd != "host-test")
         usage();
+    if (cmd == "host-test") return host_test(video.path ? atoi(video.path) : 99);
     if ((cmd == "play" || cmd == "run-kernel" || cmd == "client-run") != (video.path != nullptr)) usage();
     if (cmd == "client-run") return client_run_kernel(video.path, check);
 
