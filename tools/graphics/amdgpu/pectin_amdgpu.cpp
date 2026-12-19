@@ -436,7 +436,12 @@ int host_test(int steps) {
     for (int i = 0; i < 8; ++i) vw[i] = 0xdeadbeef;
     __asm__ volatile("dsb sy" ::: "memory");
     say("step 0: VRAM block at aperture 0x%llx, fbMc 0x%llx", (unsigned long long)g_blk, (unsigned long long)g_fbMc);
-    if (!run("VRAM -> VRAM COPY_DATA (sanity)") && steps > 0) return 1;
+    vw[4] = 0x5a5a1234;
+    __asm__ volatile("dsb sy" ::: "memory");
+    copy_dword(g_fbMc + data + 16, g_fbMc + data + 20);
+    if (!run("VRAM -> VRAM COPY_DATA (sanity)")) return 1;
+    say("  VRAM copy gave 0x%08x (want 0x5a5a1234)", vw[5]);
+    if (vw[5] != 0x5a5a1234) return 1;
 
     in[0] = 64u << 10;
     n = 2;
