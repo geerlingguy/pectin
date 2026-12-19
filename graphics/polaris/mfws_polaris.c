@@ -20,26 +20,12 @@
 #include "nir_builder.h"
 #include "util/ralloc.h"
 
-#include "../compositor/mfws.h"
-
 #define PARAM_STRIDE 1024u
 #define MFWS_NIR_OPTIONS paco_nir_options()
 #include "../compositor/mfws_shaders.inc"
 
 enum { HEADER_BYTES = 64, VERTEX_BYTES = MFWSP_VERTEX_FLOATS * 4 };
 _Static_assert(sizeof(struct mfwsp_header) == HEADER_BYTES, "mfwsp_header layout");
-
-uint64_t
-mfwsp_key(unsigned op, unsigned in0, unsigned in1, unsigned fmt0, bool lin0, unsigned fmt1, bool lin1,
-          unsigned blend, unsigned texfn, int dst_fmt)
-{
-   static const unsigned map[] = { SB_REPLACE, SB_SOVER, SB_STATE, SB_PLUSD, SB_VCM, SB_CDG, SB_SDFU, SB_DRK, SB_ADC };
-   const bool xr = dst_fmt == MFWS_FMT_XR10;
-   const bool f16 = dst_fmt == MFWS_FMT_RGBA16F;
-   const unsigned sb = blend >= sizeof(map) / sizeof(map[0]) ? SB_HW
-                     : (blend == MFWS_BLEND_NONE && !xr) ? SB_HW : map[blend];
-   return KEY(op, in0, in1, fmt0, lin0 ? 1 : 0, fmt1, lin1 ? 1 : 0, 0, xr ? 1 : 0, sb, texfn, 0, f16 ? 1 : 0, 0, 0);
-}
 
 static bool
 supported(uint64_t key, int dst_fmt, char *err, size_t errlen)

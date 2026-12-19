@@ -141,3 +141,5 @@ printf '%s\n' "${LIBS[@]/#/$BUILD/}" > "$ROOT/mesa.libs"
     "$OBJ/air2nir_passes.o" "$OBJ/amdgpu_devices.o" "${LIBS[@]/#/$BUILD/}" \
     -L"$LLVM_LIB" $("$LLVM_CONFIG" --link-shared --libs) -Wl,-rpath,"$LLVM_LIB" -lexpat -lz -lpthread -lm
 echo "built $ROOT/pectin-aco"
+# the RX 580 compositor kernels for common draw kinds: each must compile without scratch
+"$ROOT/pectin-aco" --mfws

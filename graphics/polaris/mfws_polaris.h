@@ -25,6 +25,8 @@
 #include <stdint.h>
 
 #include "../../tools/graphics/amdgpu/aco/paco_compile.h"
+#include "../compositor/mfws.h"
+#include "../compositor/mfws_key.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -47,10 +49,19 @@ struct mfwsp_header {
 /* followed by 3 * ntri vertices: x, y (pixels), u0, v0, u1, v1, r, g, b, a (mfws's VERTEX_STRIDE) */
 enum { MFWSP_VERTEX_FLOATS = 10 };
 
-/* A kernel key: mfws's pipeline key layout. 'blend' is MFWS_BLEND_*, 'dst_fmt' MFWS_FMT_BGRA8, RGBA8,
- * XR10 or RGBA16F. */
-uint64_t mfwsp_key(unsigned op, unsigned in0, unsigned in1, unsigned fmt0, bool lin0, unsigned fmt1, bool lin1,
-                   unsigned blend, unsigned texfn, int dst_fmt);
+/* A kernel key: mfws's pipeline key layout (mfws_key.h) with the blend in the shader. 'blend' is MFWS_BLEND_*,
+ * 'dst_fmt' MFWS_FMT_BGRA8, RGBA8, XR10 or RGBA16F. */
+static inline uint64_t
+mfwsp_key(unsigned op, unsigned in0, unsigned in1, unsigned fmt0, bool lin0, unsigned fmt1, bool lin1,
+          unsigned blend, unsigned texfn, int dst_fmt)
+{
+   static const unsigned map[] = { SB_REPLACE, SB_SOVER, SB_STATE, SB_PLUSD, SB_VCM, SB_CDG, SB_SDFU, SB_DRK, SB_ADC };
+   const bool xr = dst_fmt == MFWS_FMT_XR10;
+   const bool f16 = dst_fmt == MFWS_FMT_RGBA16F;
+   const unsigned sb = blend >= sizeof(map) / sizeof(map[0]) ? (unsigned)SB_HW
+                     : (blend == MFWS_BLEND_NONE && !xr) ? (unsigned)SB_HW : map[blend];
+   return KEY(op, in0, in1, fmt0, lin0 ? 1 : 0, fmt1, lin1 ? 1 : 0, 0, xr ? 1 : 0, sb, texfn, 0, f16 ? 1 : 0, 0, 0);
+}
 
 /* Compiles the kernel for (key, dst_fmt) for MFWSP_LOCAL x 1 x 1 threads. False with a reason in err when the
  * key uses something the kernels can't do yet. */

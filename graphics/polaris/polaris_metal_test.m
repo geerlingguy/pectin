@@ -20,8 +20,8 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#include "../compositor/mfws.h"
 #include "mfws_polaris.h"
+#pragma clang diagnostic ignored "-Wmissing-field-initializers" /* the test tables below */
 
 static int failures = 0;
 
