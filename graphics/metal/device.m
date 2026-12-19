@@ -12761,6 +12761,9 @@ static BOOL rv_ws_air_rx(PectinV3DRenderCommandEncoder *e, RvWsAir *w, PectinV3D
             if (!base) return NO;
             a.buf[s][i] = base + (s ? e->_foffs[i] : e->_voffs[i]);
             a.bufBytes[s][i] = b->size;
+            /* a host buffer's V3D mirror is only uploaded when a V3D pass is prepared: the card takes
+             * the CPU bytes instead (round AIR-4: stale mirrors -> black corners, no shadows) */
+            if (o->_mirHandle && !(o->_boHandle && o->_gpuVa)) continue;
             a.bufHandle[s][i] = b->handle;
             a.bufVa[s][i] = b->va + b->offset;
         }
@@ -12789,6 +12792,10 @@ static BOOL rv_ws_air_rx(PectinV3DRenderCommandEncoder *e, RvWsAir *w, PectinV3D
     for (int t = 0; t < MFCS_MAX_TEXTURES; ++t) {
         const struct mfcs_texture *tx = &st->fs.textures[t];
         if (!tx->handle) continue;
+        /* a texture view of a host buffer reads its (stale) mirror: leave the draw to the V3D */
+        PectinV3DTexture *tt = t < 16 ? e->_textures.fragment[t] : nil;
+        if (!tt || (tt->_parentBuf && tt->_parentBuf->_mirHandle && !(tt->_parentBuf->_boHandle && tt->_parentBuf->_gpuVa)))
+            return NO;
         a.texGen[t] = tx->gen;
         const uint32_t imgs = tx->layers > 1 ? tx->layers : 1;
         uint64_t end = (uint64_t)tx->pitch * tx->height * imgs;

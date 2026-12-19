@@ -71,6 +71,8 @@ static struct {
                               * an app's surface can change without a new generation (stale Terminal text, round 2) */
     uint64_t throughAt;
     int through;             /* /private/tmp/pectin_ws_rx_through: write each draw back and forget it (diagnostic) */
+    uint64_t airDstAt;
+    int airDstVram;          /* /private/tmp/pectin_ws_rx_air_vram: AIR draws always into a VRAM copy (A/B) */
 } gRx;
 
 static void *rx_open(void *arg) {
@@ -415,7 +417,7 @@ static RxSurf *rx_texcache(uint32_t handle, uint32_t va, uint32_t bytes, uint64_
 }
 
 /* AIR draws on the card (below) */
-static struct { uint64_t draws, declined, compiling, failed, vbytes; } gRxAir;
+static struct { uint64_t draws, declined, compiling, failed, vbytes, dstInPlace; } gRxAir;
 
 static void rx_log(void) {
     const uint64_t now = mach_absolute_time();
@@ -432,9 +434,10 @@ static void rx_log(void) {
                      (unsigned long long)gRx.syncWaits, (unsigned long long)gRx.syncs,
                      (unsigned long long)gRx.submits, (unsigned long long)gRx.texCached, gRx.texBytes / 1e6);
     if (gRx.logAt && (gRxAir.draws || gRxAir.compiling || gRxAir.declined))
-        mfws_rx_logf("rx air: %llu AIR draws on the RX 580, %llu waited for a compile, %llu declined, %.1f MB vertex data",
-                     (unsigned long long)gRxAir.draws, (unsigned long long)gRxAir.compiling,
-                     (unsigned long long)gRxAir.declined, gRxAir.vbytes / 1e6);
+        mfws_rx_logf("rx air: %llu AIR draws on the RX 580 (%llu in place), %llu waited for a compile, %llu declined, "
+                     "%.1f MB vertex data",
+                     (unsigned long long)gRxAir.draws, (unsigned long long)gRxAir.dstInPlace,
+                     (unsigned long long)gRxAir.compiling, (unsigned long long)gRxAir.declined, gRxAir.vbytes / 1e6);
     if (gRx.logAt) {
         char line[1024];
         int at = snprintf(line, sizeof(line), "rx lost by:");
@@ -589,7 +592,7 @@ static void rx_note(const struct mfws_rx_draw *r) {
  * it). Pipelines are translated and their draw kinds compiled on background threads; until a kind is ready its
  * draws stay on the V3D. Vertex data, constants and the index list are copied with the draw; textures are read
  * from their VRAM copy when it is whole and current, else in place by V3D address; the destination is drawn in
- * its VRAM copy (rx_dest), as for mfws draws. */
+ * its VRAM copy (rx_dest, as for mfws draws) when that already holds the box, else in place (rx_air_dst_copy). */
 #include "../polaris/air_polaris.h"
 
 enum { RX_AIR_VARIANTS = 24 };
@@ -705,6 +708,26 @@ static RxSurf *rx_air_tex_copy(const RxAirRec *a, unsigned t) {
     return s;
 }
 
+/* The VRAM copy of the destination the draw goes to, or NULL: drawn in place in Pi RAM (by V3D address; only
+ * the pixels triangles cover cross PCIe). A copy is used when it holds the card's own changes, or is current and
+ * holds the draw's box: uploading a whole desktop surface V3D just drew into for one small draw (round AIR-4:
+ * 3 GB up in 90 s) costs more than reading and writing the covered pixels over PCIe. */
+static RxSurf *rx_air_dst_copy(const RxAirRec *a, const uint32_t need[4]) {
+    RxSurf *s = rx_find(a->dstHandle, a->dstVa);
+    if (!s || s->tex || s->pitch != a->dstPitch || s->rows != a->dstRows) return NULL;
+    if (s->dirty) return s;
+    if (s->awaiting || !a->dstGen || s->gen != a->dstGen) return NULL;
+    const uint32_t x0 = need[0] & ~15u, x1 = (need[1] + 15u) & ~15u;
+    if (x0 >= s->vx0 && (x1 <= s->vx1 || s->vx1 >= s->pitch) && need[2] >= s->vy0 && need[3] <= s->vy1) return s;
+    return NULL;
+}
+
+static void rx_air_need(const RxAirRec *a, uint32_t need[4]) {
+    const uint32_t bpp = a->dstFmt == 115 ? 8u : 4u;
+    need[0] = (uint32_t)a->box[0] * bpp; need[1] = (uint32_t)a->box[2] * bpp;
+    need[2] = (uint32_t)a->box[1]; need[3] = (uint32_t)a->box[3];
+}
+
 /* The draw kind (struct airp_key) of a record. 0: not a kind the card takes. */
 static int rx_air_key(const RxAirRec *a, const RxAirPipe *p, struct airp_key *k) {
     const struct mfrp_draw *dr = a->dr;
@@ -728,6 +751,17 @@ static int rx_air_key(const RxAirRec *a, const RxAirPipe *p, struct airp_key *k)
      * function uses the same slot (the header has one address per slot) */
     for (unsigned i = 0; i < 16; i++)
         if ((p->info.vs_buffers & (1u << i)) && !(p->info.fs_buffers & (1u << i)) && a->bufVa[0][i]) k->in_place |= 1u << i;
+    uint32_t need[4];
+    rx_air_need(a, need);
+    const uint64_t now = mach_absolute_time();
+    if (now - gRx.airDstAt > 27000000ull) { /* ~0.5 s */
+        gRx.airDstAt = now;
+        const int fd = open("/private/tmp/pectin_ws_rx_air_vram", 0);
+        if (fd >= 0) close(fd);
+        if ((fd >= 0) != gRx.airDstVram) mfws_rx_logf("mfws: RX AIR targets %s", fd >= 0 ? "always in VRAM" : "in place unless their VRAM copy holds the box");
+        gRx.airDstVram = fd >= 0;
+    }
+    if (a->dstVa && !gRx.airDstVram && !rx_air_dst_copy(a, need)) k->in_place |= 1u << AIRP_SLOT_DST;
     for (unsigned s = 0; s < 16; s++) {
         const struct mfcs_sampler *m = &a->st->fs.samplers[s];
         if (!(p->info.fs_samplers & (1u << s))) continue;
@@ -793,20 +827,32 @@ static int rx_air(const RxAirRec *a, int op) {
     const uint32_t nvert = dr->vertex_count;
     const uint32_t ntri = dr->primitive == 3 ? nvert / 3 : (nvert >= 3 ? nvert - 2 : 0);
     if (!ntri || a->box[2] <= a->box[0] || a->box[3] <= a->box[1]) return 0;
-    const uint32_t bpp = a->dstFmt == 115 ? 8u : 4u;
-    /* the destination copy holds the box (the draw may blend with it) */
+    /* the destination: its VRAM copy holds the box (the draw may blend with it), or in place */
     uint32_t keep[2] = { 0, 0 };
     for (unsigned t = 0, n = 0; t < 16 && n < 2; t++)
         if (k.tex_format[t] && !(k.in_place & (1u << (AIRP_SLOT_TEX0 + t)))) keep[n++] = st->fs.textures[t].handle;
-    const uint32_t need[4] = { (uint32_t)a->box[0] * bpp, (uint32_t)a->box[2] * bpp, (uint32_t)a->box[1],
-                               (uint32_t)a->box[3] };
-    RxSurf *d = rx_dest(a->dstHandle, a->dstVa, a->dstPitch, a->dstRows, a->dstGen, keep, need);
-    if (!d) return 0;
-    d->used = ++gRx.tick;
-    /* textures: VRAM copies, or in place once the card's changes are back in Pi RAM */
-    RxSurf *tc[AIRP_MAX_TEX];
+    uint32_t need[4];
+    rx_air_need(a, need);
     struct airp_header h;
     memset(&h, 0, sizeof(h));
+    const BOOL dstInPlace = (k.in_place >> AIRP_SLOT_DST) & 1;
+    RxSurf *d = NULL;
+    if (!dstInPlace) {
+        d = rx_dest(a->dstHandle, a->dstVa, a->dstPitch, a->dstRows, a->dstGen, keep, need);
+        if (!d) return 0;
+        d->used = ++gRx.tick;
+    } else {
+        /* Pi RAM changes: a copy (stale or partial) holds nothing from now on */
+        RxSurf *c = rx_find(a->dstHandle, a->dstVa);
+        if (c && c->dirty) { rx_writeback(c); rx_wait(); }
+        if (c) { c->vx0 = c->vx1 = c->vy0 = c->vy1 = 0; c->gen = 0; c->awaiting = 0; }
+        h.va[AIRP_SLOT_DST] = a->dstVa;
+        h.size[AIRP_SLOT_DST] = a->dstPitch * a->dstRows;
+        rx_inplace_add(a->dstHandle);
+        gRxAir.dstInPlace++;
+    }
+    /* textures: VRAM copies, or in place once the card's changes are back in Pi RAM */
+    RxSurf *tc[AIRP_MAX_TEX];
     for (unsigned t = 0; t < AIRP_MAX_TEX; t++) {
         tc[t] = NULL;
         if (!k.tex_format[t]) continue;
@@ -933,10 +979,11 @@ static int rx_air(const RxAirRec *a, int op) {
     rx_set(e, blob, AIRP_HEADER_BYTES, AIRP_SLOT_PARAM);
     rx_set(e, blob, 0, AIRP_SLOT_HDR);
     rx_set(e, gRxAirVout, 0, AIRP_SLOT_VOUT);
-    rx_set(e, d->buf, a->dstVa - d->va, AIRP_SLOT_DST);
+    if (d) rx_set(e, d->buf, a->dstVa - d->va, AIRP_SLOT_DST);
     const MTLSize fg = { (uint32_t)(a->box[2] - a->box[0] + 7) / 8, (uint32_t)(a->box[3] - a->box[1] + 7) / 8, 1 };
     ((void (*)(id, SEL, MTLSize, MTLSize))objc_msgSend)(e, @selector(dispatchThreadgroups:threadsPerThreadgroup:), fg, tg);
     rx_dispatched();
+    if (!d) { gRxAir.draws++; gRx.draws++; rx_log(); return 1; }
     if (!d->dirty) { d->x0 = need[0]; d->x1 = need[1]; d->y0 = need[2]; d->y1 = need[3]; d->dirty = 1; }
     else {
         if (need[0] < d->x0) d->x0 = need[0];

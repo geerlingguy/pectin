@@ -336,6 +336,21 @@ lower_in_place(nir_builder *b, nir_instr *instr, void *data)
    if (instr->type != nir_instr_type_intrinsic)
       return false;
    nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+   if (in->intrinsic == nir_intrinsic_store_ssbo) {
+      /* the target in place (fragment kernel): a pixel's 4 or 8 bytes never straddle a page */
+      if (!nir_src_is_const(in->src[1]) || nir_src_as_uint(in->src[1]) != AIRP_SLOT_DST || !(slots >> AIRP_SLOT_DST & 1))
+         return false;
+      b->cursor = nir_before_instr(instr);
+      nir_def *v = in->src[0].ssa;
+      for (unsigned i = 0; i < v->num_components; i++) {
+         nir_def *ok, *addr = v3d_addr(b, AIRP_SLOT_DST, nir_iadd_imm(b, in->src[2].ssa, 4 * i), 4, &ok);
+         nir_push_if(b, ok);
+         nir_store_global(b, nir_channel(b, v, i), addr, .write_mask = 1, .align_mul = 4);
+         nir_pop_if(b, NULL);
+      }
+      nir_instr_remove(instr);
+      return true;
+   }
    if (in->intrinsic != nir_intrinsic_load_ubo && in->intrinsic != nir_intrinsic_load_ssbo)
       return false;
    if (!nir_src_is_const(in->src[0]))
@@ -993,7 +1008,10 @@ build_fs(const struct airp_pipeline *p, const struct airp_key *k, char *err, siz
    const unsigned bpp = fmt == 115 ? 8 : 4;
    nir_def *addr = nir_iadd(b, nir_imul(b, cy, hdr_load(b, 1, offsetof(struct airp_header, dst_pitch))),
                             nir_imul_imm(b, cx, bpp));
-   nir_store_var(b, L.cur, dst_load(b, fmt, addr), 0xf);
+   /* the target is read only where a triangle covers the pixel (in place: over PCIe) */
+   nir_store_var(b, L.cur, nir_imm_zero(b, 4, 32), 0xf);
+   nir_variable *loaded = nir_local_variable_create(impl, glsl_bool_type(), "loaded");
+   nir_store_var(b, loaded, nir_imm_false(b), 0x1);
    nir_variable *hit = nir_local_variable_create(impl, glsl_bool_type(), "hit");
    nir_variable *vt = nir_local_variable_create(impl, glsl_int_type(), "tri");
    nir_store_var(b, hit, nir_imm_false(b), 0x1);
@@ -1043,6 +1061,10 @@ build_fs(const struct airp_pipeline *p, const struct airp_key *k, char *err, siz
                                        nir_iand(b, inside(b, e1, pos[2], pos[0], sgn), inside(b, e2, pos[0], pos[1], sgn))));
       nir_if *any = nir_push_if(b, nir_vote_any(b, 1, cov));
       {
+         nir_push_if(b, nir_iand(b, cov, nir_inot(b, nir_load_var(b, loaded))));
+         nir_store_var(b, L.cur, dst_load(b, fmt, addr), 0xf);
+         nir_store_var(b, loaded, nir_imm_true(b), 0x1);
+         nir_pop_if(b, NULL);
          struct plane P;
          nir_def *d1 = nir_fsub(b, pos[1], pos[0]), *d2 = nir_fsub(b, pos[2], pos[0]);
          P.d1x = nir_channel(b, d1, 0);
@@ -1138,8 +1160,8 @@ airp_compile(struct airp_pipeline *p, const struct airp_key *k, bool print_nir, 
       snprintf(err, errlen, "%s: target format %u", p->name, k->dst_format);
       return false;
    }
-   if (k->in_place & (1u << AIRP_SLOT_DST | 1u << AIRP_SLOT_HDR | 1u << AIRP_SLOT_VOUT | 1u << AIRP_SLOT_PARAM)) {
-      snprintf(err, errlen, "%s: in-place header, vertex-out, parameters or target", p->name);
+   if (k->in_place & (1u << AIRP_SLOT_HDR | 1u << AIRP_SLOT_VOUT | 1u << AIRP_SLOT_PARAM)) {
+      snprintf(err, errlen, "%s: in-place header, vertex-out or parameters", p->name);
       return false;
    }
    static const unsigned local[3] = {AIRP_LOCAL, 1, 1};
@@ -1158,7 +1180,7 @@ airp_compile(struct airp_pipeline *p, const struct airp_key *k, bool print_nir, 
    for (unsigned t = 0; t < AIRP_MAX_TEX; t++)
       if ((p->fsi.texture_mask >> t & 1) && k->tex_format[t])
          texslots |= 1u << (AIRP_SLOT_TEX0 + t);
-   place = k->in_place & (p->info.fs_buffers | texslots);
+   place = k->in_place & (p->info.fs_buffers | texslots | 1u << AIRP_SLOT_DST);
    nir_shader *f = build_fs(p, k, err, errlen);
    if (!f) {
       paco_kernel_free(vs);
@@ -1167,8 +1189,8 @@ airp_compile(struct airp_pipeline *p, const struct airp_key *k, bool print_nir, 
    if (place)
       nir_shader_instructions_pass(f, lower_in_place, nir_metadata_none, &place);
    nir_validate_shader(f, "airp fs");
-   used = ((p->info.fs_buffers | texslots) & ~place) | 1u << AIRP_SLOT_HDR | 1u << AIRP_SLOT_VOUT |
-          1u << AIRP_SLOT_DST | (texslots ? 1u << AIRP_SLOT_PARAM : 0);
+   used = ((p->info.fs_buffers | texslots | 1u << AIRP_SLOT_DST) & ~place) | 1u << AIRP_SLOT_HDR |
+          1u << AIRP_SLOT_VOUT | (texslots ? 1u << AIRP_SLOT_PARAM : 0);
    if (!paco_compile_nir(f, local, used, print_nir, false, fs, err, errlen)) {
       paco_kernel_free(vs);
       return false;
@@ -1286,6 +1308,8 @@ airp_selftest(bool print_nir)
          {"list u16, RGBA16F <- RGBA16F (VRAM), nearest", 3, 1, 115, 115, 0, 0},
          {"strip, RGBA16F <- BGRA8 (in place), linear", 4, 0, 115, 80, 1u << AIRP_SLOT_TEX0, 1},
          {"list u32, BGRA8 <- RGBA16F, linear, vertex buffer in place", 3, 2, 80, 115, 1u << 1, 1},
+         {"list u16, RGBA16F in place <- RGBA16F in place, vertex buffers in place", 3, 1, 115, 115,
+          1u << AIRP_SLOT_DST | 1u << AIRP_SLOT_TEX0 | 1u << 1 | 1u << 2, 1},
       };
       for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
          struct airp_key k;
