@@ -1000,6 +1000,47 @@ static void host_close(void) {
     IOConnectCallScalarMethod(gPol.conn, 7, &gHost.index, 1, NULL, NULL);
     gHost.cpu = NULL;
 }
+/* PECTIN_POLARIS_HOST_PERF=1 (diagnostic): after the host memory check,
+ * times the PCIe DMA paths a GPU compositor would use: GPU copies of the
+ * whole host region into VRAM and back (GPU only, best of 4), and the CPU's
+ * side of each (memcpy plus cache maintenance). Prints one line each. */
+static void host_perf(void) {
+    const uint64_t n = gHost.bytes & ~0xfffull;
+    const uint64_t stage = gPol.priv + kStageOffset;
+    const uint64_t vstart = stage, vend = stage + kStageBytes;
+    const uint64_t len = n < kStageBytes ? n : kStageBytes;
+    double up = 1e9, down = 1e9, cw = 1e9, cr = 1e9;
+    uint8_t *buf = malloc(len);
+    if (!buf) return;
+    memset(buf, 0x5a, len);
+    for (int r = 0; r < 4; ++r) {
+        double t = now_s();
+        if (!batch_copy_mc(vram_mc(vstart), vram_mc(vend), gHost.mc, gHost.mc + gHost.bytes, len) || !batch_flush())
+            break;
+        t = now_s() - t;
+        if (t < up) up = t;
+        const uint32_t seq = ++gHostSeq;
+        t = now_s();
+        int ok = batch_copy_mc(gHost.mc, gHost.mc + gHost.bytes, vram_mc(vstart), vram_mc(vend), len);
+        if (ok) host_marker_emit(seq);
+        if (!ok || !batch_flush() || !host_marker_wait(seq)) break;
+        t = now_s() - t;
+        if (t < down) down = t;
+        t = now_s();
+        host_write(0, buf, len);
+        t = now_s() - t;
+        if (t < cw) cw = t;
+        t = now_s();
+        host_read(buf, 0, len);
+        t = now_s() - t;
+        if (t < cr) cr = t;
+    }
+    free(buf);
+    fprintf(stderr, "PERF host DMA %llu KiB: GPU host->VRAM %.0f MB/s, VRAM->host %.0f MB/s; "
+                    "CPU into host memory %.0f MB/s, out of it %.0f MB/s\n",
+            (unsigned long long)(len >> 10), len / up / 1e6, len / down / 1e6, len / cw / 1e6, len / cr / 1e6);
+}
+
 /* After the built-in kernels are loaded: get host memory (PECTIN_POLARIS_HOST
  * MiB, 16 by default, 0 for none) and check the GPU reads and writes it. */
 static void host_open(void) {
@@ -1098,6 +1139,7 @@ static void host_open(void) {
     if (getenv("PECTIN_POLARIS_STATS") || getenv("PECTIN_POLARIS_TRACE"))
         fprintf(stderr, "[PectinPolaris] host memory: %llu MiB at GPU 0x%llx (%s), checked\n", (unsigned long long)mib,
                 (unsigned long long)gHost.mc, gHost.cached ? "cached" : "write-combined");
+    if (getenv("PECTIN_POLARIS_HOST_PERF")) host_perf();
 }
 
 /* Host memory is taken on first use (a commit, or a staged upload), not at
