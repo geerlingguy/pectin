@@ -692,14 +692,64 @@ bool open(uint64_t scanMc, uint32_t W, uint32_t H, uint32_t pitch) {
     return true;
 }
 
+volatile sig_atomic_t g_quit = 0;
+void on_quit(int) { g_quit = 1; }
+
+// The card's scanout is double-buffered so a copy never shows half done: frames go into
+// the hidden surface, which is then flipped in at vertical blank (dce_v11_0_page_flip:
+// GRPH_FLIP_CONTROL H_RETRACE_EN 0, write the primary address, read it back to post).
+// GRPH_UPDATE bit 2 (GRPH_SURFACE_UPDATE_PENDING) stays set until the flip is taken.
+constexpr uint32_t kSurfacePending = 0x4;
+void flip_to(const Device &dev, uint64_t mc) {
+    dev.wr(mmGRPH_PRIMARY_SURFACE_ADDRESS_HIGH, uint32_t(mc >> 32));
+    dev.wr(mmGRPH_PRIMARY_SURFACE_ADDRESS, uint32_t(mc));
+    (void)dev.rd(mmGRPH_PRIMARY_SURFACE_ADDRESS);
+}
+// Waits up to 50 ms for a flip to be taken; false if it never was.
+bool flip_taken(const Device &dev) {
+    for (int i = 0; i < 200; ++i) {
+        if (!(dev.rd(mmGRPH_UPDATE) & kSurfacePending)) return true;
+        usleep(250);
+    }
+    return false;
+}
+
 // desktop --scanout: the GPU reads the Pi's own scanout buffer straight out of Pi RAM
 // (accelerator selector 8 names it) and copies it into the card's scanout. No virtual
 // display, no ScreenCaptureKit, no CPU copies: WindowServer does no extra work. Each new
 // flip is copied once; single-buffered scanout (no flips) is refreshed at --fps.
-// Not shown: the Pi's hardware cursor, which is a separate display plane.
+// The Pi's hardware cursor, a separate display plane, becomes the card's hardware cursor.
 int scanout_mirror(const Device &dev, double fps, double seconds) {
     if (!g.aperture) return 1;
     const uint64_t rowBytes = uint64_t(g.pitch) * 4;
+    // modeset puts the scanout 16 MiB into VRAM; anything else was left by a mirror that
+    // was killed while it showed its second surface (freed when it exited)
+    const uint64_t home = (uint64_t(dev.rd(mmMC_VM_FB_LOCATION) & 0xffff) << 24) + (16u << 20);
+    if (g.scanMc != home) {
+        printf("  the card showed 0x%llx, not modeset's surface: going back to 0x%llx\n",
+               (unsigned long long)g.scanMc, (unsigned long long)home);
+        flip_to(dev, home);
+        g.scanMc = home;
+    }
+    uint64_t surf[2] = {home, 0};
+    {
+        uint64_t in[2] = {rowBytes * g.H, 0}, out[2] = {};
+        uint32_t n = 1;
+        if (IOConnectCallScalarMethod(g_accel, 4, in, 2, out, &n) != KERN_SUCCESS) {
+            in[1] = 1; // above the CPU's aperture (snapshot cannot read it there)
+            n = 1;
+            if (IOConnectCallScalarMethod(g_accel, 4, in, 2, out, &n) != KERN_SUCCESS) out[0] = ~0ull;
+        }
+        if (out[0] != ~0ull) surf[1] = g.fbMc + out[0];
+    }
+    if (surf[1]) printf("  double-buffered: second surface at 0x%llx, flips at vertical blank\n",
+                        (unsigned long long)surf[1]);
+    else printf("  no VRAM for a second surface: copying into the shown one\n");
+    unsigned shown = 0;
+    bool pendingSeen = false;
+    uint64_t lateFlips = 0;
+    signal(SIGINT, on_quit);
+    signal(SIGTERM, on_quit);
     // VRAM for the cursor image: 128 x 128 BGRA, rows 512 bytes apart
     constexpr uint32_t kCurSide = 128;
     uint64_t curMc = 0;
@@ -713,8 +763,8 @@ int scanout_mirror(const Device &dev, double fps, double seconds) {
     clock_gettime(CLOCK_MONOTONIC, &start);
     const double period = 1.0 / (fps > 0 ? fps : 30);
     bool flips = false;
-    uint64_t frames = 0, polls = 0, cursorImages = 0;
-    double reportAt = 5;
+    uint64_t frames = 0, polls = 0, cursorImages = 0, repFrames = 0;
+    double reportAt = 5, repT = 0, repMs = 0;
     printf("Mirroring the Pi's scanout to the card%s; Ctrl-C to stop.\n", curMc ? " with its cursor" : "");
     for (;;) {
         uint64_t v[7] = {};
@@ -738,6 +788,10 @@ int scanout_mirror(const Device &dev, double fps, double seconds) {
             if (frames == 0)
                 printf("  Pi scanout %ux%u pitch %u bytes at bus 0x%llx -> card %ux%u\n", sw, sh, spitch,
                        (unsigned long long)src, g.W, g.H);
+            if (surf[1]) { // into the hidden surface, once the last flip has been taken
+                if (!flip_taken(dev)) ++lateFlips;
+                g.scanMc = surf[shown ^ 1];
+            }
             if (spitch == rowBytes && w == g.W) {
                 for (uint64_t off = 0, total = uint64_t(h) * rowBytes; off < total; off += kPiece) {
                     if (g.n + 7 + 8 > kIbBytes / 4 && !flush()) return 1;
@@ -751,6 +805,11 @@ int scanout_mirror(const Device &dev, double fps, double seconds) {
                 }
             }
             if (!flush()) return 1;
+            if (surf[1]) {
+                shown ^= 1;
+                flip_to(dev, surf[shown]);
+                if (dev.rd(mmGRPH_UPDATE) & kSurfacePending) pendingSeen = true;
+            }
             last[0] = v[0];
             last[1] = v[3];
             lastCopy = now;
@@ -793,14 +852,33 @@ int scanout_mirror(const Device &dev, double fps, double seconds) {
             lastCur[2] = v[6];
         }
         if (!flipped) usleep(2000);
-        if (t >= reportAt) {
-            printf("  %.1f fps, GPU copies %.1f ms each, %llu polls, %llu cursor images\n", frames / t,
-                   frames ? g.gpuMs / frames : 0.0, (unsigned long long)polls, (unsigned long long)cursorImages);
+        if (t >= reportAt) { // over the last 5 s, not since the start
+            const uint64_t df = frames - repFrames;
+            printf("  %.1f fps, GPU copies %.1f ms each, %llu polls, %llu cursor images", df / (t - repT),
+                   df ? (g.gpuMs - repMs) / df : 0.0, (unsigned long long)polls, (unsigned long long)cursorImages);
+            if (surf[1])
+                printf(", flips %s, %llu late", pendingSeen ? "wait for vblank" : "show no pending bit",
+                       (unsigned long long)lateFlips);
+            printf("\n");
             fflush(stdout);
+            repFrames = frames;
+            repT = t;
+            repMs = g.gpuMs;
             reportAt += 5;
         }
-        if (seconds > 0 && t >= seconds) {
+        if (g_quit || (seconds > 0 && t >= seconds)) {
             dev.wr(mmCUR_CONTROL, 0);
+            if (shown) { // leave the picture on modeset's surface: the second one is freed at exit
+                flip_taken(dev);
+                g.scanMc = home; // VRAM to VRAM: the shown surface into modeset's
+                for (uint64_t off = 0, total = uint64_t(g.H) * rowBytes; off < total; off += kPiece) {
+                    if (g.n + 7 + 8 > kIbBytes / 4 && !flush()) break;
+                    packet(surf[1] + off - g.hostMc, off, uint32_t(std::min<uint64_t>(kPiece, total - off)));
+                }
+                flush();
+                flip_to(dev, home);
+                flip_taken(dev);
+            }
             return 0;
         }
     }
