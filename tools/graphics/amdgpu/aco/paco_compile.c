@@ -51,14 +51,26 @@ struct lower_state {
    uint32_t written; /* slots stored to (all, if a slot index isn't constant) */
 };
 
+/* The slots a buffer number can be: a constant, or selects between constants
+ * (a store through a pointer into one of several buffers). 0 if unknown. */
+static uint32_t
+index_slots(nir_scalar s, unsigned depth)
+{
+   if (nir_scalar_is_const(s))
+      return nir_scalar_as_uint(s) < 32 ? 1u << nir_scalar_as_uint(s) : 0;
+   if (depth < 8 && nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_bcsel) {
+      const uint32_t x = index_slots(nir_scalar_chase_alu_src(s, 1), depth + 1);
+      const uint32_t y = index_slots(nir_scalar_chase_alu_src(s, 2), depth + 1);
+      return x && y ? x | y : 0;
+   }
+   return 0;
+}
+
 static void
 note_write(struct lower_state *st, nir_def *index)
 {
-   nir_scalar s = nir_get_scalar(index, 0);
-   if (nir_scalar_is_const(s) && nir_scalar_as_uint(s) < 32)
-      st->written |= 1u << nir_scalar_as_uint(s);
-   else
-      st->written = ~0u;
+   const uint32_t slots = index_slots(nir_get_scalar(index, 0), 0);
+   st->written |= slots ? slots : ~0u;
 }
 
 /* VRAM address of the buffer bound at Metal slot 'index' */
