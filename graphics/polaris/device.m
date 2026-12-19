@@ -2302,14 +2302,17 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
     _encoding = YES;
     return [e autorelease];
 }
-/* Concurrent: dispatches between memory barriers may overlap on the GPU
- * (PECTIN_POLARIS_CONCURRENT=0 runs them one after another anyway). */
+/* Concurrent: with PECTIN_POLARIS_CONCURRENT=1, dispatches between memory
+ * barriers may overlap on the GPU. Off by default: two overlapping
+ * kernel_rope_norm_f32 dispatches with disjoint data gave wrong results
+ * (rounds 50-54; not caches, limits registers or the shader; cause unknown),
+ * for about 5% on token generation. */
 - (id)computeCommandEncoderWithDispatchType:(MTLDispatchType)t {
     PectinPolarisComputeEncoder *e = [self computeCommandEncoder];
     static int allow = -1;
     if (allow < 0) {
         const char *v = getenv("PECTIN_POLARIS_CONCURRENT");
-        allow = !v || atoi(v) != 0;
+        allow = v && atoi(v) != 0;
     }
     if (e && t == MTLDispatchTypeConcurrent && allow) e->_concurrent = YES;
     return e;
