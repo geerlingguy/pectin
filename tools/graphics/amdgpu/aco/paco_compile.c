@@ -389,9 +389,10 @@ aco_done(void **priv, const aco_callback_params *p)
       memcpy(k->code, p->code, p->code_dw * 4u);
 }
 
-bool
-paco_compile(const void *air_bytes, size_t air_size, const char *kernel, const unsigned local[3],
-             const uint32_t *tg_len, bool print_nir, bool disasm, struct paco_kernel *out, char *err, size_t errlen)
+static bool
+paco_compile_once(const void *air_bytes, size_t air_size, const char *kernel, const unsigned local[3],
+                  const uint32_t *tg_len, bool print_nir, bool disasm, struct paco_kernel *out, char *err,
+                  size_t errlen)
 {
    static struct radeon_info info;
    static bool ready;
@@ -607,4 +608,28 @@ paco_kernel_free(struct paco_kernel *k)
 {
    free(k->code);
    k->code = NULL;
+}
+
+/* Fully unrolled simdgroup_matrix loops keep every tile in registers; when that spills (scratch,
+ * which the driver has no support for yet), compile the kernel again with the loops rolled. */
+bool
+paco_compile(const void *air_bytes, size_t air_size, const char *kernel, const unsigned local[3],
+             const uint32_t *tg_len, bool print_nir, bool disasm, struct paco_kernel *out, char *err, size_t errlen)
+{
+   if (!paco_compile_once(air_bytes, air_size, kernel, local, tg_len, print_nir, disasm, out, err, errlen))
+      return false;
+   if (!out->h.scratch_bytes_per_wave)
+      return true;
+   struct paco_kernel rolled;
+   mf_air_matrix_unroll(false);
+   const bool ok = paco_compile_once(air_bytes, air_size, kernel, local, tg_len, print_nir, disasm, &rolled, err, errlen);
+   mf_air_matrix_unroll(true);
+   if (!ok || rolled.h.scratch_bytes_per_wave >= out->h.scratch_bytes_per_wave) {
+      if (ok)
+         paco_kernel_free(&rolled);
+      return true;   /* the first result stands (the caller reports its scratch) */
+   }
+   paco_kernel_free(out);
+   *out = rolled;
+   return true;
 }

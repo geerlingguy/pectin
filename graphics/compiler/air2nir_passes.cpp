@@ -258,6 +258,8 @@ struct FoldMatrixLaneShuffles : PassInfoMixin<FoldMatrixLaneShuffles> {
    }
 };
 
+extern "C" int mf_air_matrix_unroll_enabled(void);
+
 extern "C" int
 mf_air_run_cleanup_passes(LLVMModuleRef mod)
 {
@@ -330,7 +332,7 @@ mf_air_run_cleanup_passes(LLVMModuleRef mod)
    fpm.addPass(DSEPass());
    fpm.addPass(LowerSwitchPass());
    fpm.addPass(SimplifyCFGPass());
-   if (module_uses_simdgroup_matrix(*m) && !getenv("MFCS_NO_MATRIX_UNROLL")) {
+   if (module_uses_simdgroup_matrix(*m) && mf_air_matrix_unroll_enabled() && !getenv("MFCS_NO_MATRIX_UNROLL")) {
       fpm.addPass(LoopSimplifyPass());   /* preheaders/dedicated exits for trip counts */
       fpm.addPass(MarkMatrixLoopsForUnroll());
       fpm.addPass(LoopUnrollPass(LoopUnrollOptions(2, /*OnlyWhenForced=*/true, /*ForgetSCEV=*/false)));

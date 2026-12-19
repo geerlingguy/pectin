@@ -130,6 +130,8 @@ struct mf_air_info {
  * subgroup lowering (PectinPolaris: 32-lane SIMD-groups in 64-lane waves)
  * calls this with true to receive them as NIR subgroup intrinsics. */
 void mf_air_keep_subgroup_ops(bool keep);
+/* fully unroll loops around simdgroup_matrix calls (default on; off to retry a spilling kernel) */
+void mf_air_matrix_unroll(bool on);
 void mf_air_keep_int64(bool keep);
 
 /* Translate function 'name' of one AIR bitcode module. Returns NULL and a

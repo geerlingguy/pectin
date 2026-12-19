@@ -269,6 +269,7 @@ md_find(LLVMValueRef *ops, unsigned n, const char *key)
 static _Thread_local bool t_int64;
 static bool g_keep_int64; /* see mf_air_keep_int64 */
 static bool g_keep_subgroup_ops; /* see mf_air_keep_subgroup_ops */
+static bool g_no_matrix_unroll; /* see mf_air_matrix_unroll */
 
 static bool
 type_shape(LLVMTypeRef t, unsigned *ncomp, unsigned *bits, bool *is_float)
@@ -6177,6 +6178,20 @@ unresolved_calls(struct ctx *c)
 /* ---- entry ----------------------------------------------------------------- */
 
 /* see air2nir.h */
+/* Whether loops around simdgroup_matrix calls are fully unrolled (air2nir_passes.cpp); on by
+ * default. A caller turns it off to retry a kernel whose unrolled form spills registers. */
+void
+mf_air_matrix_unroll(bool on)
+{
+   g_no_matrix_unroll = !on;
+}
+
+int
+mf_air_matrix_unroll_enabled(void)
+{
+   return !g_no_matrix_unroll;
+}
+
 void
 mf_air_keep_subgroup_ops(bool keep)
 {
