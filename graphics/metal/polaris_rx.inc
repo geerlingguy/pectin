@@ -65,7 +65,8 @@ static struct {
     uint64_t texCheckAt, seenTick;
     struct { const char *why; uint64_t n, bytes; } lost[12];  /* writer syncs that forgot a copy's contents */
     struct { uint32_t handle, pitch, rows; uint64_t n, bytes; } lostDst[8];
-    int noTexCache;          /* /private/tmp/pectin_ws_rx_notexcache: textures are always read in place (A/B) */
+    int noTexCache;          /* textures are always read in place unless /private/tmp/pectin_ws_rx_texcache exists:
+                              * an app's surface can change without a new generation (stale Terminal text, round 2) */
     uint64_t throughAt;
     int through;             /* /private/tmp/pectin_ws_rx_through: write each draw back and forget it (diagnostic) */
 } gRx;
@@ -356,10 +357,10 @@ static RxSurf *rx_texcache(uint32_t handle, uint32_t va, uint32_t bytes, uint64_
     const uint64_t now = mach_absolute_time();
     if (now - gRx.texCheckAt > 27000000ull) { /* ~0.5 s */
         gRx.texCheckAt = now;
-        const int fd = open("/private/tmp/pectin_ws_rx_notexcache", 0);
+        const int fd = open("/private/tmp/pectin_ws_rx_texcache", 0);
         if (fd >= 0) close(fd);
-        if ((fd >= 0) != gRx.noTexCache) mfws_rx_logf("mfws: RX texture cache %s", fd >= 0 ? "off" : "on");
-        gRx.noTexCache = fd >= 0;
+        if ((fd < 0) != gRx.noTexCache) mfws_rx_logf("mfws: RX texture cache %s", fd >= 0 ? "on" : "off");
+        gRx.noTexCache = fd < 0;
     }
     if (gRx.noTexCache || !gen || !handle || (va & 15u) || bytes < 4096u || bytes > (32u << 20)) return NULL;
     int hit = -1, old = 0;
