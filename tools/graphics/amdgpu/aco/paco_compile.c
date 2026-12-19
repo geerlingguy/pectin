@@ -32,6 +32,7 @@
 #include "compiler/glsl_types.h"
 #include "nir.h"
 #include "nir_builder.h"
+#include "nir_schedule.h"
 #include "util/ralloc.h"
 
 static nir_shader_compiler_options g_nir_options;
@@ -606,6 +607,16 @@ paco_compile_once(const void *air_bytes, size_t air_size, const char *kernel, co
    NIR_PASS(_, s, nir_lower_load_const_to_scalar);
    NIR_PASS(_, s, nir_opt_copy_prop);
    NIR_PASS(_, s, nir_opt_dce);
+   /* experiment: MFCS_NIR_SCHEDULE=N reorders each block to keep register
+    * pressure near N (nir_schedule, as v3d), for kernels whose NIR order keeps
+    * many values live (mul_mm: 128 VGPRs, 2 waves/SIMD) */
+   const char *sched = getenv("MFCS_NIR_SCHEDULE");
+   if (sched && atoi(sched) > 0) {
+      nir_schedule(s, &(nir_schedule_options){
+                         .threshold = atoi(sched),
+                      });
+      nir_validate_shader(s, "pectin-aco nir_schedule");
+   }
    nir_validate_shader(s, "pectin-aco");
    if (print_nir)
       nir_print_shader(s, stdout);
