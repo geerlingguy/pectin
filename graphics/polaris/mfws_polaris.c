@@ -307,11 +307,57 @@ build_cs(uint64_t key, int dst_fmt)
    return s;
 }
 
+/* MFWSP_KEY_V3D_PROBE: thread i copies 16 bytes at V3D virtual address va + 16 i to dst + 16 i, finding
+ * the physical page through the V3D's own page table (a flat table of 4 KiB entries in Pi RAM) and reading
+ * Pi RAM over PCIe through the AGP aperture. Unmapped pages (or frames past 16 GiB) read as 0xdead0000 | page
+ * index. */
+static nir_shader *
+build_v3d_probe(void)
+{
+   nir_builder bld = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, paco_nir_options(), "mfwsp_v3d_probe");
+   nir_builder *b = &bld;
+   nir_def *prm = ubo_load(b, 4, MFWSP_SLOT_DRAW, nir_imm_int(b, 0));   /* pt lo, pt hi, ram lo, ram hi */
+   nir_def *prm2 = ubo_load(b, 2, MFWSP_SLOT_DRAW, nir_imm_int(b, 16)); /* va, chunks */
+   nir_def *pt = nir_pack_64_2x32_split(b, nir_channel(b, prm, 0), nir_channel(b, prm, 1));
+   nir_def *ram = nir_pack_64_2x32_split(b, nir_channel(b, prm, 2), nir_channel(b, prm, 3));
+   nir_def *i = nir_iadd(b, nir_imul_imm(b, nir_channel(b, nir_load_workgroup_id(b), 0), MFWSP_LOCAL),
+                         nir_channel(b, nir_load_local_invocation_id(b), 0));
+   nir_push_if(b, nir_ult(b, i, nir_channel(b, prm2, 1)));
+   {
+      nir_def *va = nir_iadd(b, nir_channel(b, prm2, 0), nir_ishl_imm(b, i, 4));
+      nir_def *page = nir_ushr_imm(b, va, 12);
+      nir_def *pte = nir_load_global(b, 1, 32, nir_iadd(b, pt, nir_u2u64(b, nir_ishl_imm(b, page, 2))), .align_mul = 4);
+      nir_def *frame = nir_iand_imm(b, pte, 0x0fffffff);
+      nir_def *phys = nir_ior(b, nir_ishl_imm(b, nir_u2u64(b, frame), 12), nir_u2u64(b, nir_iand_imm(b, va, 4095)));
+      /* only frames inside the 16 GiB AGP aperture: anything else would go out on PCIe as a stray address */
+      nir_def *ok = nir_iand(b, nir_ine_imm(b, frame, 0), nir_ult_imm(b, frame, (16ull << 30) >> 12));
+      nir_def *bad = nir_ior_imm(b, page, 0xdead0000u);
+      bad = nir_vec4(b, bad, bad, bad, bad); /* defined before the if: the phi's else value */
+      nir_push_if(b, ok);
+      nir_def *v = nir_load_global(b, 4, 32, nir_ior(b, ram, phys), .align_mul = 16);
+      nir_pop_if(b, NULL);
+      v = nir_if_phi(b, v, bad);
+      nir_store_ssbo(b, v, nir_imm_int(b, MFWSP_SLOT_DST), nir_ishl_imm(b, i, 4), .align_mul = 16,
+                     .write_mask = 0xf);
+   }
+   nir_pop_if(b, NULL);
+   return b->shader;
+}
+
 bool
 mfwsp_compile(uint64_t key, int dst_fmt, bool print_nir, bool disasm, struct paco_kernel *out, char *err,
               size_t errlen)
 {
    memset(out, 0, sizeof(*out));
+   if (key == MFWSP_KEY_V3D_PROBE) {
+      if (!paco_nir_options()) {
+         snprintf(err, errlen, "Mesa has no Polaris device description");
+         return false;
+      }
+      static const unsigned local[3] = { MFWSP_LOCAL, 1, 1 };
+      return paco_compile_nir(build_v3d_probe(), local, 1u << MFWSP_SLOT_DRAW | 1u << MFWSP_SLOT_DST, print_nir,
+                              disasm, out, err, errlen);
+   }
    if (!supported(key, dst_fmt, err, errlen))
       return false;
    if (!paco_nir_options()) {

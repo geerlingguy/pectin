@@ -7,6 +7,7 @@
  *   polaris-metal-test [path/to/PectinPolaris.bundle]
  *   polaris-metal-test --system    (the device Metal itself lists)
  *   polaris-metal-test --system --compositor   (the RX 580 compositor's kernels against a CPU reference)
+ *   polaris-metal-test ~/PectinPolaris.bundle --v3d-probe   (the RX 580 reads V3D memory through the V3D page table)
  */
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
@@ -891,6 +892,84 @@ static double replay_chan(int fmt, const uint8_t *p, int i) {
     return p[fmt == MFWS_FMT_BGRA8 ? bgra[i] : i] / 255.0;
 }
 
+/* --v3d-probe: the RX 580 reads memory the V3D (PectinMetal, the system default device in this process) owns,
+ * by V3D virtual address, walking the V3D's page table in Pi RAM over PCIe: the first step to compositing
+ * WindowServer's surfaces on the RX 580 without copying them. Checks the bytes, then times bigger reads. */
+static int v3d_probe(id<MTLDevice> dev, id<MTLCommandQueue> q) {
+    SEL sel = @selector(newPectinCompositorPipelineWithKey:format:error:);
+    if (![dev respondsToSelector:sel]) {
+        fprintf(stderr, "this PectinPolaris has no compositor kernels\n");
+        return 1;
+    }
+    NSError *err = nil;
+    id<MTLComputePipelineState> pso =
+        ((id (*)(id, SEL, uint64_t, int, NSError **))objc_msgSend)(dev, sel, MFWSP_KEY_V3D_PROBE, 0, &err);
+    id<MTLDevice> v3d = MTLCreateSystemDefaultDevice();
+    if (!pso || !v3d || v3d == dev) {
+        fprintf(stderr, "no %s\n", !pso ? "probe kernel" : "V3D device");
+        return 1;
+    }
+    printf("V3D device: %s (%s)\n", v3d.name.UTF8String, object_getClassName(v3d));
+    const size_t sizes[] = {64 << 10, 1 << 20, 16 << 20};
+    int fails = 0;
+    for (unsigned si = 0; si < sizeof sizes / sizeof sizes[0]; si++) @autoreleasepool {
+        const size_t n = sizes[si];
+        id<MTLBuffer> src = [v3d newBufferWithLength:n options:MTLResourceStorageModeShared];
+        uint32_t *w = src.contents;
+        const uint64_t va = [(id)src gpuAddress];
+        if (!src || !w || !va || va >= (1ull << 32) || (va & 15)) {
+            printf("V3D buffer of %zu bytes: no usable V3D address (0x%llx)\n", n, (unsigned long long)va);
+            fails++;
+            continue;
+        }
+        for (size_t i = 0; i < n / 4; i++) w[i] = (uint32_t)(i * 2654435761u) ^ (uint32_t)(si << 28) ^ 0x5a5a1234u;
+        for (size_t o = 0; o < n; o += 64) /* the GPU reads RAM, not the CPU's cache */
+            __asm__ volatile("dc civac, %0" ::"r"((const uint8_t *)w + o) : "memory");
+        __asm__ volatile("dsb sy" ::: "memory");
+        const uint32_t chunks = (uint32_t)(n / 16);
+        id<MTLBuffer> prm = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> out = [dev newBufferWithLength:n options:MTLResourceStorageModeShared];
+        if (!prm || !out) { printf("RX buffers: out of memory\n"); fails++; continue; }
+        uint64_t *p64 = prm.contents;
+        p64[0] = (1ull << 36) | MFWSP_V3D_PT_PHYS;
+        p64[1] = 1ull << 36;
+        uint32_t *p32 = (uint32_t *)(p64 + 2);
+        p32[0] = (uint32_t)va;
+        p32[1] = chunks;
+        memset(out.contents, 0, n);
+        double best = 1e9;
+        BOOL ok = YES;
+        for (int rep = 0; rep < 3 && ok; rep++) {
+            const double t0 = now_s();
+            ok = run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+                [e setComputePipelineState:pso];
+                [e setBuffer:prm offset:0 atIndex:MFWSP_SLOT_DRAW];
+                [e setBuffer:out offset:0 atIndex:MFWSP_SLOT_DST];
+                [e dispatchThreadgroups:MTLSizeMake((chunks + MFWSP_LOCAL - 1) / MFWSP_LOCAL, 1, 1)
+                  threadsPerThreadgroup:MTLSizeMake(MFWSP_LOCAL, 1, 1)];
+            });
+            best = fmin(best, now_s() - t0);
+        }
+        const uint32_t *got = out.contents;
+        size_t bad = 0, unmapped = 0;
+        for (size_t i = 0; i < n / 4; i++)
+            if (got[i] != w[i]) {
+                bad++;
+                unmapped += (got[i] & 0xffff0000u) == 0xdead0000u;
+                if (bad <= 4)
+                    printf("    word %zu (V3D 0x%08llx): RX 0x%08x, CPU 0x%08x\n", i, (unsigned long long)(va + i * 4),
+                           got[i], w[i]);
+            }
+        fails += !ok || bad;
+        printf("  %6zu KiB at V3D 0x%08llx: %s, %zu of %zu words differ (%zu unmapped), best %.2f ms = %.0f MB/s\n",
+               n >> 10, (unsigned long long)va, ok ? "ran" : "FAILED to run", bad, n / 4, unmapped, best * 1e3,
+               n / best / 1e6);
+    }
+    printf("\nRESULT: %s\n", fails ? "the RX 580 did NOT read V3D memory correctly"
+                                   : "the RX 580 reads V3D memory through the V3D page table");
+    return fails ? 1 : 0;
+}
+
 static int replay(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *dir) {
     SEL sel = @selector(newPectinCompositorPipelineWithKey:format:error:);
     if (![dev respondsToSelector:sel]) {
@@ -1119,6 +1198,8 @@ int main(int argc, char **argv) {
             if (!strcmp(argv[i], "--perf")) return perf(dev, q);
         for (int i = 1; i < argc; ++i)
             if (!strcmp(argv[i], "--compositor")) return compositor_test(dev, q);
+        for (int i = 1; i < argc; ++i)
+            if (!strcmp(argv[i], "--v3d-probe")) return v3d_probe(dev, q);
         for (int i = 1; i + 1 < argc; ++i)
             if (!strcmp(argv[i], "--replay")) return replay(dev, q, argv[i + 1]);
         for (int i = 1; i + 1 < argc; ++i)

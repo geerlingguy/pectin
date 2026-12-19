@@ -130,6 +130,16 @@ compile_mfws(bool print_nir, bool disasm)
       bad += k.h.scratch_bytes_per_wave != 0;
       paco_kernel_free(&k);
    }
+   char err[512] = "";
+   struct paco_kernel k;
+   if (!mfwsp_compile(MFWSP_KEY_V3D_PROBE, 0, print_nir, disasm, &k, err, sizeof(err))) {
+      printf("%-24s FAILED: %s\n", "v3d probe", err);
+      bad++;
+   } else {
+      printf("%-24s %18s %5u dwords, %3u SGPRs, %3u VGPRs, scratch %u\n", "v3d probe", "", k.h.code_dw,
+             k.h.num_sgprs, k.h.num_vgprs, k.h.scratch_bytes_per_wave);
+      paco_kernel_free(&k);
+   }
    return bad ? 1 : 0;
 }
 

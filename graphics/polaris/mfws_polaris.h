@@ -63,6 +63,13 @@ mfwsp_key(unsigned op, unsigned in0, unsigned in1, unsigned fmt0, bool lin0, uns
    return KEY(op, in0, in1, fmt0, lin0 ? 1 : 0, fmt1, lin1 ? 1 : 0, 0, xr ? 1 : 0, sb, texfn, 0, f16 ? 1 : 0, 0, 0);
 }
 
+/* Not a pipeline key: a test kernel that reads V3D virtual memory over PCIe. Slot 0: uint64 bus address of
+ * the V3D page table, uint64 bus address of Pi RAM's physical address 0 (OR'd with the physical address),
+ * uint32 V3D virtual address (16-byte aligned), uint32 16-byte chunks to copy; slot 4 receives them. */
+#define MFWSP_KEY_V3D_PROBE (~0ull)
+/* Pi 5: where Pectin keeps the V3D's page table (drivers/gpu/v3d71_hw.cpp kV3dPtPhys) */
+#define MFWSP_V3D_PT_PHYS 0x06400000ull
+
 /* Compiles the kernel for (key, dst_fmt) for MFWSP_LOCAL x 1 x 1 threads. False with a reason in err when the
  * key uses something the kernels can't do yet. */
 bool mfwsp_compile(uint64_t key, int dst_fmt, bool print_nir, bool disasm, struct paco_kernel *out, char *err,
