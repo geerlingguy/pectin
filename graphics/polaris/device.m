@@ -334,6 +334,29 @@ static void vram_read_any(void *dst, uint64_t offset, uint64_t n) {
         memcpy(b + i, &last, n & 7);
     }
 }
+/* A BAR read is a PCIe round trip per access, and one core keeps only a few in flight:
+ * a large readback (llama.cpp's logits, 500 KiB a token) goes faster split over cores. */
+static void vram_read_parallel(void *dst, uint64_t offset, uint64_t n) {
+    static int threads = -1;
+    if (threads < 0) {
+        const char *e = getenv("PECTIN_POLARIS_READ_THREADS");
+        threads = e ? atoi(e) : 4;
+        if (threads < 1) threads = 1;
+        if (threads > 8) threads = 8;
+    }
+    if (threads == 1 || n < (256u << 10)) {
+        vram_read_any(dst, offset, n);
+        return;
+    }
+    const uint64_t chunk = ((n + threads - 1) / threads + 63) & ~63ull;
+    uint8_t *d = (uint8_t *)dst;
+    dispatch_apply((size_t)threads, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        const uint64_t a = i * chunk;
+        if (a >= n) return;
+        const uint64_t len = a + chunk > n ? n - a : chunk;
+        vram_read_any(d + a, offset + a, len);
+    });
+}
 /* n a multiple of 8, offset 8-byte aligned */
 static void vram_write(uint64_t offset, const void *src, uint64_t n) { vram_write_any(offset, src, n); }
 
@@ -430,6 +453,8 @@ static void ib_sh_regs(uint32_t reg, const uint32_t *v, uint32_t count) {
 static struct {
     double prepare, record, gpu, finish;
     uint64_t commits, submits, dispatches, uploaded, staged;
+    double hashT, readT;
+    uint64_t hashed, readBytes;
 } gStats;
 static void print_stats(void) {
     fprintf(stderr,
@@ -438,11 +463,20 @@ static void print_stats(void) {
             (unsigned long long)gStats.commits, (unsigned long long)gStats.submits,
             (unsigned long long)gStats.dispatches, gStats.prepare * 1e3, gStats.uploaded / 1048576.0,
             gStats.staged / 1048576.0, gStats.record * 1e3, gStats.gpu * 1e3, gStats.finish * 1e3);
+    fprintf(stderr, "[PectinPolaris] hashing %.1f ms (%.1f MiB), readback reads %.1f ms (%.1f MiB)\n",
+            gStats.hashT * 1e3, gStats.hashed / 1048576.0, gStats.readT * 1e3, gStats.readBytes / 1048576.0);
 }
 static double now_s(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+static uint64_t hash_bytes_timed(const void *p, uint64_t n) {
+    const double t0 = now_s();
+    const uint64_t h = hash_bytes(p, n);
+    gStats.hashT += now_s() - t0;
+    gStats.hashed += n;
+    return h;
 }
 
 /* PECTIN_POLARIS_PROFILE=1 (debug): every operation is its own submission,
@@ -801,7 +835,7 @@ static void verify_forget(PectinPolarisBuffer *b) {
     if (!_host || _preparedGen == gPol.commitGen) return;
     _preparedGen = gPol.commitGen;
     if (_synced && _readOnlyHost) return;
-    const uint64_t h = hash_bytes(_host, _hostBytes);
+    const uint64_t h = hash_bytes_timed(_host, _hostBytes);
     if (_synced && h == _syncedHash) return;
     if (_high) {
         if (!stage_upload(_offset, _host, _hostBytes)) {
@@ -849,9 +883,12 @@ static void verify_forget(PectinPolarisBuffer *b) {
             return;
         }
     } else {
-        vram_read_any(_host + start, _offset + start, end - start);
+        const double t0 = now_s();
+        vram_read_parallel(_host + start, _offset + start, end - start);
+        gStats.readT += now_s() - t0;
+        gStats.readBytes += end - start;
     }
-    _syncedHash = hash_bytes(_host, _hostBytes);
+    _syncedHash = hash_bytes_timed(_host, _hostBytes);
     _synced = YES;
 }
 POLARIS_FORWARDING("MTLBuffer", "MTLResource")
