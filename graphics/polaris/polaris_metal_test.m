@@ -9,6 +9,7 @@
  *   polaris-metal-test --system --compositor   (the RX 580 compositor's kernels against a CPU reference)
  *   polaris-metal-test ~/PectinPolaris.bundle --v3d-probe   (the RX 580 reads V3D memory through the V3D page table)
  *   polaris-metal-test ~/PectinPolaris.bundle --replay[-v3d] DIR   (captured WindowServer draws; -v3d: in V3D memory)
+ *   polaris-metal-test ~/PectinPolaris.bundle --air-replay DIR   (captured WindowServer AIR draws: air_capture.h)
  */
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
@@ -24,6 +25,8 @@
 
 #include "mfws_polaris.h"
 #include "../compositor/mfws_capture.h"
+#include "air_capture.h"
+#include "air_polaris.h"
 #pragma clang diagnostic ignored "-Wmissing-field-initializers" /* the test tables below */
 
 static int failures = 0;
@@ -1186,6 +1189,277 @@ static int replay(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *dir, boo
     return 0;
 }
 
+/* --air-replay DIR: WindowServer AIR draws PectinMetal captured (air_capture.h, /private/tmp/air_cap) run again
+ * as RX 580 compute kernels (air_polaris.h: the QuartzCore vertex + fragment functions from their AIR), compared
+ * with what the V3D drew inside the captured rectangle. Pixels are compared per channel (tolerance 1/255 for
+ * 8-bit targets, 2^-9 relative + 1/1024 for half float). */
+typedef struct {
+    struct aircap_head h;   /* the first capture of this pipeline (desc, constants, names) */
+    __unsafe_unretained id air;   /* kept alive by air_replay's 'keep' */
+    char err[200];
+    unsigned draws, badDraws, skipped;
+    uint64_t px, badPx, chgPx, chgOk;
+    double worst, gpuMs, translateMs;
+} AKind;
+
+static double air_chan(uint32_t fmt, const uint8_t *p, int i) {
+    if (fmt == 115) return ((const __fp16 *)p)[i];
+    static const int bgra[4] = {2, 1, 0, 3};
+    return p[fmt == 80 ? bgra[i] : i] / 255.0;
+}
+
+static int air_replay(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *dir) {
+    SEL sNew = @selector(newPectinAirPipeline:error:), sInfo = @selector(pectinAirInfo:),
+        sKer = @selector(pectinAirKernels:key:vertex:fragment:error:);
+    if (![dev respondsToSelector:sNew]) {
+        fprintf(stderr, "this PectinPolaris has no AIR draw kernels\n");
+        return 1;
+    }
+    NSArray<NSString *> *files = [[[NSFileManager defaultManager] contentsOfDirectoryAtPath:@(dir) error:nil]
+        sortedArrayUsingSelector:@selector(compare:)];
+    enum { kMaxKinds = 64 };
+    static AKind kinds[kMaxKinds];
+    unsigned nk = 0, nfiles = 0, bad = 0;
+    NSMutableArray *keep = [NSMutableArray array];
+    for (NSString *name in files) @autoreleasepool {
+        if (![name hasPrefix:@"draw-"]) continue;
+        NSData *data = [NSData dataWithContentsOfFile:[@(dir) stringByAppendingPathComponent:name]
+                                              options:NSDataReadingMappedIfSafe error:nil];
+        struct aircap_head h;
+        if (!data || data.length < sizeof h) continue;
+        memcpy(&h, data.bytes, sizeof h);
+        if (h.magic != AIRCAP_MAGIC || h.version != AIRCAP_VERSION || h.head_bytes != sizeof h ||
+            h.desc_bytes != sizeof h.desc || h.state_bytes != sizeof h.state || h.draw_bytes != sizeof h.draw ||
+            h.tex_bytes_each != sizeof(struct mfcs_texture)) {
+            printf("%s: not a capture of this build's layout\n", name.UTF8String);
+            continue;
+        }
+        nfiles++;
+        const uint8_t *p = (const uint8_t *)data.bytes + sizeof h, *end = (const uint8_t *)data.bytes + data.length;
+        const uint8_t *vbc = p; p += h.vs_bc_bytes;
+        const uint8_t *fbc = p; p += h.fs_bc_bytes;
+        const uint8_t *buf[2][MFCS_MAX_BUFFERS];
+        for (int s = 0; s < 2; s++)
+            for (int i = 0; i < MFCS_MAX_BUFFERS; i++) { buf[s][i] = p; p += (s ? h.fs_buf_bytes : h.vs_buf_bytes)[i]; }
+        const uint8_t *index = p; p += h.index_bytes;
+        const uint8_t *tex[MFCS_MAX_TEXTURES];
+        for (int t = 0; t < MFCS_MAX_TEXTURES; t++) { tex[t] = p; p += h.tex_bytes[t]; }
+        const int32_t *r = h.rect;
+        const size_t row = (size_t)(r[2] - r[0]) * h.dst_bpp, rb = row * (size_t)(r[3] - r[1]);
+        const uint8_t *before = p, *after = p + rb;
+        if (after + rb > end) { printf("%s: truncated\n", name.UTF8String); continue; }
+
+        /* the pipeline: one translation per distinct description */
+        AKind *k = NULL;
+        for (unsigned i = 0; i < nk && !k; i++)
+            if (!strcmp(kinds[i].h.vs_name, h.vs_name) && !strcmp(kinds[i].h.fs_name, h.fs_name) &&
+                !memcmp(&kinds[i].h.desc, &h.desc, sizeof h.desc) && !memcmp(&kinds[i].h.vc, &h.vc, sizeof h.vc) &&
+                !memcmp(&kinds[i].h.fc, &h.fc, sizeof h.fc) && kinds[i].h.vs_bc_bytes == h.vs_bc_bytes &&
+                kinds[i].h.fs_bc_bytes == h.fs_bc_bytes)
+                k = &kinds[i];
+        if (!k) {
+            if (nk == kMaxKinds) continue;
+            k = &kinds[nk++];
+            memset(k, 0, sizeof *k);
+            k->h = h;
+            struct mfrp_pipeline_desc d = h.desc;
+            d.vs_bitcode = vbc; d.vs_size = h.vs_bc_bytes; d.vs_name = k->h.vs_name;
+            d.fs_bitcode = h.fs_bc_bytes ? fbc : NULL; d.fs_size = h.fs_bc_bytes; d.fs_name = k->h.fs_name;
+            d.vs_constants = h.has_vc ? &k->h.vc : NULL;
+            d.fs_constants = h.has_fc ? &k->h.fc : NULL;
+            d.defer_translation = 0;
+            NSError *err = nil;
+            const double t0 = now_s();
+            id air = ((id (*)(id, SEL, const void *, NSError **))objc_msgSend)(dev, sNew, &d, &err);
+            k->translateMs = (now_s() - t0) * 1e3;
+            if (air) { [keep addObject:air]; k->air = air; }
+            else snprintf(k->err, sizeof k->err, "%s", err.localizedDescription.UTF8String);
+            printf("pipeline %u: %s + %s (%s): %s %.0f ms%s%s\n", nk - 1, h.vs_name, h.fs_name, h.spec,
+                   air ? "translated in" : "NOT translated after", k->translateMs, air ? "" : ": ", air ? "" : k->err);
+        }
+        k->draws++;
+        if (!k->air) { k->skipped++; continue; }
+        const struct airp_info *info = ((const void *(*)(id, SEL, id))objc_msgSend)(dev, sInfo, k->air);
+        const struct mfrp_draw *dr = &h.draw;
+        const struct mfrp_draw_state *st = &h.state;
+        if ((dr->primitive != 3 && dr->primitive != 4) || dr->instance_count > 1) {
+            k->skipped++;
+            printf("  %s: primitive %u x%u instances not taken\n", name.UTF8String, dr->primitive, dr->instance_count);
+            continue;
+        }
+        struct airp_key key;
+        memset(&key, 0, sizeof key);
+        key.primitive = dr->primitive;
+        key.index_type = dr->indexed ? (dr->index_type ? 2 : 1) : 0;
+        key.dst_format = h.dst_format;
+        for (int t = 0; t < AIRP_MAX_TEX; t++) {
+            if (!(info->fs_textures & (1u << t)) || !h.tex_bytes[t]) continue;
+            const struct mfcs_texture *tx = &st->fs.textures[t];
+            key.tex_format[t] = tx->pixel_format;
+            key.tex_swizzle[t] = tx->swizzle == MFCS_SWIZZLE_IDENTITY ? 0 : tx->swizzle;
+            key.tex_kind[t] = tx->kind;
+        }
+        for (int s = 0; s < 16; s++) {
+            if (!(info->fs_samplers & (1u << s))) continue;
+            const struct mfcs_sampler *m = &st->fs.samplers[s];
+            key.smp[s].valid = m->valid; key.smp[s].min_linear = m->min_linear; key.smp[s].mag_linear = m->mag_linear;
+            key.smp[s].addr_s = m->addr_s; key.smp[s].addr_t = m->addr_t; key.smp[s].normalized = m->normalized;
+            key.smp[s].border = m->border; key.smp[s].mip = m->mip; key.smp[s].addr_r = m->addr_r;
+            key.smp[s].compare = m->compare; key.smp[s].lod_clamp = m->lod_clamp; key.smp[s].max_aniso = m->max_aniso;
+            key.smp[s].lod_min = m->lod_min; key.smp[s].lod_max = m->lod_max;
+        }
+        id vs = nil, fs = nil;
+        NSError *kerr = nil;
+        const double tc = now_s();
+        if (!((BOOL (*)(id, SEL, id, const void *, id *, id *, NSError **))objc_msgSend)(dev, sKer, k->air, &key, &vs,
+                                                                                         &fs, &kerr)) {
+            k->skipped++;
+            if (!k->err[0]) snprintf(k->err, sizeof k->err, "%s", kerr.localizedDescription.UTF8String);
+            printf("  %s: no kernels: %s\n", name.UTF8String, kerr.localizedDescription.UTF8String);
+            continue;
+        }
+        const double compileMs = (now_s() - tc) * 1e3;
+        /* bindings */
+        const uint32_t nvert = dr->vertex_count;
+        const uint32_t ntri = dr->primitive == 3 ? nvert / 3 : (nvert >= 3 ? nvert - 2 : 0);
+        struct airp_header hd;
+        memset(&hd, 0, sizeof hd);
+        hd.ox = r[0]; hd.oy = r[1];
+        hd.clip[0] = r[0]; hd.clip[1] = r[1]; hd.clip[2] = r[2]; hd.clip[3] = r[3];
+        hd.nvert = nvert; hd.ntri = ntri;
+        hd.vertex_start = dr->indexed ? 0 : dr->vertex_start;
+        hd.base_vertex = dr->indexed ? dr->base_vertex : 0;
+        hd.dst_pitch = h.dst_width * h.dst_bpp;
+        hd.flags = (st->cull_mode == 1 ? AIRP_F_CULL_FRONT : 0) | (st->cull_mode == 2 ? AIRP_F_CULL_BACK : 0) |
+                   (st->winding ? AIRP_F_CCW : 0);
+        for (int i = 0; i < 6; i++) hd.vp[i] = (float)st->viewport[i];
+        if (st->has_blend_color) memcpy(hd.blend_color, st->blend_color, sizeof hd.blend_color);
+        id<MTLBuffer> hdr = [dev newBufferWithBytes:&hd length:sizeof hd options:MTLResourceStorageModeShared];
+        id<MTLBuffer> zero = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        memset(zero.contents, 0, 4096);
+        id<MTLBuffer> vb[2][MFCS_MAX_BUFFERS] = {{nil}};
+        for (int s = 0; s < 2; s++)
+            for (int i = 0; i < AIRP_SLOT_PARAM; i++) {
+                const uint32_t n = (s ? h.fs_buf_bytes : h.vs_buf_bytes)[i];
+                if (!((s ? info->fs_buffers : info->vs_buffers) & (1u << i))) continue;
+                if (n) {
+                    vb[s][i] = [dev newBufferWithLength:(n + 4095) & ~4095u options:MTLResourceStorageModeShared];
+                    memcpy(vb[s][i].contents, buf[s][i], n);
+                } else vb[s][i] = zero;
+            }
+        id<MTLBuffer> ib = h.index_bytes ? [dev newBufferWithLength:(h.index_bytes + 4095) & ~4095u
+                                                            options:MTLResourceStorageModeShared] : zero;
+        if (h.index_bytes) memcpy(ib.contents, index, h.index_bytes);
+        const size_t voutBytes = AIRP_VOUT_BASE + (size_t)nvert * (1 + info->varyings) * 16 + 256;
+        id<MTLBuffer> vout = [dev newBufferWithLength:voutBytes options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> prm = [dev newBufferWithLength:AIRP_PARAM_BYTES + 256 options:MTLResourceStorageModeShared];
+        memset(prm.contents, 0, prm.length);
+        id<MTLBuffer> tb[AIRP_MAX_TEX] = {nil};
+        for (int t = 0; t < AIRP_MAX_TEX; t++) {
+            if (!key.tex_format[t]) continue;
+            const struct mfcs_texture *tx = &st->fs.textures[t];
+            tb[t] = [dev newBufferWithLength:(h.tex_bytes[t] + 4095) & ~4095u options:MTLResourceStorageModeShared];
+            memcpy(tb[t].contents, tex[t], h.tex_bytes[t]);
+            uint32_t *pw = (uint32_t *)prm.contents + (16 + 16 * t) / 4;
+            pw[0] = tx->width; pw[1] = tx->height; pw[2] = tx->pitch; pw[3] = tx->layers > 1 ? tx->layers : 1;
+        }
+        const size_t dstBytes = (size_t)hd.dst_pitch * h.dst_height;
+        id<MTLBuffer> dst = [dev newBufferWithLength:(dstBytes + 4095) & ~(size_t)4095 options:MTLResourceStorageModeShared];
+        memset(dst.contents, 0, dst.length);
+        for (int32_t y = r[1]; y < r[3]; y++)
+            memcpy((uint8_t *)dst.contents + (size_t)y * hd.dst_pitch + (size_t)r[0] * h.dst_bpp,
+                   before + (size_t)(y - r[1]) * row, row);
+        const uint32_t gx = (uint32_t)(r[2] - r[0] + 7) / 8, gy = (uint32_t)(r[3] - r[1] + 7) / 8;
+        const double t0 = now_s();
+        BOOL ok = YES;
+        if (nvert && ntri) {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+            [e setComputePipelineState:vs];
+            for (int i = 0; i < AIRP_SLOT_PARAM; i++) if (vb[0][i]) [e setBuffer:vb[0][i] offset:0 atIndex:i];
+            [e setBuffer:hdr offset:0 atIndex:AIRP_SLOT_HDR];
+            [e setBuffer:vout offset:0 atIndex:AIRP_SLOT_VOUT];
+            [e setBuffer:ib offset:0 atIndex:AIRP_SLOT_INDEX];
+            [e dispatchThreadgroups:MTLSizeMake((nvert + AIRP_LOCAL - 1) / AIRP_LOCAL, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(AIRP_LOCAL, 1, 1)];
+            [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [e setComputePipelineState:fs];
+            for (int i = 0; i < AIRP_SLOT_TEX0; i++) if (vb[1][i]) [e setBuffer:vb[1][i] offset:0 atIndex:i];
+            for (int t = 0; t < AIRP_MAX_TEX; t++) if (tb[t]) [e setBuffer:tb[t] offset:0 atIndex:AIRP_SLOT_TEX0 + t];
+            [e setBuffer:prm offset:0 atIndex:AIRP_SLOT_PARAM];
+            [e setBuffer:hdr offset:0 atIndex:AIRP_SLOT_HDR];
+            [e setBuffer:vout offset:0 atIndex:AIRP_SLOT_VOUT];
+            [e setBuffer:dst offset:0 atIndex:AIRP_SLOT_DST];
+            [e dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(AIRP_LOCAL, 1, 1)];
+            [e endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            ok = cb.status == MTLCommandBufferStatusCompleted;
+            if (!ok) printf("  command buffer status %ld, error %s\n", (long)cb.status, cb.error.description.UTF8String);
+        }
+        const double ms = (now_s() - t0) * 1e3;
+        k->gpuMs += ms;
+        /* compare */
+        uint64_t px = 0, badPx = 0, chg = 0, chgOk = 0;
+        double worst = 0;
+        int shown = 0;
+        for (int32_t y = r[1]; y < r[3]; y++)
+            for (int32_t x = r[0]; x < r[2]; x++) {
+                const size_t o = (size_t)(y - r[1]) * row + (size_t)(x - r[0]) * h.dst_bpp;
+                const uint8_t *g = (const uint8_t *)dst.contents + (size_t)y * hd.dst_pitch + (size_t)x * h.dst_bpp;
+                const BOOL changed = memcmp(before + o, after + o, h.dst_bpp) != 0;
+                double d = 0;
+                BOOL off = NO;
+                for (int c = 0; c < 4; c++) {
+                    const double gv = air_chan(h.dst_format, g, c), wv = air_chan(h.dst_format, after + o, c);
+                    const double tol = h.dst_format == 115 ? fabs(wv) / 512.0 + 1.0 / 1024 : 1.0 / 255 + 1e-6;
+                    const double dd = fabs(gv - wv);
+                    if (!(dd <= tol)) off = YES;
+                    if (dd > d || dd != dd) d = dd != dd ? 1e9 : dd;
+                }
+                px++;
+                chg += changed;
+                if (off) {
+                    badPx++;
+                    if (shown++ < 3)
+                        printf("    (%d,%d) RX %.4f %.4f %.4f %.4f, V3D %.4f %.4f %.4f %.4f, before %.4f %.4f %.4f %.4f\n", x, y,
+                               air_chan(h.dst_format, g, 0), air_chan(h.dst_format, g, 1), air_chan(h.dst_format, g, 2),
+                               air_chan(h.dst_format, g, 3), air_chan(h.dst_format, after + o, 0),
+                               air_chan(h.dst_format, after + o, 1), air_chan(h.dst_format, after + o, 2),
+                               air_chan(h.dst_format, after + o, 3), air_chan(h.dst_format, before + o, 0),
+                               air_chan(h.dst_format, before + o, 1), air_chan(h.dst_format, before + o, 2),
+                               air_chan(h.dst_format, before + o, 3));
+                } else chgOk += changed;
+                if (d > worst) worst = d;
+            }
+        k->px += px; k->badPx += badPx; k->chgPx += chg; k->chgOk += chgOk;
+        if (worst > k->worst) k->worst = worst;
+        if (!ok || badPx) { k->badDraws++; bad++; }
+        printf("  %s: %u verts %u tris, %dx%d at %d,%d pf %u: %s, %llu of %llu px off (V3D changed %llu, RX matched "
+               "%llu), worst %.4f, %.2f ms%s\n",
+               name.UTF8String, nvert, ntri, r[2] - r[0], r[3] - r[1], r[0], r[1], h.dst_format,
+               ok ? "ran" : "FAILED to run", (unsigned long long)badPx, (unsigned long long)px, (unsigned long long)chg,
+               (unsigned long long)chgOk, worst, ms, compileMs > 20 ? [NSString stringWithFormat:@" (+%.0f ms compile)", compileMs].UTF8String : "");
+    }
+    printf("\n===== AIR replay =====\n");
+    uint64_t tpx = 0, tbad = 0, tchg = 0, tok = 0;
+    unsigned tdraws = 0, tskip = 0;
+    for (unsigned i = 0; i < nk; i++) {
+        const AKind *k = &kinds[i];
+        printf("pipeline %u %s + %s: %u draws (%u skipped, %u off), %llu of %llu px off, V3D changed %llu, RX matched "
+               "%llu, worst %.4f, %.2f ms GPU, translated %.0f ms%s%s\n",
+               i, k->h.vs_name, k->h.spec[0] ? k->h.spec : k->h.fs_name, k->draws, k->skipped, k->badDraws,
+               (unsigned long long)k->badPx, (unsigned long long)k->px, (unsigned long long)k->chgPx,
+               (unsigned long long)k->chgOk, k->worst, k->gpuMs, k->translateMs, k->err[0] ? ": " : "", k->err);
+        tpx += k->px; tbad += k->badPx; tchg += k->chgPx; tok += k->chgOk; tdraws += k->draws; tskip += k->skipped;
+    }
+    printf("RESULT: %u files, %u draws, %u skipped, %u with pixels off; %llu of %llu px off; of %llu px the V3D "
+           "changed the RX matched %llu (%.3f%%)\n",
+           nfiles, tdraws, tskip, bad, (unsigned long long)tbad, (unsigned long long)tpx, (unsigned long long)tchg,
+           (unsigned long long)tok, tchg ? 100.0 * tok / tchg : 100.0);
+    return bad || tskip ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     struct sigaction sa = {0};
@@ -1253,6 +1527,8 @@ int main(int argc, char **argv) {
             if (!strcmp(argv[i], "--replay")) return replay(dev, q, argv[i + 1], false);
         for (int i = 1; i + 1 < argc; ++i)
             if (!strcmp(argv[i], "--replay-v3d")) return replay(dev, q, argv[i + 1], true);
+        for (int i = 1; i + 1 < argc; ++i)
+            if (!strcmp(argv[i], "--air-replay")) return air_replay(dev, q, argv[i + 1]);
         for (int i = 1; i + 1 < argc; ++i)
             if (!strcmp(argv[i], "--vram-find")) return vram_find(dev, q, argv[i + 1]);
 

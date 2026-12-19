@@ -26,6 +26,7 @@
 #include "paco_compile.h"
 #include "../../../../graphics/compositor/mfws.h"
 #include "../../../../graphics/polaris/mfws_polaris.h"
+#include "../../../../graphics/polaris/air_polaris.h"
 
 static void *
 read_file(const char *path, size_t *size)
@@ -180,7 +181,8 @@ usage(void)
    fprintf(stderr, "usage: pectin-aco [--air FILE --kernel NAME | --builtin fill_buffer|copy_bytes] [--local X,Y,Z] [--tg INDEX=BYTES] [--nir] "
                    "[--disasm] -o OUT.paco\n"
                    "       pectin-aco --air FILE --all   (compile every kernel in FILE, report each)\n"
-                   "       pectin-aco --mfws [--nir] [--disasm]   (compile the RX 580 compositor kernels, report each)\n");
+                   "       pectin-aco --mfws [--nir] [--disasm]   (compile the RX 580 compositor kernels, report each)\n"
+                   "       pectin-aco --airp [--nir]              (compile a test render pipeline as RX 580 kernels)\n");
    exit(2);
 }
 
@@ -189,7 +191,7 @@ main(int argc, char **argv)
 {
    const char *air_path = NULL, *kernel = NULL, *out = NULL, *builtin = NULL;
    unsigned local[3] = {64, 1, 1};
-   bool print_nir = false, disasm = false, all = false, mfws = false;
+   bool print_nir = false, disasm = false, all = false, mfws = false, airp = false;
    uint32_t tg_len[PACO_MAX_TG_BUFFERS] = {0};
    for (int i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "--air") && i + 1 < argc)
@@ -216,9 +218,13 @@ main(int argc, char **argv)
          all = true;
       else if (!strcmp(argv[i], "--mfws"))
          mfws = true;
+      else if (!strcmp(argv[i], "--airp"))
+         airp = true;
       else
          usage();
    }
+   if (airp)
+      return airp_selftest(print_nir) ? 1 : 0;
    if (mfws)
       return compile_mfws(print_nir, disasm);
    if (all && air_path) {

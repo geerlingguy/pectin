@@ -12512,6 +12512,219 @@ static void rv_ws_air_census(const RvWsAir *w, PectinV3DTexture *dst, uint32_t v
     for (int j = 0; j < N; ++j) k[j].verts = 0;
     other = 0;
 }
+/* AIR draw capture (for replaying on the RX 580: graphics/polaris/air_capture.h, polaris-metal-test
+ * --air-replay): while /private/tmp/pectin_ws_aircap holds "COUNT [STRIDE]", the next COUNT AIR draws
+ * (every STRIDE-th) into RGBA16F / BGRA8 / RGBA8 targets are written to /private/tmp/air_cap, each drawn
+ * in a pass of its own with the V3D idle before and after. The flag file is removed once read. */
+#include "../polaris/air_capture.h"
+extern int mkdir(const char *path, unsigned short mode);
+extern int unlink(const char *path);
+static struct { int left, stride, skip; uint32_t seq; uint64_t checkAt; } gAirCap;
+typedef struct {
+    struct aircap_head h;
+    const void *vbc, *fbc;
+    const uint8_t *buf[2][MFCS_MAX_BUFFERS];
+    const uint8_t *index;
+    const uint8_t *tex[MFCS_MAX_TEXTURES];
+    uint8_t *before;
+    const uint8_t *dstCpu;
+    uint32_t dstPitch, dstHandle;
+    uint32_t sync[2 * MFCS_MAX_BUFFERS + MFCS_MAX_TEXTURES + 2];
+    unsigned nsync;
+} RvAirCap;
+static int rv_aircap_armed(void) {
+    const uint64_t now = mach_absolute_time();
+    if (!gAirCap.left && now - gAirCap.checkAt > 27000000ull) {   /* ~0.5 s at 54 MHz */
+        gAirCap.checkAt = now;
+        const int fd = open("/private/tmp/pectin_ws_aircap", 0);
+        if (fd >= 0) {
+            char b[32];
+            const long n = read(fd, b, sizeof(b) - 1);
+            close(fd);
+            unlink("/private/tmp/pectin_ws_aircap");
+            int v[2] = {0, 1}, k = 0;
+            for (long i = 0; i < (n > 0 ? n : 0) && k < 2; ++i) {
+                if (b[i] >= '0' && b[i] <= '9') {
+                    if (i == 0 || b[i - 1] < '0' || b[i - 1] > '9') v[k] = 0;
+                    v[k] = v[k] * 10 + (b[i] - '0');
+                    if (i + 1 >= n || b[i + 1] < '0' || b[i + 1] > '9') ++k;
+                }
+            }
+            gAirCap.left = v[0] > 0 ? v[0] : 0;
+            gAirCap.stride = v[1] > 0 ? v[1] : 1;
+            gAirCap.skip = 0;
+            mkdir("/private/tmp/air_cap", 0777);
+            rv_ws_air_log("AIR capture: %d draws (every %d) to /private/tmp/air_cap", gAirCap.left, gAirCap.stride);
+        }
+    }
+    if (gAirCap.left <= 0) return 0;
+    if (gAirCap.skip++ % gAirCap.stride) return 0;
+    return 1;
+}
+/* V3D idle, mfws and mfrp drained, and the CPU's view of these BOs current */
+static void rv_aircap_settle(const uint32_t *h, unsigned n) {
+    mfws_flush();
+    mfrp_desktop_barrier();
+    for (unsigned i = 0; i < n; ++i) {
+        if (!h[i]) continue;
+        mfrp_wait_resource(h[i]);
+        uint64_t sh = h[i];
+        IOConnectCallScalarMethod(gDev.conn, 7 /* CACHE_SYNC */, &sh, 1, NULL, NULL);
+    }
+}
+static int rv_aircap_write(int fd, const void *p, size_t n) {
+    const uint8_t *b = (const uint8_t *)p;
+    while (n) {
+        const long w = write(fd, b, n > (1u << 24) ? (1u << 24) : n);
+        if (w <= 0) return 0;
+        b += w; n -= (size_t)w;
+    }
+    return 1;
+}
+/* Before the draw (its pass not begun): what to capture, the destination rectangle before. NULL: not captured. */
+static RvAirCap *rv_aircap_begin(PectinV3DRenderCommandEncoder *e, const RvWsAir *w, PectinV3DTexture *dst,
+                                 const struct mfcs_texture *mt, const struct mfrp_draw_state *st,
+                                 const struct mfrp_draw *dr, id ibObj, NSUInteger ibo) {
+    const uint32_t pf = (uint32_t)dst->_pixelFormat;
+    if ((pf != 115 && pf != 80 && pf != 70) || !dst->_contents || !rv_aircap_armed()) return NULL;
+    RvAirCap *c = (RvAirCap *)calloc(1, sizeof(RvAirCap));
+    if (!c) return NULL;
+    struct aircap_head *h = &c->h;
+    h->magic = AIRCAP_MAGIC; h->version = AIRCAP_VERSION;
+    h->head_bytes = sizeof(*h); h->desc_bytes = sizeof(h->desc); h->state_bytes = sizeof(h->state);
+    h->draw_bytes = sizeof(h->draw); h->tex_bytes_each = sizeof(struct mfcs_texture);
+    snprintf(h->vs_name, sizeof(h->vs_name), "%s", w->vn);
+    snprintf(h->fs_name, sizeof(h->fs_name), "%s", w->fn);
+    snprintf(h->spec, sizeof(h->spec), "%s", w->spec);
+    h->desc = w->d;
+    c->vbc = w->d.vs_bitcode; h->vs_bc_bytes = (uint32_t)w->d.vs_size;
+    c->fbc = w->d.fs_bitcode; h->fs_bc_bytes = (uint32_t)w->d.fs_size;
+    if (w->d.vs_constants) { h->vc = *w->d.vs_constants; h->has_vc = 1; }
+    if (w->d.fs_constants) { h->fc = *w->d.fs_constants; h->has_fc = 1; }
+    h->desc.vs_bitcode = h->desc.fs_bitcode = NULL;
+    h->desc.vs_name = h->desc.fs_name = NULL;
+    h->desc.vs_linked = h->desc.fs_linked = NULL;
+    h->desc.vs_constants = h->desc.fs_constants = NULL;
+    h->state = *st;
+    h->state.pipeline = NULL;
+    h->draw = *dr;
+    memset(&h->draw.index, 0, sizeof(h->draw.index));
+    BOOL ok = YES;
+    for (int s = 0; s < 2 && ok; ++s) {
+        struct mfrp_stage_bindings *sb = s ? &h->state.fs : &h->state.vs;
+        for (int i = 0; i < MFCS_MAX_BUFFERS && ok; ++i) {
+            struct mfcs_buffer *b = &sb->buffers[i];
+            uint32_t n = 0;
+            const uint8_t *p = NULL;
+            if (b->bytes && b->bytes_len) { p = (const uint8_t *)b->bytes; n = b->bytes_len; }
+            else if (b->handle && i < 16) {
+                PectinV3DBuffer *o = s ? e->_fbufs[i] : e->_vbufs[i];
+                const uint8_t *base = o ? (const uint8_t *)[o contents] : NULL;
+                if (!base) { ok = NO; break; }
+                const NSUInteger off = s ? e->_foffs[i] : e->_voffs[i];
+                p = base + off;
+                n = b->size;
+                c->sync[c->nsync++] = b->handle;
+            }
+            (s ? h->fs_buf_size : h->vs_buf_size)[i] = b->bytes_len ? b->bytes_len : b->size;
+            if (n > (8u << 20)) n = 8u << 20;
+            (s ? h->fs_buf_bytes : h->vs_buf_bytes)[i] = n;
+            c->buf[s][i] = p;
+            b->bytes = NULL; b->handle = b->va = 0; b->offset = 0;
+        }
+        if (!s) continue;
+        for (int t = 0; t < MFCS_MAX_TEXTURES && ok; ++t) {
+            struct mfcs_texture *tx = &sb->textures[t];
+            PectinV3DTexture *T = e->_textures.fragment[t];
+            if (!T || !T->_contents) { memset(tx, 0, sizeof(*tx)); continue; }
+            if (tx->handle) c->sync[c->nsync++] = tx->handle;
+            const uint32_t imgs = tx->layers > 1 ? tx->layers : 1;
+            uint64_t end = (uint64_t)tx->pitch * tx->height * imgs;
+            for (uint32_t l = 1; l < tx->levels && l < MFCS_MAX_LEVELS; ++l) {
+                const uint32_t lh = tx->height >> l ? tx->height >> l : 1;
+                const uint64_t e2 = (uint64_t)(tx->level_offset[l] - tx->offset) + (uint64_t)tx->level_pitch[l] * lh * imgs;
+                if (e2 > end) end = e2;
+                tx->level_offset[l] -= tx->offset;
+            }
+            if (tx->levels > 1) tx->level_offset[0] = 0;
+            if (!end || end > (64u << 20)) { ok = NO; break; }
+            c->tex[t] = (const uint8_t *)T->_contents;
+            h->tex_bytes[t] = (uint32_t)end;
+            tx->handle = tx->va = 0; tx->offset = 0;
+        }
+    }
+    for (int t = 0; t < MFCS_MAX_TEXTURES; ++t) memset(&h->state.vs.textures[t], 0, sizeof(h->state.vs.textures[t]));
+    if (ok && dr->indexed) {
+        const uint8_t *base = pectin_is_cls(ibObj, "PectinV3DBuffer") ? (const uint8_t *)[(PectinV3DBuffer *)ibObj contents] : NULL;
+        if (!base) ok = NO;
+        else {
+            c->index = base + ibo;
+            h->index_bytes = dr->vertex_count * (dr->index_type ? 4u : 2u);
+            c->sync[c->nsync++] = dr->index.handle;
+        }
+    }
+    const uint32_t bpp = pf == 115 ? 8u : 4u;
+    int32_t r[4] = {0, 0, (int32_t)mt->width, (int32_t)mt->height};
+    if (st->has_scissor) {
+        const int32_t sx = (int32_t)st->scissor[0], sy = (int32_t)st->scissor[1];
+        if (sx > r[0]) r[0] = sx;
+        if (sy > r[1]) r[1] = sy;
+        if (sx + (int32_t)st->scissor[2] < r[2]) r[2] = sx + (int32_t)st->scissor[2];
+        if (sy + (int32_t)st->scissor[3] < r[3]) r[3] = sy + (int32_t)st->scissor[3];
+    }
+    const uint64_t rb = r[2] > r[0] && r[3] > r[1] ? (uint64_t)(r[2] - r[0]) * (uint64_t)(r[3] - r[1]) * bpp : 0;
+    if (!ok || !rb || rb > (32u << 20) || !(c->before = (uint8_t *)malloc((size_t)rb))) {
+        free(c);
+        return NULL;
+    }
+    memcpy(h->rect, r, sizeof(r));
+    h->dst_format = pf; h->dst_width = mt->width; h->dst_height = mt->height; h->dst_bpp = bpp;
+    c->dstCpu = (const uint8_t *)dst->_contents;
+    c->dstPitch = mt->pitch;
+    c->dstHandle = mt->handle;
+    c->sync[c->nsync++] = mt->handle;
+    /* one draw per pass, everything before it landed */
+    if (e->_airPass) rv_ws_air_pass_end(e);
+    rv_aircap_settle(c->sync, c->nsync);
+    const size_t row = (size_t)(r[2] - r[0]) * bpp;
+    for (int32_t y = r[1]; y < r[3]; ++y)
+        memcpy(c->before + (size_t)(y - r[1]) * row, c->dstCpu + (size_t)y * c->dstPitch + (size_t)r[0] * bpp, row);
+    return c;
+}
+/* After the draw was recorded (drawn: 1) or not: its pass ends, the V3D finishes, the file is written. */
+static void rv_aircap_end(PectinV3DRenderCommandEncoder *e, RvAirCap *c, int drawn) {
+    if (!c) return;
+    if (drawn) {
+        if (e->_airPass) rv_ws_air_pass_end(e);
+        rv_aircap_settle(&c->dstHandle, 1);
+        struct aircap_head *h = &c->h;
+        const int32_t *r = h->rect;
+        const size_t row = (size_t)(r[2] - r[0]) * h->dst_bpp, rb = row * (size_t)(r[3] - r[1]);
+        uint8_t *after = (uint8_t *)malloc(rb);
+        char path[64];
+        h->seq = gAirCap.seq;
+        snprintf(path, sizeof(path), "/private/tmp/air_cap/draw-%05u.bin", gAirCap.seq++);
+        const int fd = after ? open(path, 0x0601 /* O_WRONLY | O_CREAT | O_TRUNC */, 0644) : -1;
+        if (fd >= 0) {
+            for (int32_t y = r[1]; y < r[3]; ++y)
+                memcpy(after + (size_t)(y - r[1]) * row, c->dstCpu + (size_t)y * c->dstPitch + (size_t)r[0] * h->dst_bpp, row);
+            int ok = rv_aircap_write(fd, h, sizeof(*h)) && rv_aircap_write(fd, c->vbc, h->vs_bc_bytes) &&
+                     rv_aircap_write(fd, c->fbc, h->fs_bc_bytes);
+            for (int s = 0; s < 2 && ok; ++s)
+                for (int i = 0; i < MFCS_MAX_BUFFERS && ok; ++i)
+                    ok = rv_aircap_write(fd, c->buf[s][i], (s ? h->fs_buf_bytes : h->vs_buf_bytes)[i]);
+            if (ok) ok = rv_aircap_write(fd, c->index, h->index_bytes);
+            for (int t = 0; t < MFCS_MAX_TEXTURES && ok; ++t) ok = rv_aircap_write(fd, c->tex[t], h->tex_bytes[t]);
+            if (ok) ok = rv_aircap_write(fd, c->before, rb) && rv_aircap_write(fd, after, rb);
+            close(fd);
+            if (!ok) unlink(path);
+            if (ok && --gAirCap.left <= 0) rv_ws_air_log("AIR capture done (%u files)", gAirCap.seq);
+        }
+        free(after);
+    }
+    free(c->before);
+    free(c);
+}
 /* One WindowServer draw with the pipeline's AIR, into the encoder's AIR pass: returns NO (with
  * nothing drawn) when it cannot be bound or its variant is not compiled yet. */
 static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipelineState *pso, NSUInteger pt,
@@ -12680,6 +12893,7 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
             }
         }
     }
+    RvAirCap *cap = gIsWindowServer ? rv_aircap_begin(e, w, dst, &mt, &st, &dr, ibObj, ibo) : NULL;
     if (e->_airPass && (e->_airDst != dst || e->_airDraws >= RV_AIR_PASS_DRAWS)) rv_ws_air_pass_end(e);
     if (!e->_airPass) {
         struct mfrp_pass_desc pd;
@@ -12694,7 +12908,7 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
         ca->store = 1;
         pd.width = mt.width; pd.height = mt.height;
         e->_airPass = mfrp_pass_begin(&pd, err, sizeof(err));
-        if (!e->_airPass) { rv_mirror_free(&mir); rv_ws_air_decline(pso, err); return NO; }
+        if (!e->_airPass) { rv_aircap_end(e, cap, 0); rv_mirror_free(&mir); rv_ws_air_decline(pso, err); return NO; }
         e->_airDst = [dst retain];
         if (gIsWindowServer && dst->_iosurface && !dst->_viewOf) {
             mfrp_track_output(e->_airPass, (struct mfrp_output){
@@ -12706,6 +12920,7 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
     }
     if (!mfrp_draw((struct mfrp_pass *)e->_airPass, &st, &dr, err, sizeof(err))) {
         /* not recorded; the pass's earlier draws stand */
+        rv_aircap_end(e, cap, 0);
         rv_mirror_free(&mir);
         rv_ws_air_decline(pso, err);
         return NO;
@@ -12721,6 +12936,7 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
     }
     rv_mirror_free(&mir);
     ++e->_airDraws;
+    rv_aircap_end(e, cap, 1);
     static uint32_t sDraws = 0;
     ++gRvAirStat.draws;
     if (++sDraws <= 8)

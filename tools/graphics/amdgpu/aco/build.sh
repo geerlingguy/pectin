@@ -128,18 +128,22 @@ CFLAGS=("${ARCH[@]}" -O2 -g -std=gnu11 -Wall -Wno-unused-function -Wno-missing-f
 "$CC" "${CFLAGS[@]}" -c "$HERE/paco_compile.c" -o "$OBJ/paco_compile.o"
 # the RX 580 compositor's kernels: mfws's fragment shaders (graphics/compositor) as compute kernels
 "$CC" "${CFLAGS[@]}" -I"$PROJECT/graphics/compositor" -c "$PROJECT/graphics/polaris/mfws_polaris.c" -o "$OBJ/mfws_polaris.o"
+# QuartzCore's AIR vertex/fragment shaders as RX 580 compute kernels (graphics/polaris/air_polaris.c)
+"$CC" "${CFLAGS[@]}" -I"$PROJECT/graphics/compositor" -c "$PROJECT/graphics/polaris/air_polaris.c" -o "$OBJ/air_polaris.o"
 "$CC" "${CFLAGS[@]}" -I"$LLVM_INC" -c "$HERE/pectin_aco.c" -o "$OBJ/pectin_aco.o"
 # libpaco.a: the compiler without its command line, for the PectinPolaris
 # Metal plug-in (graphics/polaris/build.sh), with the Mesa archives it needs
 # listed in mesa.libs.
 rm -f "$ROOT/libpaco.a"
-"$(command -v xcrun >/dev/null && xcrun -f ar || echo ar)" rcs "$ROOT/libpaco.a" "$OBJ/paco_compile.o" "$OBJ/mfws_polaris.o" "$OBJ/air2nir.o" \
+"$(command -v xcrun >/dev/null && xcrun -f ar || echo ar)" rcs "$ROOT/libpaco.a" "$OBJ/paco_compile.o" "$OBJ/mfws_polaris.o" "$OBJ/air_polaris.o" "$OBJ/air2nir.o" \
     "$OBJ/air2nir_passes.o" "$OBJ/amdgpu_devices.o"
 printf '%s\n' "${LIBS[@]/#/$BUILD/}" > "$ROOT/mesa.libs"
 "$CXX" "${ARCH[@]}" -o "$PROJECT/build/pectin-aco/pectin-aco" "$OBJ/pectin_aco.o" "$OBJ/paco_compile.o" "$OBJ/mfws_polaris.o" \
-    "$OBJ/air2nir.o" \
+    "$OBJ/air_polaris.o" "$OBJ/air2nir.o" \
     "$OBJ/air2nir_passes.o" "$OBJ/amdgpu_devices.o" "${LIBS[@]/#/$BUILD/}" \
     -L"$LLVM_LIB" $("$LLVM_CONFIG" --link-shared --libs) -Wl,-rpath,"$LLVM_LIB" -lexpat -lz -lpthread -lm
 echo "built $ROOT/pectin-aco"
 # the RX 580 compositor kernels for common draw kinds: each must compile without scratch
 "$ROOT/pectin-aco" --mfws
+# the RX 580 AIR draw kernels (QuartzCore-like vertex + fragment shaders): each must compile without scratch
+"$ROOT/pectin-aco" --airp

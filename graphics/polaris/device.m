@@ -57,6 +57,7 @@
 #include "../../tools/graphics/amdgpu/paco.h"
 #include "../../tools/graphics/amdgpu/aco/paco_compile.h"
 #include "mfws_polaris.h"
+#include "air_polaris.h"
 
 @interface _MTLDevice : NSObject
 @end
@@ -1801,6 +1802,90 @@ static PectinPolarisComputePipeline *new_compositor_pipeline(id device, uint64_t
     return p;
 }
 
+/* A WindowServer render pipeline (QuartzCore AIR vertex + fragment function) as RX 580 compute kernels
+ * (air_polaris.h): translated once, then one vertex + fragment kernel pair per draw kind (struct airp_key). */
+enum { kAirVariants = 24 };
+@interface PectinPolarisAirPipeline : NSObject {
+@public
+    struct airp_pipeline *_p;
+    struct airp_info _info;
+    uint32_t _n;
+    struct { struct airp_key key; PectinPolarisComputePipeline *vs, *fs; char err[200]; } _v[kAirVariants];
+}
+@end
+@implementation PectinPolarisAirPipeline
+- (void)dealloc {
+    for (uint32_t i = 0; i < _n; ++i) {
+        [_v[i].vs release];
+        [_v[i].fs release];
+    }
+    pthread_mutex_lock(&gCompileLock);
+    airp_destroy(_p);
+    pthread_mutex_unlock(&gCompileLock);
+    [super dealloc];
+}
+@end
+
+static PectinPolarisComputePipeline *air_kernel(id device, const char *name, const struct paco_kernel *k,
+                                                CFTimeInterval t0, char *err, size_t errlen) {
+    PectinPolarisComputePipeline *p = [[PectinPolarisComputePipeline alloc] init];
+    p->_device = [device retain];
+    p->_name = strdup(name);
+    const PolarisVariant *v = install_variant(p, k, NULL, t0, err, errlen);
+    if (!v) {
+        [p release];
+        return nil;
+    }
+    p->_maxThreads = AIRP_LOCAL;
+    p->_lds = v->h.lds_bytes;
+    return p;
+}
+
+/* The kernels of 'air' for 'key' (compiled on first use, under gCompileLock: seconds for a cold uber shader,
+ * so the caller asks off its drawing thread). NO + reason when this kind of draw can't run here (remembered). */
+static BOOL air_kernels(id device, PectinPolarisAirPipeline *air, const struct airp_key *key, id *vs, id *fs,
+                        char *err, size_t errlen) {
+    pthread_mutex_lock(&gCompileLock);
+    for (uint32_t i = 0; i < air->_n; ++i) {
+        if (memcmp(&air->_v[i].key, key, sizeof(*key))) continue;
+        *vs = air->_v[i].vs;
+        *fs = air->_v[i].fs;
+        if (!*vs) snprintf(err, errlen, "%s", air->_v[i].err);
+        pthread_mutex_unlock(&gCompileLock);
+        return *vs != nil;
+    }
+    struct paco_kernel kv = {0}, kf = {0};
+    const CFTimeInterval t0 = CFAbsoluteTimeGetCurrent();
+    PectinPolarisComputePipeline *pv = nil, *pf = nil;
+    char name[64];
+    if (airp_compile(air->_p, key, getenv("PECTIN_POLARIS_AIR_NIR") != NULL, &kv, &kf, err, errlen)) {
+        snprintf(name, sizeof name, "air_vs_%u", air->_n);
+        pv = air_kernel(device, name, &kv, t0, err, errlen);
+        snprintf(name, sizeof name, "air_fs_%u", air->_n);
+        pf = pv ? air_kernel(device, name, &kf, t0, err, errlen) : nil;
+        if (!pf) {
+            [pv release];
+            pv = nil;
+        }
+    }
+    paco_kernel_free(&kv);
+    paco_kernel_free(&kf);
+    if (air->_n < kAirVariants) {
+        air->_v[air->_n].key = *key;
+        air->_v[air->_n].vs = pv;
+        air->_v[air->_n].fs = pf;
+        snprintf(air->_v[air->_n].err, sizeof air->_v[0].err, "%s", pv ? "" : err);
+        air->_n++;
+    } else {
+        [pv autorelease];
+        [pf autorelease];
+    }
+    *vs = pv;
+    *fs = pf;
+    pthread_mutex_unlock(&gCompileLock);
+    return pv != nil;
+}
+
 /* A dispatch as encoded: the pipeline variant, grid, and what each Metal
  * buffer slot held. */
 enum { kSlots = 31 };
@@ -2748,6 +2833,37 @@ POLARIS_FORWARDING("MTLCompiler")
  * (graphics/polaris/mfws_polaris.h), as a compute pipeline state for 64-thread threadgroups. */
 - (id)newPectinCompositorPipelineWithKey:(uint64_t)key format:(int)dstFormat error:(NSError **)err {
     return new_compositor_pipeline(self, key, dstFormat, err);
+}
+/* Pectin private (air_polaris.h): a render pipeline described as mfrp does (struct mfrp_pipeline_desc,
+ * graphics/compiler/mfcs.h) as RX 580 compute kernels. Translates its AIR: slow, call off the drawing thread. */
+- (id)newPectinAirPipeline:(const void *)desc error:(NSError **)err {
+    char e[400] = "";
+    pthread_mutex_lock(&gCompileLock);
+    struct airp_pipeline *p = airp_create((const struct mfrp_pipeline_desc *)desc, e, sizeof e);
+    pthread_mutex_unlock(&gCompileLock);
+    if (!p) {
+        if (err) *err = library_error(e);
+        return nil;
+    }
+    PectinPolarisAirPipeline *a = [[PectinPolarisAirPipeline alloc] init];
+    a->_p = p;
+    a->_info = *airp_info(p);
+    return a;
+}
+/* struct airp_info of a pipeline from newPectinAirPipeline:error: */
+- (const void *)pectinAirInfo:(id)air {
+    return air ? &((PectinPolarisAirPipeline *)air)->_info : NULL;
+}
+/* Its vertex and fragment kernels for a draw kind (struct airp_key), compiled on first use (slow). Not retained:
+ * they live as long as the pipeline. */
+- (BOOL)pectinAirKernels:(id)air key:(const void *)key vertex:(id *)vs fragment:(id *)fs error:(NSError **)err {
+    char e[400] = "";
+    id v = nil, f = nil;
+    const BOOL ok = air && air_kernels(self, air, key, &v, &f, e, sizeof e);
+    if (vs) *vs = v;
+    if (fs) *fs = f;
+    if (!ok && err) *err = library_error(air ? e : "no AIR pipeline");
+    return ok;
 }
 - (id)newComputePipelineStateWithFunction:(id)fn options:(MTLPipelineOption)opts reflection:(id *)refl
                                     error:(NSError **)err {
