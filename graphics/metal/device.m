@@ -12636,6 +12636,7 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
         rv_ws_air_decline(pso, err);
         return NO;
     }
+    mfws_census_air(0);
     for (NSUInteger i = 0; i < mir.n; ++i) {
         if (e->_airMir) rv_mirror_note(e->_airMir, mir.b[i]);
         else {

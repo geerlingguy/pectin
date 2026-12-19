@@ -298,6 +298,10 @@ void mfws_set_pre_flush(void (*fn)(void));
  * target is none of 'handles': the caller runs GPU work that uses exactly these BOs. */
 void mfws_flush_for(const uint32_t *handles, unsigned n);
 
+/* Census of draw kinds (on while /private/tmp/pectin_ws_census exists; see mfws.c). The AIR path
+ * reports its draws here, with the pixels they can touch. */
+void mfws_census_air(uint64_t px);
+
 /* One-line statistics (static buffer). */
 const char *mfws_stats(void);
 

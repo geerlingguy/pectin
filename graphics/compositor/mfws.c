@@ -3668,11 +3668,183 @@ draw_locked(const struct mfws_draw *d)
    return 1;
 }
 
+/* ---- census: what a desktop frame is made of (for the RX 580 compositor plan) ----
+ * On while /private/tmp/pectin_ws_census exists. Every ~5 s mfws.log gets the draw kinds by pixels,
+ * the texture content that changed (bytes of each new (surface, generation) pair: what a GPU with its
+ * own memory would have to upload), the targets, and the draws that went to the AIR path. */
+#define CENSUS_KEYS 48
+#define CENSUS_TEX 512
+static struct {
+   int on;
+   uint64_t check_us, start_us;
+   struct { uint64_t key, px, draws; } k[CENSUS_KEYS];
+   uint64_t other_px, other_draws, draws, px, air_draws, air_px;
+   struct { uint32_t handle, va; uint64_t gen; } tex[CENSUS_TEX];
+   uint32_t ntex;
+   uint64_t tex_new_bytes, tex_unknown_bytes, tex_new, tex_unknown, tex_overflow;
+   uint32_t dst[32], ndst;
+} g_census;
+static pthread_mutex_t g_census_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void census_report_locked(uint64_t now)
+{
+   const double s = (now - g_census.start_us) / 1e6;
+   mfws_log("census %.1f s: %llu draws %.1f Mpx (%.1f Mpx/s), AIR %llu draws %.1f Mpx, %u targets", s,
+            (unsigned long long)g_census.draws, g_census.px / 1e6, g_census.px / 1e6 / s,
+            (unsigned long long)g_census.air_draws, g_census.air_px / 1e6, g_census.ndst);
+   mfws_log("census tex: %u surfaces seen, %llu new contents %.1f MB, %llu without generation %.1f MB%s",
+            g_census.ntex, (unsigned long long)g_census.tex_new, g_census.tex_new_bytes / 1e6,
+            (unsigned long long)g_census.tex_unknown, g_census.tex_unknown_bytes / 1e6,
+            g_census.tex_overflow ? " (table full)" : "");
+   for (int pass = 0; pass < CENSUS_KEYS; pass++) { /* largest first */
+      int best = -1;
+      for (int i = 0; i < CENSUS_KEYS; i++)
+         if (g_census.k[i].draws && (best < 0 || g_census.k[i].px > g_census.k[best].px))
+            best = i;
+      if (best < 0)
+         break;
+      const uint64_t k = g_census.k[best].key;
+      mfws_log("  op %2u in %2u,%2u blend %u dst %2u tex %2u,%2u lin %u: %7llu draws %8.2f Mpx",
+               (unsigned)(k & 0xff), (unsigned)(k >> 8 & 0xff), (unsigned)(k >> 16 & 0xff), (unsigned)(k >> 24 & 0xf),
+               (unsigned)(k >> 28 & 0xff), (unsigned)(k >> 36 & 0xff), (unsigned)(k >> 44 & 0xff),
+               (unsigned)(k >> 52 & 1), (unsigned long long)g_census.k[best].draws, g_census.k[best].px / 1e6);
+      g_census.k[best].draws = 0;
+   }
+   if (g_census.other_draws)
+      mfws_log("  (other kinds: %llu draws %.2f Mpx)", (unsigned long long)g_census.other_draws,
+               g_census.other_px / 1e6);
+   const int on = g_census.on;
+   memset(&g_census, 0, sizeof(g_census));
+   g_census.on = on;
+   g_census.start_us = now;
+   g_census.check_us = now;
+}
+
+static int census_on(uint64_t now)
+{
+   if (now - g_census.check_us > 500000u || !g_census.check_us) {
+      FILE *f = fopen("/private/tmp/pectin_ws_census", "r");
+      const int on = f != NULL;
+      if (f)
+         fclose(f);
+      if (on && !g_census.on) {
+         memset(&g_census, 0, sizeof(g_census));
+         g_census.start_us = now;
+      }
+      g_census.on = on;
+      g_census.check_us = now;
+   }
+   return g_census.on;
+}
+
+static void census_tex_locked(const struct mfws_surface *t)
+{
+   if (!t->handle && !t->cpu)
+      return;
+   const uint64_t bytes = (uint64_t)t->pitch * t->height;
+   if (!t->gen) {
+      g_census.tex_unknown++;
+      g_census.tex_unknown_bytes += bytes;
+      return;
+   }
+   for (uint32_t i = 0; i < g_census.ntex; i++)
+      if (g_census.tex[i].handle == t->handle && g_census.tex[i].va == t->va) {
+         if (g_census.tex[i].gen != t->gen) {
+            g_census.tex[i].gen = t->gen;
+            g_census.tex_new++;
+            g_census.tex_new_bytes += bytes;
+         }
+         return;
+      }
+   if (g_census.ntex == CENSUS_TEX) {
+      g_census.tex_overflow++;
+      return;
+   }
+   g_census.tex[g_census.ntex].handle = t->handle;
+   g_census.tex[g_census.ntex].va = t->va;
+   g_census.tex[g_census.ntex].gen = t->gen;
+   g_census.ntex++;
+   g_census.tex_new++;
+   g_census.tex_new_bytes += bytes;
+}
+
+static uint64_t census_area(const struct mfws_draw *d)
+{
+   float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+   for (uint32_t i = 0; i < d->count; i++) {
+      if (d->vok && !d->vok[i])
+         continue;
+      const struct mfws_vertex *v = &d->verts[i];
+      if (v->x < x0) x0 = v->x;
+      if (v->x > x1) x1 = v->x;
+      if (v->y < y0) y0 = v->y;
+      if (v->y > y1) y1 = v->y;
+   }
+   if (x0 < d->clip_x0) x0 = (float)d->clip_x0;
+   if (y0 < d->clip_y0) y0 = (float)d->clip_y0;
+   if (x1 > d->clip_x1) x1 = (float)d->clip_x1;
+   if (y1 > d->clip_y1) y1 = (float)d->clip_y1;
+   return x1 > x0 && y1 > y0 ? (uint64_t)((x1 - x0) * (y1 - y0)) : 0;
+}
+
+static void census_draw(const struct mfws_draw *d)
+{
+   const uint64_t now = now_us();
+   pthread_mutex_lock(&g_census_lock);
+   if (!census_on(now)) {
+      pthread_mutex_unlock(&g_census_lock);
+      return;
+   }
+   const uint64_t px = census_area(d);
+   const unsigned op = d->fs ? 0x80u | (unsigned)d->fs : (unsigned)d->op;
+   const uint64_t key = (uint64_t)(op & 0xff) | (uint64_t)(d->in[0] & 0xff) << 8 | (uint64_t)(d->in[1] & 0xff) << 16 |
+                        (uint64_t)(d->blend & 0xf) << 24 | (uint64_t)(d->dst.fmt & 0xff) << 28 |
+                        (uint64_t)(d->tex[0].fmt & 0xff) << 36 | (uint64_t)(d->tex[1].fmt & 0xff) << 44 |
+                        (uint64_t)(d->tex[0].linear & 1) << 52;
+   int slot = -1;
+   for (int i = 0; i < CENSUS_KEYS; i++)
+      if (g_census.k[i].draws && g_census.k[i].key == key) { slot = i; break; }
+   if (slot < 0)
+      for (int i = 0; i < CENSUS_KEYS; i++)
+         if (!g_census.k[i].draws) { slot = i; g_census.k[i].key = key; break; }
+   if (slot >= 0) {
+      g_census.k[slot].draws++;
+      g_census.k[slot].px += px;
+   } else {
+      g_census.other_draws++;
+      g_census.other_px += px;
+   }
+   g_census.draws++;
+   g_census.px += px;
+   for (int s = 0; s < 2; s++)
+      if (d->tex[s].handle || d->tex[s].cpu)
+         census_tex_locked(&d->tex[s]);
+   uint32_t i = 0;
+   while (i < g_census.ndst && g_census.dst[i] != d->dst.handle) i++;
+   if (i == g_census.ndst && g_census.ndst < 32)
+      g_census.dst[g_census.ndst++] = d->dst.handle;
+   if (now - g_census.start_us >= 5000000u)
+      census_report_locked(now);
+   pthread_mutex_unlock(&g_census_lock);
+}
+
+void mfws_census_air(uint64_t px)
+{
+   const uint64_t now = now_us();
+   pthread_mutex_lock(&g_census_lock);
+   if (census_on(now)) {
+      g_census.air_draws++;
+      g_census.air_px += px;
+   }
+   pthread_mutex_unlock(&g_census_lock);
+}
+
 int
 mfws_draw(uint32_t conn, const struct mfws_draw *d)
 {
    if (!mfws_enabled())
       return 0;
+   census_draw(d);
    pthread_mutex_lock(&g_lock);
    int r = 0;
    if (init_locked(conn))
