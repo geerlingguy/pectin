@@ -1000,6 +1000,32 @@ static void host_close(void) {
     IOConnectCallScalarMethod(gPol.conn, 7, &gHost.index, 1, NULL, NULL);
     gHost.cpu = NULL;
 }
+/* CP DMA (PM4 DMA_DATA, GFX7+ layout as in Mesa's si_cp_dma.c): the command
+ * processor's own copy engine, in pieces of up to 1 MiB. tcl2: through the
+ * GPU's L2 (DST/SRC_SEL 3), else straight to memory (0). The last piece waits
+ * for its writes (CP_SYNC, write confirm); the others don't. For copies
+ * across PCIe, whose 4-byte shader stores make small transactions. */
+enum { PM4_DMA_DATA = 0x50 };
+static int batch_cp_dma(uint64_t dst, uint64_t src, uint64_t length, int tcl2) {
+    const uint64_t piece = 1u << 20;
+    for (uint64_t done = 0; done < length;) {
+        const uint64_t n = length - done < piece ? length - done : piece;
+        const int last = done + n == length;
+        if (!batch_reserve(0)) return 0;
+        const uint32_t sel = tcl2 ? 3u : 0u;
+        ib_emit(pm4_type3(PM4_DMA_DATA, 5));
+        ib_emit(sel << 20 | sel << 29 | (last ? 1u << 31 : 0u)); /* ENGINE ME, DST_SEL, SRC_SEL, CP_SYNC */
+        ib_emit((uint32_t)(src + done));
+        ib_emit((uint32_t)((src + done) >> 32));
+        ib_emit((uint32_t)(dst + done));
+        ib_emit((uint32_t)((dst + done) >> 32));
+        ib_emit((uint32_t)n | (last ? 0u : 1u << 21)); /* BYTE_COUNT, DISABLE_WR_CONFIRM */
+        gBatch.dispatches++;
+        done += n;
+    }
+    return 1;
+}
+
 /* PECTIN_POLARIS_HOST_PERF=1 (diagnostic): after the host memory check,
  * times the PCIe DMA paths a GPU compositor would use: GPU copies of the
  * whole host region into VRAM and back (GPU only, best of 4), and the CPU's
@@ -1036,6 +1062,26 @@ static void host_perf(void) {
         if (t < cr) cr = t;
     }
     free(buf);
+    /* the same copies by CP DMA: through L2, then straight to memory */
+    double cpUp[2] = {1e9, 1e9}, cpDown[2] = {1e9, 1e9};
+    for (int mode = 0; mode < 2; ++mode)
+        for (int r = 0; r < 3; ++r) {
+            double t = now_s();
+            if (!batch_cp_dma(vram_mc(vstart), gHost.mc, len, !mode) || !batch_flush()) break;
+            t = now_s() - t;
+            if (t < cpUp[mode]) cpUp[mode] = t;
+            const uint32_t seq = ++gHostSeq;
+            t = now_s();
+            int ok = batch_cp_dma(gHost.mc, vram_mc(vstart), len, !mode);
+            if (ok) host_marker_emit(seq);
+            if (!ok || !batch_flush() || !host_marker_wait(seq)) break;
+            t = now_s() - t;
+            if (t < cpDown[mode]) cpDown[mode] = t;
+        }
+    fprintf(stderr, "PERF host CP DMA %llu KiB: via L2 host->VRAM %.0f MB/s, VRAM->host %.0f MB/s; "
+                    "direct host->VRAM %.0f MB/s, VRAM->host %.0f MB/s\n",
+            (unsigned long long)(len >> 10), len / cpUp[0] / 1e6, len / cpDown[0] / 1e6, len / cpUp[1] / 1e6,
+            len / cpDown[1] / 1e6);
     fprintf(stderr, "PERF host DMA %llu KiB: GPU host->VRAM %.0f MB/s, VRAM->host %.0f MB/s; "
                     "CPU into host memory %.0f MB/s, out of it %.0f MB/s\n",
             (unsigned long long)(len >> 10), len / up / 1e6, len / down / 1e6, len / cw / 1e6, len / cr / 1e6);
