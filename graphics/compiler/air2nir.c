@@ -1337,12 +1337,23 @@ store_ptr(struct ctx *c, struct aval *p, nir_def *val, unsigned align)
       fail(c, "store through a pointer that may be null");
       return;
    }
-   if (p->cand) {
+   if (p->cand && !g_keep_int64) {
       fail(c, "store through a pointer into one of several buffers");
       return;
    }
    if (val->bit_size == 1)
       val = nir_b2i8(b, val);
+   if (p->cand) {
+      /* a back end with real buffer addresses (mf_air_keep_int64: PectinPolaris looks
+       * the slot up in its binding table) takes the buffer number as a run-time value,
+       * so the store goes straight to the chosen buffer. llama.cpp's gated delta net
+       * picks its state output this way: fused ? dst_fuse : dst + attn_size. */
+      nir_store_ssbo(b, val, p->which, p->offset,
+                     .write_mask = nir_component_mask(val->num_components),
+                     .align_mul = align ? align : 4, .align_offset = 0);
+      b->shader->info.writes_memory = true;
+      return;
+   }
    if (p->kind == AV_PTR_PRIV) {
       priv_store(c, p, val);
       sgmat_lazy_priv_store(p, val);
