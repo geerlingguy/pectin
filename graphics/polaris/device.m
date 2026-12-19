@@ -456,10 +456,25 @@ static void heap_free(uint64_t offset, uint64_t size) {
     os_unfair_lock_unlock(&gPol.heapLock);
 }
 
-/* --- submission --- */
+/* --- submission ---
+ * Two slots of indirect buffer + arena: while the GPU runs one command
+ * buffer's submission (not waited for, see commit), the next one is recorded
+ * into the other slot. A slot is reused only after its last submission's
+ * fence. */
 static double now_s(void);
-static int gpu_submit_and_wait(const uint32_t *ib, uint32_t dwords) {
-    const uint64_t ibOffset = gPol.priv + kIbOffset;
+static uint64_t gSlotIb[2], gSlotArena[2];
+static uint32_t gSlotFence[2];
+static int gSlot, gAsyncSlots; /* gAsyncSlots: the second slot exists */
+static double gWaitAll; /* every fence wait, stats */
+static volatile uint32_t gSubmitted, gCompleted; /* last fence submitted / known complete */
+static int gpu_wait(uint32_t fence);
+static void slot_ready(void) {
+    if (gSlotFence[gSlot]) gpu_wait(gSlotFence[gSlot]);
+}
+/* Submits dwords of ib from the current slot; returns the fence, 0 on failure. */
+static uint32_t gpu_submit(const uint32_t *ib, uint32_t dwords) {
+    slot_ready();
+    const uint64_t ibOffset = gSlotIb[gSlot];
     vram_write_any(ibOffset, ib, 4ull * dwords);
     vram_barrier();
     const uint64_t in[2] = {vram_mc(ibOffset), dwords};
@@ -470,6 +485,24 @@ static int gpu_submit_and_wait(const uint32_t *ib, uint32_t dwords) {
         polaris_log("SUBMIT failed: 0x%x", kr);
         return 0;
     }
+    gSlotFence[gSlot] = (uint32_t)fence;
+    gSubmitted = (uint32_t)fence;
+    if (gAsyncSlots) gSlot ^= 1;
+    return (uint32_t)fence;
+}
+static int gpu_fence_done(uint32_t fence) { return (int32_t)(gCompleted - fence) >= 0; }
+/* Waits for a fence. No gpuLock needed: reads the fence word, or the kernel's WAIT. */
+static int gpu_wait_inner(uint32_t fence);
+static int gpu_wait(uint32_t fence) {
+    if (!fence || gpu_fence_done(fence)) return 1;
+    const double t0 = now_s();
+    const int ok = gpu_wait_inner(fence);
+    gWaitAll += now_s() - t0;
+    return ok;
+}
+static int gpu_wait_inner(uint32_t fence) {
+    kern_return_t kr;
+    uint32_t n;
     /* One submission can hold a whole command buffer: a 3B model's 512-token
      * prompt batch runs for several seconds, so the default wait is 60 s
      * (PECTIN_POLARIS_WAIT_S overrides it). */
@@ -484,7 +517,7 @@ static int gpu_submit_and_wait(const uint32_t *ib, uint32_t dwords) {
      * of the aperture (writeback + 192, tools/graphics/amdgpu/gfx8.cpp), which this process
      * has mapped, so spin on it here; it is only trusted once it has matched what WAIT
      * returned. PECTIN_POLARIS_POLL=0 turns this off. */
-    static int poll = -1;
+    static volatile int poll = -1;
     static uint64_t fenceOff;
     if (poll < 0) {
         const char *e = getenv("PECTIN_POLARIS_POLL");
@@ -496,7 +529,11 @@ static int gpu_submit_and_wait(const uint32_t *ib, uint32_t dwords) {
         const volatile uint32_t *f = (const volatile uint32_t *)(gPol.vram + fenceOff);
         const double p0 = now_s();
         for (uint64_t spins = 0;; ++spins) {
-            if ((int32_t)(*f - (uint32_t)fence) >= 0) return 1;
+            const uint32_t now = *f;
+            if ((int32_t)(now - fence) >= 0) {
+                if ((int32_t)(now - gCompleted) > 0) gCompleted = now;
+                return 1;
+            }
             if ((spins & 1023) == 1023 && now_s() - p0 > 5.0) break; /* WAIT takes over */
         }
     }
@@ -512,11 +549,18 @@ static int gpu_submit_and_wait(const uint32_t *ib, uint32_t dwords) {
         polaris_log("polling the fence at aperture offset 0x%llx", (unsigned long long)fenceOff);
     }
     if (kr != KERN_SUCCESS) {
-        fprintf(stderr, "[PectinPolaris] WAIT for fence %llu failed after %.1f s: 0x%x (%u dwords)\n",
-                (unsigned long long)fence, CFAbsoluteTimeGetCurrent() - t0, kr, dwords);
+        fprintf(stderr, "[PectinPolaris] WAIT for fence %llu failed after %.1f s: 0x%x\n",
+                (unsigned long long)fence, CFAbsoluteTimeGetCurrent() - t0, kr);
         return 0;
     }
+    if ((int32_t)((uint32_t)last - gCompleted) > 0) gCompleted = (uint32_t)last;
+    if (!gpu_fence_done(fence)) gCompleted = fence;
     return 1;
+}
+static void gpu_wait_idle(void) { gpu_wait(gSubmitted); }
+static int gpu_submit_and_wait(const uint32_t *ib, uint32_t dwords) {
+    const uint32_t fence = gpu_submit(ib, dwords);
+    return fence && gpu_wait(fence);
 }
 
 /* --- batches: the operations of a command buffer go into one indirect
@@ -537,17 +581,19 @@ static void ib_sh_regs(uint32_t reg, const uint32_t *v, uint32_t count) {
 /* PECTIN_POLARIS_STATS: where a process's GPU time went, printed at exit */
 static struct {
     double prepare, record, gpu, finish;
-    uint64_t commits, submits, dispatches, uploaded, staged;
+    uint64_t commits, submits, asyncSubmits, dispatches, uploaded, staged;
     double hashT, readT, hostT;
     uint64_t hashed, readBytes, hostUp, hostDown;
 } gStats;
 static void print_stats(void) {
     fprintf(stderr,
             "[PectinPolaris] %llu commits, %llu submissions, %llu dispatches; upload %.1f ms (%.1f MiB, %.1f MiB "
-            "of it staged), record %.1f ms, GPU wait %.1f ms, readback %.1f ms\n",
+            "of it staged), record %.1f ms, GPU wait %.1f ms, readback %.1f ms; %llu submissions not waited for\n",
             (unsigned long long)gStats.commits, (unsigned long long)gStats.submits,
             (unsigned long long)gStats.dispatches, gStats.prepare * 1e3, gStats.uploaded / 1048576.0,
-            gStats.staged / 1048576.0, gStats.record * 1e3, gStats.gpu * 1e3, gStats.finish * 1e3);
+            gStats.staged / 1048576.0, gStats.record * 1e3, gStats.gpu * 1e3, gStats.finish * 1e3,
+            (unsigned long long)gStats.asyncSubmits);
+    fprintf(stderr, "[PectinPolaris] all fence waits %.1f ms\n", gWaitAll * 1e3);
     fprintf(stderr, "[PectinPolaris] hashing %.1f ms (%.1f MiB), readback reads %.1f ms (%.1f MiB)\n",
             gStats.hashT * 1e3, gStats.hashed / 1048576.0, gStats.readT * 1e3, gStats.readBytes / 1048576.0);
     fprintf(stderr, "[PectinPolaris] host memory: %.1f MiB up, %.1f MiB down through it, CPU copies %.1f ms\n",
@@ -659,7 +705,7 @@ static void gpu_ts_after_dispatch(void) {
     if (!ts_mode() || gTs.n + 1 >= kTsMax) return;
     if (!gTs.n) {
         /* slot 0: the batch's start (after the first dispatch was queued: CP is idle before it) */
-        gTs.at = gPol.priv + kArenaOffset + kArenaBytes - kTsMax * 8u;
+        gTs.at = gSlotArena[gSlot] + kArenaBytes - kTsMax * 8u;
     }
     gTs.name[gTs.n] = gTsNext ? gTsNext : "(dispatch)";
     ts_emit(vram_mc(gTs.at + 8u * (gTs.n + 1)));
@@ -668,7 +714,7 @@ static void gpu_ts_after_dispatch(void) {
 static void ts_batch_start(void) {
     if (!ts_mode()) return;
     gTs.n = 0;
-    gTs.at = gPol.priv + kArenaOffset + kArenaBytes - kTsMax * 8u;
+    gTs.at = gSlotArena[gSlot] + kArenaBytes - kTsMax * 8u;
     ts_emit(vram_mc(gTs.at));
 }
 static void ts_batch_done(void) {
@@ -684,10 +730,16 @@ static int batch_flush(void) {
     if (gBatch.n) {
         while (gBatch.n & 7) ib_emit(pm4_type3(PM4_NOP, 0x3fff));
         polaris_log("submit: %u dwords, %u dispatches", gBatch.n, gBatch.dispatches);
+        const int tsSlot = gSlot;
         const double t0 = now_s();
         ok = gpu_submit_and_wait(gBatch.dw, gBatch.n);
         gStats.gpu += now_s() - t0;
-        if (ok) ts_batch_done();
+        if (ok) {
+            const int cur = gSlot;
+            gSlot = tsSlot; /* the timestamps are in the arena of the slot just run */
+            ts_batch_done();
+            gSlot = cur;
+        }
         gTs.n = 0;
         gStats.submits++;
         gStats.dispatches += gBatch.dispatches;
@@ -696,15 +748,36 @@ static int batch_flush(void) {
     gBatch.arena = 0;
     return ok;
 }
+/* Submits the batch without waiting (the end of a command buffer whose
+ * results nobody reads back now); returns its fence, or 0 if nothing was
+ * submitted. *ok is 0 on a failed submission. */
+static uint32_t batch_flush_async(int *ok) {
+    uint32_t fence = 0;
+    *ok = 1;
+    if (gBatch.n) {
+        while (gBatch.n & 7) ib_emit(pm4_type3(PM4_NOP, 0x3fff));
+        polaris_log("submit (async): %u dwords, %u dispatches", gBatch.n, gBatch.dispatches);
+        fence = gpu_submit(gBatch.dw, gBatch.n);
+        *ok = fence != 0;
+        gTs.n = 0;
+        gStats.submits++;
+        gStats.asyncSubmits++;
+        gStats.dispatches += gBatch.dispatches;
+    }
+    gBatch.n = gBatch.dispatches = 0;
+    gBatch.arena = 0;
+    return fence;
+}
 /* Room for one dispatch with arenaBytes of tables and data (each piece
  * rounded to 256 bytes). */
 static int batch_reserve(uint64_t arenaBytes) {
+    if (!gBatch.n && !gBatch.arena) slot_ready(); /* a fresh batch: its slot's last submission must be done */
     if (gBatch.n + 64 <= kIbBytes / 4 && gBatch.arena + arenaBytes <= kArenaBytes - (ts_mode() ? kTsMax * 8u : 0u)) return 1;
     return batch_flush();
 }
 /* Places data in the arena; returns its MC address. */
 static uint64_t arena_put(const void *data, uint32_t length) {
-    const uint64_t at = gPol.priv + kArenaOffset + gBatch.arena;
+    const uint64_t at = gSlotArena[gSlot] + gBatch.arena;
     vram_write_any(at, data, length); /* pads to 8 bytes; pieces are 256-byte aligned */
     gBatch.arena += (length + 255u) & ~255u;
     return vram_mc(at);
@@ -1044,6 +1117,18 @@ static int polaris_open(io_service_t service) {
         gPol.conn = 0;
         return 0;
     }
+    gSlotIb[0] = gPol.priv + kIbOffset;
+    gSlotArena[0] = gPol.priv + kArenaOffset;
+    {
+        /* the second slot (PECTIN_POLARIS_ASYNC=0: one slot, every command buffer waited for) */
+        const char *e = getenv("PECTIN_POLARIS_ASYNC");
+        uint64_t second = 0;
+        if ((!e || atoi(e)) && heap_alloc(kIbBytes + kArenaBytes, &second)) {
+            gSlotIb[1] = second;
+            gSlotArena[1] = second + kIbBytes;
+            gAsyncSlots = 1;
+        }
+    }
     uint64_t code = gPol.priv + kCodeOffset;
     if (!load_kernel(&gPol.fill, kPolarisFillPaco, sizeof kPolarisFillPaco / 4, &code) ||
         !load_kernel(&gPol.copy, kPolarisCopyPaco, sizeof kPolarisCopyPaco / 4, &code)) {
@@ -1112,6 +1197,7 @@ static void verify_forget(PectinPolarisBuffer *b) {
         verify_forget(self);
         os_unfair_lock_unlock(&gPol.gpuLock);
     }
+    gpu_wait_idle(); /* the GPU may still use the block */
     heap_free(_offset, _allocLength);
     if (_deallocator) {
         ((void (*)(id, void *, NSUInteger))block_invoke(_deallocator))(_deallocator, _host, (NSUInteger)_length);
@@ -1159,6 +1245,7 @@ static void verify_forget(PectinPolarisBuffer *b) {
     if (_synced && _readOnlyHost) return;
     const uint64_t h = hash_bytes_timed(_host, _hostBytes);
     if (_synced && h == _syncedHash) return;
+    gpu_wait_idle(); /* a command buffer still running may read the old contents */
     if (_high) {
         if (!stage_upload(_offset, _host, _hostBytes)) {
             polaris_log("staged upload of %llu bytes failed", (unsigned long long)_hostBytes);
@@ -1308,6 +1395,8 @@ static void free_dispatch(struct PolarisDispatch *d);
     BOOL _encoding, _encodeFailed;
     CFTimeInterval _gpuStart, _gpuEnd;
     uint64_t _seq; /* place in the queue's order; 0 until enqueued */
+    uint32_t _fence; /* submitted and not waited for (commit): complete once this fence passes */
+    BOOL _pending;
 }
 - (void)addOp:(PolarisOp)op;
 @end
@@ -1457,6 +1546,7 @@ static const PolarisVariant *pipeline_variant(PectinPolarisComputePipeline *p, c
 
 @implementation PectinPolarisComputePipeline
 - (void)dealloc {
+    gpu_wait_idle();
     for (uint32_t i = 0; i < _variantCount; ++i) heap_free(_variants[i].codeOffset, _variants[i].codeBytes);
     free(_name);
     [_air release];
@@ -1982,6 +2072,19 @@ static void nan_check_op(const PolarisOp *op) {
     }
 }
 
+/* Whether finishing the operation reads anything back (a host copy the GPU wrote in this commit). */
+static int buf_needs_finish(PectinPolarisBuffer *b) {
+    return b && b->_host && b->_writtenGen == gPol.commitGen && b->_writtenEnd > b->_writtenStart;
+}
+static int op_needs_finish(const PolarisOp *op) {
+    if (op->kind == OpDispatch) {
+        for (uint32_t s = 0; s < kSlots; ++s)
+            if (buf_needs_finish(op->dispatch->buf[s])) return 1;
+        return 0;
+    }
+    return buf_needs_finish(op->dst);
+}
+
 /* the command buffer's turn on its queue: wait for every one enqueued before it */
 static void queue_take_seq(PectinPolarisCommandBuffer *cb) {
     PectinPolarisCommandQueue *q = cb->_queue;
@@ -2005,6 +2108,7 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
 
 @implementation PectinPolarisCommandBuffer
 - (void)dealloc {
+    if (_pending) gpu_wait(_fence); /* its buffers stay retained until the GPU is done */
     if (_seq && _status == MTLCommandBufferStatusEnqueued) {
         /* enqueued but never committed: let the ones after it run */
         queue_wait_turn(self);
@@ -2042,8 +2146,27 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
     _label = [label copy];
 }
 - (BOOL)retainedReferences { return YES; }
-- (MTLCommandBufferStatus)status { return _status; }
-- (NSError *)error { return _error; }
+/* A command buffer submitted without waiting: done once its fence passes. */
+- (void)settle {
+    if (!_pending) return;
+    if (!gpu_wait(_fence)) {
+        _error = [[NSError alloc] initWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorTimeout
+                                        userInfo:nil];
+        _status = MTLCommandBufferStatusError;
+    } else {
+        _status = MTLCommandBufferStatusCompleted;
+    }
+    _gpuEnd = host_seconds();
+    _pending = NO;
+}
+- (MTLCommandBufferStatus)status {
+    if (_pending && gpu_fence_done(_fence)) [self settle];
+    return _status;
+}
+- (NSError *)error {
+    [self settle];
+    return _error;
+}
 - (MTLCommandBufferErrorOption)errorOptions { return MTLCommandBufferErrorOptionNone; }
 - (CFTimeInterval)GPUStartTime { return _gpuStart; }
 - (CFTimeInterval)GPUEndTime { return _gpuEnd; }
@@ -2132,13 +2255,40 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
             if (ok) watch_check(_ops, _opCount, (int)i);
         }
     }
-    if (ok) {
+    /* Submitted without waiting when nothing of it is read back now: the CPU
+     * records the next command buffer while the GPU runs this one. */
+    static int asyncOk = -1;
+    if (asyncOk < 0)
+        asyncOk = gAsyncSlots && !getenv("PECTIN_POLARIS_VERIFY") && !getenv("PECTIN_POLARIS_NANCHECK") &&
+                  !gWatchCount;
+    BOOL deferred = NO;
+    if (ok && asyncOk && !profile && !watchOps && !ts_mode() && !_completedHandlers.count) {
+        int needFinish = 0;
+        for (uint32_t i = 0; i < _opCount && !needFinish; ++i) needFinish = op_needs_finish(&_ops[i]);
+        if (!needFinish) {
+            _fence = batch_flush_async(&ok);
+            deferred = ok && _fence;
+        }
+    }
+    if (deferred) {
+        /* nothing to do now */
+    } else if (ok) {
         ok = batch_flush();
     } else {
         gBatch.n = gBatch.dispatches = 0;
         gBatch.arena = 0;
     }
     const double t2 = now_s();
+    if (deferred) {
+        gStats.prepare += t1 - t0;
+        gStats.record += t2 - t1;
+        gStats.commits++;
+        _pending = YES;
+        os_unfair_lock_unlock(&gPol.gpuLock);
+        queue_done_turn(self);
+        [self release];
+        return;
+    }
     for (uint32_t i = 0; i < _opCount && ok; ++i) finish_op(&_ops[i]);
     for (uint32_t i = 0; i < _opCount && ok; ++i) nan_check_op(&_ops[i]);
     if (ok && !watchOps) watch_check(_ops, _opCount, -1);
@@ -2163,7 +2313,7 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
     [self release];
 }
 - (void)waitUntilScheduled { }
-- (void)waitUntilCompleted { }
+- (void)waitUntilCompleted { [self settle]; }
 POLARIS_FORWARDING("MTLCommandBuffer")
 @end
 
