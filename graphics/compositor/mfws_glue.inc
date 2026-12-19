@@ -64,6 +64,8 @@ static int rv_gpu_fmt(NSUInteger pf, int isDst) {
 static int rv_gpu_surface(struct mfws_surface *s, PectinV3DTexture *t, int isDst, uint32_t *why) {
     memset(s, 0, sizeof(*s));
     if (!t || !t->_contents) { if (why) *why = 1u; return 0; }
+    s->map = t->_contents;
+    s->alpha_map = t->_alphaContents;
     if (!t->_width || !t->_height || !t->_pitch || !t->_bytesLen) { if (why) *why = 3u; return 0; }
     mfrp_wait_resource(t->_boHandle);
     int fmt = rv_gpu_fmt(t->_pixelFormat, isDst);

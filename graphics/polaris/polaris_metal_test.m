@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include "mfws_polaris.h"
+#include "../compositor/mfws_capture.h"
 #pragma clang diagnostic ignored "-Wmissing-field-initializers" /* the test tables below */
 
 static int failures = 0;
@@ -867,6 +868,194 @@ static int compositor_test(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     return failures ? 1 : 0;
 }
 
+/* --replay DIR: draws mfws captured in WindowServer (mfws_capture.h, /private/tmp/mfws_cap) run again on the RX 580
+ * compositor kernels, compared with what V3D drew. The destination is the captured rectangle, coordinates moved to
+ * its origin; V3D's fixed-function blend (key bit 25) becomes the same blend in the shader. */
+typedef struct {
+    uint64_t key;
+    int dst;
+    __unsafe_unretained id<MTLComputePipelineState> pso; /* kept alive by replay's 'keep' */
+    char err[160];
+    unsigned draws, badDraws;
+    uint64_t px, badPx;
+    double worst, gpuMs;
+} RKind;
+
+static double replay_chan(int fmt, const uint8_t *p, int i) {
+    if (fmt == MFWS_FMT_RGBA16F) return ((const __fp16 *)p)[i];
+    if (fmt == MFWS_FMT_XR10) {
+        const uint32_t w = *(const uint32_t *)p;
+        return i == 3 ? 0 : ((w >> (20 - 10 * i)) & 0x3ff) / 1023.0;
+    }
+    static const int bgra[4] = {2, 1, 0, 3};
+    return p[fmt == MFWS_FMT_BGRA8 ? bgra[i] : i] / 255.0;
+}
+
+static int replay(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *dir) {
+    SEL sel = @selector(newPectinCompositorPipelineWithKey:format:error:);
+    if (![dev respondsToSelector:sel]) {
+        fprintf(stderr, "this PectinPolaris has no compositor kernels\n");
+        return 1;
+    }
+    NSArray<NSString *> *names = [[[NSFileManager defaultManager] contentsOfDirectoryAtPath:@(dir) error:nil]
+        sortedArrayUsingSelector:@selector(compare:)];
+    enum { kMaxKinds = 256 };
+    static RKind kinds[kMaxKinds];
+    NSMutableArray *keep = [NSMutableArray array];
+    int nk = 0;
+    unsigned files = 0, ran = 0, skipped = 0, failedDraws = 0;
+    uint64_t allPx = 0, allBad = 0;
+    for (NSString *name in names) {
+        if (![name hasPrefix:@"draw-"] || ![name hasSuffix:@".bin"]) continue;
+        NSData *file = [NSData dataWithContentsOfFile:[@(dir) stringByAppendingPathComponent:name]];
+        const uint8_t *b = file.bytes;
+        struct mfws_cap_head h;
+        if (file.length < sizeof h) continue;
+        memcpy(&h, b, sizeof h);
+        if (h.magic != MFWS_CAP_MAGIC || h.version != MFWS_CAP_VERSION) continue;
+        files++;
+        const int rw = h.rect[2] - h.rect[0], rh = h.rect[3] - h.rect[1];
+        const size_t rectBytes = (size_t)rw * rh * h.dst_bpp;
+        const size_t vertBytes = (size_t)h.ntri * 3 * MFWS_CAP_VERTEX_FLOATS * sizeof(float);
+        size_t off = sizeof h;
+        const uint8_t *params = b + off; off += h.param_bytes;
+        const float *verts = (const float *)(b + off); off += vertBytes;
+        const uint8_t *tex[2] = {NULL, NULL};
+        for (int t = 0; t < 2; t++)
+            if (h.tex[t].used) { tex[t] = b + off; off += h.tex[t].bytes; }
+        const uint8_t *before = b + off; off += rectBytes;
+        const uint8_t *after = b + off; off += rectBytes;
+        if (off > file.length || !h.ntri) { skipped++; continue; }
+        /* V3D blended in hardware: blend in the shader instead */
+        uint64_t key = h.key;
+        if (KEY_BLEND(key)) {
+            key &= ~((1ull << 25) | (15ull << 27));
+            key |= (uint64_t)(h.blend == MFWS_BLEND_SOVER ? SB_SOVER : SB_STATE) << 27;
+        }
+        RKind *k = NULL;
+        for (int i = 0; i < nk && !k; i++)
+            if (kinds[i].key == key && kinds[i].dst == h.dst_fmt) k = &kinds[i];
+        if (!k) {
+            if (nk == kMaxKinds) { skipped++; continue; }
+            k = &kinds[nk++];
+            k->key = key;
+            k->dst = h.dst_fmt;
+            NSError *err = nil;
+            id pso = ((id (*)(id, SEL, uint64_t, int, NSError **))objc_msgSend)(dev, sel, key, h.dst_fmt, &err);
+            if (pso) [keep addObject:pso];
+            k->pso = pso;
+            if (!k->pso) snprintf(k->err, sizeof k->err, "%s", err.localizedDescription.UTF8String);
+        }
+        k->draws++;
+        if (!k->pso) { skipped++; continue; }
+        /* the draw, in rectangle coordinates */
+        int sc[4] = {h.scissor[0] - h.rect[0], h.scissor[1] - h.rect[1], h.scissor[2] - h.rect[0], h.scissor[3] - h.rect[1]};
+        if (sc[0] < 0) sc[0] = 0;
+        if (sc[1] < 0) sc[1] = 0;
+        if (sc[2] > rw) sc[2] = rw;
+        if (sc[3] > rh) sc[3] = rh;
+        if (sc[2] <= sc[0] || sc[3] <= sc[1]) { skipped++; continue; }
+        const size_t recBytes = sizeof(struct mfwsp_header) + vertBytes;
+        id<MTLBuffer> rec = [dev newBufferWithLength:recBytes options:MTLResourceStorageModeShared];
+        struct mfwsp_header *hd = rec.contents;
+        float *v = (float *)(hd + 1);
+        memcpy(v, verts, vertBytes);
+        float bx0 = 1e30f, by0 = 1e30f, bx1 = -1e30f, by1 = -1e30f;
+        for (uint32_t i = 0; i < h.ntri * 3; i++) {
+            float *p = v + i * MFWS_CAP_VERTEX_FLOATS;
+            p[0] -= (float)h.rect[0];
+            p[1] -= (float)h.rect[1];
+            bx0 = fminf(bx0, p[0]); by0 = fminf(by0, p[1]); bx1 = fmaxf(bx1, p[0]); by1 = fmaxf(by1, p[1]);
+        }
+        int ox = (int)floorf(bx0), oy = (int)floorf(by0), ex = (int)ceilf(bx1) + 1, ey = (int)ceilf(by1) + 1;
+        if (ox < sc[0]) ox = sc[0];
+        if (oy < sc[1]) oy = sc[1];
+        if (ex > sc[2]) ex = sc[2];
+        if (ey > sc[3]) ey = sc[3];
+        *hd = (struct mfwsp_header){ox, oy, {sc[0], sc[1], sc[2], sc[3]}, (int32_t)h.ntri, rw * h.dst_bpp,
+                                    h.write_mask == 15 ? 0 : h.write_mask};
+        id<MTLBuffer> par = [dev newBufferWithLength:3 * 1024 options:MTLResourceStorageModeShared];
+        memset(par.contents, 0, 3 * 1024);
+        memcpy(par.contents, params, h.param_bytes < 3 * 1024 ? h.param_bytes : 3 * 1024);
+        id<MTLBuffer> tb[2];
+        for (int t = 0; t < 2; t++)
+            tb[t] = tex[t] ? [dev newBufferWithBytes:tex[t] length:h.tex[t].bytes options:MTLResourceStorageModeShared]
+                           : [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> dst = [dev newBufferWithBytes:before length:rectBytes options:MTLResourceStorageModeShared];
+        BOOL okRun = YES;
+        double ms = 0;
+        if (ex > ox && ey > oy) {
+            const NSUInteger gx = (NSUInteger)(ex - ox + MFWSP_TILE - 1) / MFWSP_TILE, gy = (NSUInteger)(ey - oy + MFWSP_TILE - 1) / MFWSP_TILE;
+            const double t0 = now_s();
+            id<MTLComputePipelineState> pso = k->pso;
+            id<MTLBuffer> tex0 = tb[0], tex1 = tb[1];
+            okRun = run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+                [e setComputePipelineState:pso];
+                [e setBuffer:rec offset:0 atIndex:MFWSP_SLOT_DRAW];
+                [e setBuffer:par offset:0 atIndex:MFWSP_SLOT_PARAMS];
+                [e setBuffer:tex0 offset:0 atIndex:MFWSP_SLOT_TEX0];
+                [e setBuffer:tex1 offset:0 atIndex:MFWSP_SLOT_TEX1];
+                [e setBuffer:dst offset:0 atIndex:MFWSP_SLOT_DST];
+                [e dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(MFWSP_LOCAL, 1, 1)];
+            });
+            ms = (now_s() - t0) * 1e3;
+        }
+        if (!okRun) { failedDraws++; continue; }
+        ran++;
+        k->gpuMs += ms;
+        const uint8_t *got = dst.contents;
+        uint64_t bad = 0;
+        int shown = 0;
+        const double tol = h.dst_fmt == MFWS_FMT_RGBA16F ? 4e-3 : h.dst_fmt == MFWS_FMT_XR10 ? 1.5 / 1023.0 : 1.5 / 255.0;
+        for (int y = 0; y < rh; y++)
+            for (int x = 0; x < rw; x++) {
+                const size_t o = ((size_t)y * rw + x) * h.dst_bpp;
+                double worstHere = 0;
+                for (int i = 0; i < 4; i++) {
+                    const double g = replay_chan(h.dst_fmt, got + o, i), w = replay_chan(h.dst_fmt, after + o, i);
+                    double d = fabs(g - w);
+                    if (h.dst_fmt == MFWS_FMT_RGBA16F) d /= fmax(1.0, fabs(w));
+                    if (d != d) d = 1e9;
+                    worstHere = fmax(worstHere, d);
+                }
+                k->worst = fmax(k->worst, worstHere);
+                if (worstHere > tol) {
+                    bad++;
+                    if (shown++ < 2 && k->badDraws < 2)
+                        printf("    %s (%d, %d): RX %.4f %.4f %.4f %.4f, V3D %.4f %.4f %.4f %.4f, before %.4f %.4f %.4f %.4f\n",
+                               name.UTF8String, x + h.rect[0], y + h.rect[1], replay_chan(h.dst_fmt, got + o, 0),
+                               replay_chan(h.dst_fmt, got + o, 1), replay_chan(h.dst_fmt, got + o, 2),
+                               replay_chan(h.dst_fmt, got + o, 3), replay_chan(h.dst_fmt, after + o, 0),
+                               replay_chan(h.dst_fmt, after + o, 1), replay_chan(h.dst_fmt, after + o, 2),
+                               replay_chan(h.dst_fmt, after + o, 3), replay_chan(h.dst_fmt, before + o, 0),
+                               replay_chan(h.dst_fmt, before + o, 1), replay_chan(h.dst_fmt, before + o, 2),
+                               replay_chan(h.dst_fmt, before + o, 3));
+                }
+            }
+        k->px += (uint64_t)rw * rh;
+        k->badPx += bad;
+        k->badDraws += bad != 0;
+        allPx += (uint64_t)rw * rh;
+        allBad += bad;
+    }
+    printf("\n===== Replay of captured WindowServer draws =====\n");
+    printf("%u files, %u run on the RX 580, %u skipped (kernel can't do them yet), %u failed to run\n", files, ran,
+           skipped, failedDraws);
+    printf("%-18s %-4s %6s %6s %10s %8s %8s %8s  %s\n", "key", "dst", "draws", "bad", "pixels", "bad px", "worst",
+           "ms/draw", "op in0 in1 fmt0 fmt1 sb tf");
+    for (int i = 0; i < nk; i++) {
+        const RKind *k = &kinds[i];
+        printf("0x%016llx %-4d %6u %6u %10llu %8llu %8.4f %8.2f  %u %u %u %u %u %u %u%s%s\n", (unsigned long long)k->key,
+               k->dst, k->draws, k->badDraws, (unsigned long long)k->px, (unsigned long long)k->badPx, k->worst,
+               k->draws && k->pso ? k->gpuMs / k->draws : 0.0, KEY_OP(k->key), KEY_IN(k->key, 0), KEY_IN(k->key, 1),
+               KEY_FMT(k->key, 0), KEY_FMT(k->key, 1), KEY_SB(k->key), KEY_TF(k->key), k->pso ? "" : "  NOT RUN: ",
+               k->pso ? "" : k->err);
+    }
+    printf("\nRESULT: %llu of %llu compared pixels differ beyond tolerance (%.3f%%)\n", (unsigned long long)allBad,
+           (unsigned long long)allPx, allPx ? 100.0 * allBad / allPx : 0.0);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     struct sigaction sa = {0};
@@ -928,6 +1117,8 @@ int main(int argc, char **argv) {
             if (!strcmp(argv[i], "--perf")) return perf(dev, q);
         for (int i = 1; i < argc; ++i)
             if (!strcmp(argv[i], "--compositor")) return compositor_test(dev, q);
+        for (int i = 1; i + 1 < argc; ++i)
+            if (!strcmp(argv[i], "--replay")) return replay(dev, q, argv[i + 1]);
         for (int i = 1; i + 1 < argc; ++i)
             if (!strcmp(argv[i], "--vram-find")) return vram_find(dev, q, argv[i + 1]);
 

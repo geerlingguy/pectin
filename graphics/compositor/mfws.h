@@ -197,7 +197,8 @@ struct mfws_surface {
    uint8_t no_post_sync;      /* 1 = WindowServer will not read on CPU next (skip post-sync) */
    uint64_t gen;              /* textures: content generation (changes on every CPU or GPU write; 0 = unknown).
                                * 2z22b: once a submit has cache-synced the BO at this generation, later jobs
-                               * treat it as GPU-clean until the generation changes */
+                               * treat it as GPU-clean until the generation changes */   const void *map;           /* the stand-in's CPU view of pixel (0, 0) (also with a handle): draw capture only */
+   const void *alpha_map;     /* the same for plane 1 */
 };
 
 /* Blend factors/operations use Metal's MTLBlendFactor / MTLBlendOperation values */

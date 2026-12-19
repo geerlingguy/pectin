@@ -10,9 +10,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/stat.h>
 
 #include "mfv3d.h"
 #include "mfv3d_iokit.h"
+#include "mfws_capture.h"
 
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
@@ -1252,6 +1254,57 @@ cover_locked(const struct mfws_draw *d, uint32_t ntri, bool opaque, int x0, int 
    mf_job_cover(&g_batch.job, touch, nt, full, nf);
 }
 
+/* ---- draw capture (mfws_capture.h) ---------------------------------------------- */
+static struct {
+   bool armed, have;          /* draw_locked records the draw it queues while armed */
+   uint64_t key;
+   struct stage_draw n;
+   uint32_t param_bytes;
+   uint8_t params[3 * PARAM_STRIDE];
+   int sc[4];
+   unsigned wm;
+   uint32_t ntri, verts_cap;
+   float *verts;
+   int left, stride, count;   /* draws still to write, every stride-th, draws seen */
+   uint32_t seq;
+   uint64_t check_us;
+} g_cap; /* under g_lock */
+
+static void
+cap_record_locked(uint64_t key, const struct stage_draw *n, const void *dp, uint32_t param_bytes, const struct mfws_draw *d,
+                  uint32_t ntri, int x0, int y0, int x1, int y1, unsigned wm)
+{
+   const uint32_t need = ntri * 3 * MFWS_CAP_VERTEX_FLOATS;
+   if (need > g_cap.verts_cap) {
+      float *v = realloc(g_cap.verts, need * sizeof(float));
+      if (!v)
+         return;
+      g_cap.verts = v;
+      g_cap.verts_cap = need;
+   }
+   g_cap.key = key;
+   g_cap.n = *n;
+   g_cap.param_bytes = param_bytes < sizeof(g_cap.params) ? param_bytes : (uint32_t)sizeof(g_cap.params);
+   memcpy(g_cap.params, dp, g_cap.param_bytes);
+   g_cap.sc[0] = x0; g_cap.sc[1] = y0; g_cap.sc[2] = x1; g_cap.sc[3] = y1;
+   g_cap.wm = wm;
+   g_cap.ntri = 0;
+   for (uint32_t t = 0; t < ntri; t++) {
+      const uint32_t i0 = d->strip ? t : t * 3;
+      const uint32_t idx[3] = { i0, i0 + 1, i0 + 2 };
+      if (d->vok && (!d->vok[idx[0]] || !d->vok[idx[1]] || !d->vok[idx[2]]))
+         continue;
+      for (int k = 0; k < 3; k++) {
+         const struct mfws_vertex *v = &d->verts[idx[k]];
+         float *o = g_cap.verts + (g_cap.ntri * 3 + k) * MFWS_CAP_VERTEX_FLOATS;
+         o[0] = v->x; o[1] = v->y; o[2] = v->u0; o[3] = v->v0; o[4] = v->u1; o[5] = v->v1;
+         o[6] = v->r; o[7] = v->g; o[8] = v->b; o[9] = v->a;
+      }
+      g_cap.ntri++;
+   }
+   g_cap.have = true;
+}
+
 static int
 draw_locked(const struct mfws_draw *d)
 {
@@ -1681,6 +1734,9 @@ draw_locked(const struct mfws_draw *d)
    if (n.op == MFWS_OP_COPY_CLAMP || n.op == MFWS_OP_CS_BLUR || n.op == MFWS_OP_HDR_BACKDROP_QUARTER)
       memcpy(dp->copy_rc, d->copy_rc, sizeof(dp->copy_rc));
 
+   if (g_cap.armed)
+      cap_record_locked(key | cp_key | (uint64_t)((f16 && d->unbounded) ? 1u : 0u) << 44 | (uint64_t)tiled << 46, &n, dp,
+                        param_need, d, ntri, x0, y0, x1, y1, wm);
    struct mf_draw md;
    memset(&md, 0, sizeof(md));
    struct mf_surface uif;
@@ -1952,6 +2008,171 @@ void mfws_census_air(uint64_t px)
    pthread_mutex_unlock(&g_census_lock);
 }
 
+static bool
+cap_poll_locked(void)
+{
+   const uint64_t now = now_us();
+   if (g_cap.left <= 0 && (now - g_cap.check_us > 500000u || !g_cap.check_us)) {
+      g_cap.check_us = now;
+      FILE *f = fopen("/private/tmp/pectin_ws_capture", "r");
+      if (f) {
+         int count = 0, stride = 1;
+         const int got = fscanf(f, "%d %d", &count, &stride);
+         fclose(f);
+         if (got >= 1 && count > 0) {
+            g_cap.left = count;
+            g_cap.stride = stride > 0 ? stride : 1;
+            g_cap.count = 0;
+            mkdir("/private/tmp/mfws_cap", 0777);
+            chmod("/private/tmp/mfws_cap", 0777);
+            logf_("mfws: capturing %d draws (every %d) to /private/tmp/mfws_cap", count, g_cap.stride);
+         } else {
+            rename("/private/tmp/pectin_ws_capture", "/private/tmp/pectin_ws_capture.done");
+         }
+      }
+   }
+   return g_cap.left > 0;
+}
+
+static void
+cap_sync_locked(uint32_t handle)
+{
+   if (!handle || g_dev.ops != &mf_iokit_ops)
+      return;
+   struct mf_bo b;
+   memset(&b, 0, sizeof(b));
+   b.handle = handle;
+   mf_iokit_cache_sync((struct mf_iokit *)g_dev.backend, &b);
+}
+
+static bool
+cap_rect(const struct mfws_draw *d, int r[4])
+{
+   r[0] = d->clip_x0 < 0 ? 0 : d->clip_x0;
+   r[1] = d->clip_y0 < 0 ? 0 : d->clip_y0;
+   r[2] = d->clip_x1 > (int)d->dst.width ? (int)d->dst.width : d->clip_x1;
+   r[3] = d->clip_y1 > (int)d->dst.height ? (int)d->dst.height : d->clip_y1;
+   return r[2] > r[0] && r[3] > r[1];
+}
+
+static uint8_t *
+cap_copy_rect(const struct mfws_draw *d, const int r[4], uint32_t bpp)
+{
+   const size_t row = (size_t)(r[2] - r[0]) * bpp;
+   uint8_t *out = malloc(row * (size_t)(r[3] - r[1]));
+   if (!out)
+      return NULL;
+   for (int y = r[1]; y < r[3]; y++)
+      memcpy(out + (size_t)(y - r[1]) * row, (const uint8_t *)d->dst.map + (size_t)y * d->dst.pitch + (size_t)r[0] * bpp,
+             row);
+   return out;
+}
+
+/* V3D idle, nothing held back, and the CPU's view of the destination and textures current */
+static void
+cap_settle_locked(const struct mfws_draw *d)
+{
+   flush_locked();
+   if (g_pclear.active)
+      pclear_submit_locked();
+   wait_all_locked();
+   cap_sync_locked(d->dst.handle);
+   for (int t = 0; t < 2; t++)
+      cap_sync_locked(d->tex[t].handle);
+}
+
+/* One draw, captured: settled before it, then the draw alone, settled again. */
+static int
+cap_draw_locked(const struct mfws_draw *d)
+{
+   const int fmt = d->dst.fmt;
+   const uint32_t bpp = fmt == MFWS_FMT_RGBA16F ? 8u : 4u;
+   int r[4];
+   if (!d->dst.map || (fmt != MFWS_FMT_BGRA8 && fmt != MFWS_FMT_RGBA8 && fmt != MFWS_FMT_XR10 && fmt != MFWS_FMT_RGBA16F) ||
+       !cap_rect(d, r) || (uint64_t)(r[2] - r[0]) * (uint64_t)(r[3] - r[1]) * bpp > (16u << 20))
+      return draw_locked(d);
+   cap_settle_locked(d);
+   if (g_dead)
+      return 0;
+   uint8_t *before = cap_copy_rect(d, r, bpp);
+   g_cap.armed = true;
+   g_cap.have = false;
+   const int ret = draw_locked(d);
+   g_cap.armed = false;
+   if (!ret || !g_cap.have || !before || g_dead) {
+      free(before);
+      return ret;
+   }
+   cap_settle_locked(d);
+   uint8_t *after = cap_copy_rect(d, r, bpp);
+   struct mfws_cap_head h;
+   memset(&h, 0, sizeof(h));
+   uint8_t *tex[2] = { NULL, NULL };
+   struct draw_params *dp = (struct draw_params *)g_cap.params;
+   bool ok = after != NULL;
+   for (int t = 0; t < 2 && ok; t++) {
+      if (!g_cap.n.used[t])
+         continue;
+      struct mfws_surface ts = d->tex[t];
+      ts.cpu = ts.map;
+      ts.alpha_cpu = ts.alpha_map;
+      uint32_t pitch = 0, aoff = 0, apitch = 0;
+      const uint64_t need = ts.cpu ? upload_bytes_need(&ts, g_cap.n.fmt[t], &pitch, &aoff, &apitch) : 0;
+      if (!need || need > (32u << 20) || !(tex[t] = malloc(need))) {
+         ok = false;
+         break;
+      }
+      copy_surface_planes(tex[t], &ts, g_cap.n.fmt[t], pitch, aoff, apitch);
+      dp->tex[t].pitch = (int32_t)pitch;
+      dp->alpha_off[t] = (int32_t)aoff;
+      dp->alpha_pitch[t] = (int32_t)apitch;
+      h.tex[t] = (struct mfws_cap_tex){ 1, g_cap.n.fmt[t], (int32_t)ts.width, (int32_t)ts.height, (int32_t)pitch,
+                                        (uint32_t)need, aoff, apitch };
+   }
+   if (ok) {
+      h.magic = MFWS_CAP_MAGIC;
+      h.version = MFWS_CAP_VERSION;
+      h.key = g_cap.key;
+      h.op = g_cap.n.op;
+      h.blend = d->blend;
+      h.write_mask = (int32_t)g_cap.wm;
+      h.dst_fmt = fmt;
+      h.dst_width = (int32_t)d->dst.width;
+      h.dst_height = (int32_t)d->dst.height;
+      h.dst_bpp = (int32_t)bpp;
+      memcpy(h.rect, r, sizeof(h.rect));
+      memcpy(h.scissor, g_cap.sc, sizeof(h.scissor));
+      h.ntri = g_cap.ntri;
+      h.param_bytes = g_cap.param_bytes;
+      h.seq = g_cap.seq;
+      char path[64];
+      snprintf(path, sizeof(path), "/private/tmp/mfws_cap/draw-%05u.bin", g_cap.seq++);
+      FILE *f = fopen(path, "wb");
+      const size_t rect_bytes = (size_t)(r[2] - r[0]) * (size_t)(r[3] - r[1]) * bpp;
+      if (f) {
+         fchmod(fileno(f), 0644);
+         fwrite(&h, sizeof(h), 1, f);
+         fwrite(g_cap.params, 1, g_cap.param_bytes, f);
+         fwrite(g_cap.verts, sizeof(float), (size_t)g_cap.ntri * 3 * MFWS_CAP_VERTEX_FLOATS, f);
+         for (int t = 0; t < 2; t++)
+            if (tex[t])
+               fwrite(tex[t], 1, h.tex[t].bytes, f);
+         fwrite(before, 1, rect_bytes, f);
+         fwrite(after, 1, rect_bytes, f);
+         fclose(f);
+      }
+      if (--g_cap.left <= 0) {
+         rename("/private/tmp/pectin_ws_capture", "/private/tmp/pectin_ws_capture.done");
+         logf_("mfws: capture done (%u files)", g_cap.seq);
+      }
+   }
+   free(tex[0]);
+   free(tex[1]);
+   free(before);
+   free(after);
+   return ret;
+}
+
 int
 mfws_draw(uint32_t conn, const struct mfws_draw *d)
 {
@@ -1961,7 +2182,7 @@ mfws_draw(uint32_t conn, const struct mfws_draw *d)
    pthread_mutex_lock(&g_lock);
    int r = 0;
    if (init_locked(conn))
-      r = draw_locked(d);
+      r = cap_poll_locked() && (g_cap.count++ % g_cap.stride) == 0 ? cap_draw_locked(d) : draw_locked(d);
    if (!r) {
       g_stats.declined++;
       flush_locked();

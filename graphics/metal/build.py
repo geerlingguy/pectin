@@ -254,7 +254,8 @@ size_t strlen(const char *s);
     link_libs = [str(TBD / name) for name in TBDS]
     lib_mtime = MFWS_LIBS[0].stat().st_mtime
     mfws_srcs = [GRAPHICS / "compositor" / "mfws.h", GRAPHICS / "compositor" / "mfws.c",
-                 GRAPHICS / "compositor" / "mfws_shaders.inc"]
+                 GRAPHICS / "compositor" / "mfws_shaders.inc",
+                 GRAPHICS / "compositor" / "mfws_key.h", GRAPHICS / "compositor" / "mfws_capture.h"]
     stale = [p for p in mfws_srcs if p.exists() and p.stat().st_mtime > lib_mtime]
     if stale:
         raise RuntimeError(
