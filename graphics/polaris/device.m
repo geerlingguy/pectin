@@ -1737,11 +1737,20 @@ static int record_dispatch(const PolarisOp *op) {
     static int logLeft = -1;
     static const char *prevName;
     if (logLeft < 0) logLeft = getenv("PECTIN_POLARIS_CONCURRENT_LOG") ? atoi(getenv("PECTIN_POLARIS_CONCURRENT_LOG")) : 0;
+    static char prevSlots[256];
+    char slots[256];
+    int sl = 0;
+    slots[0] = 0;
+    for (uint32_t s = 0; s < 6 && sl < 200; ++s)
+        sl += snprintf(slots + sl, sizeof slots - sl, " %u:%llx", s, (unsigned long long)table[s].addr);
     if (overlap && logLeft > 0) {
         logLeft--;
-        fprintf(stderr, "[PectinPolaris] overlap %s -> %s\n", prevName ? prevName : "?", d->pso->_name);
+        fprintf(stderr, "[PectinPolaris] overlap %s [%s] -> %s [%s] groups %ux%ux%u local %ux%ux%u\n", prevName ? prevName : "?",
+                prevSlots, d->pso->_name, slots, d->groups[0], d->groups[1], d->groups[2], d->variant->h.local[0],
+                d->variant->h.local[1], d->variant->h.local[2]);
     }
     prevName = d->pso->_name;
+    memcpy(prevSlots, slots, sizeof slots);
     gDispatchConcurrent = overlap;
     ((struct PolarisDispatch *)d)->tableMc = batch_dispatch(d->variant->codeOffset, &d->variant->h, table, d->groups, partial);
     gDispatchConcurrent = 0;
