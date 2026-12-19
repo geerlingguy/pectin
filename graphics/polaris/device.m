@@ -2650,12 +2650,13 @@ POLARIS_FORWARDING("MTLCompiler")
 @implementation PectinPolarisDevice
 - (instancetype)initWithAcceleratorPort:(io_service_t)port { return [self initWithAcceleratorPort:port options:0]; }
 - (instancetype)initWithAcceleratorPort:(io_service_t)port options:(uint64_t)opts {
-    (void)opts;
     /* Not before [super init]: -[_MTLDevice dealloc] expects its ivars set up. */
     self = [super init];
     if (!self) return nil;
-    /* WindowServer composites with PectinMetal; it gets no device here. */
-    if (!strcmp(getprogname(), "WindowServer") || !polaris_open(port)) {
+    /* WindowServer composites with PectinMetal; it gets no device here, except the one PectinMetal's
+     * RX 580 compositing hook asks for by name (graphics/metal/polaris_rx.inc, RX_DEVICE_OPTS). */
+    const BOOL compositor = opts == 0x5043525843ull; /* "PCRXC" */
+    if ((!strcmp(getprogname(), "WindowServer") && !compositor) || !polaris_open(port)) {
         [self release];
         return nil;
     }

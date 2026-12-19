@@ -12,6 +12,9 @@ extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *pool);
 extern int mfws_rx_logf(const char *fmt, ...);
 
+/* PectinPolarisDevice refuses WindowServer unless asked with these options (graphics/polaris/device.m) */
+#define RX_DEVICE_OPTS 0x5043525843ull
+
 enum { RX_MFWSP_FMT_V3D = 0x100, RX_REC_BYTES = 4 << 20, RX_PARAM_BYTES = 16 << 10, RX_SLOTS = 512 };
 
 static struct {
@@ -32,8 +35,9 @@ static void *rx_open(void *arg) {
     const mach_port_t svc = m ? IOServiceGetMatchingService(0u, m) : 0u;
     id dev = nil;
     if (cls && svc)
-        dev = ((id (*)(id, SEL, mach_port_t))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(cls, @selector(alloc)),
-                                                            @selector(initWithAcceleratorPort:), svc);
+        dev = ((id (*)(id, SEL, mach_port_t, uint64_t))objc_msgSend)(
+            ((id (*)(id, SEL))objc_msgSend)(cls, @selector(alloc)), @selector(initWithAcceleratorPort:options:), svc,
+            RX_DEVICE_OPTS);
     id q = dev ? ((id (*)(id, SEL))objc_msgSend)(dev, @selector(newCommandQueue)) : nil;
     id rec = dev ? ((id (*)(id, SEL, NSUInteger, NSUInteger))objc_msgSend)(dev, @selector(newBufferWithLength:options:),
                                                                             RX_REC_BYTES, 0) : nil;
