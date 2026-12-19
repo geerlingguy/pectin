@@ -341,7 +341,7 @@ v3d_load(nir_builder *b, int slot, nir_def *off, unsigned ncomp, unsigned align)
 static bool
 lower_v3d_instr(nir_builder *b, nir_instr *instr, void *data)
 {
-   (void)data;
+   const unsigned slots = *(const unsigned *)data; /* bit per binding slot */
    if (instr->type != nir_instr_type_intrinsic)
       return false;
    nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
@@ -352,7 +352,7 @@ lower_v3d_instr(nir_builder *b, nir_instr *instr, void *data)
    if (!nir_src_is_const(*idx))
       return false;
    const int slot = (int)nir_src_as_uint(*idx);
-   if (slot != MFWSP_SLOT_TEX0 && slot != MFWSP_SLOT_TEX1 && slot != MFWSP_SLOT_DST)
+   if (!(slots & 1u << slot))
       return false;
    b->cursor = nir_before_instr(instr);
    nir_def *off = in->src[st ? 2 : 1].ssa;
@@ -379,6 +379,41 @@ lower_v3d_instr(nir_builder *b, nir_instr *instr, void *data)
    }
    nir_def_replace(&in->def, r);
    return true;
+}
+
+/* MFWSP_KEY_COPY_IN / _OUT (mfws_polaris.h): one 16-byte chunk per thread between a V3D surface and its
+ * VRAM copy in slot 4. */
+static nir_shader *
+build_copy(bool in)
+{
+   nir_builder bld = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, paco_nir_options(),
+                                                    in ? "mfwsp_copy_in" : "mfwsp_copy_out");
+   nir_builder *b = &bld;
+   nir_def *o = hdr(b, 2, 0);    /* first byte of each row, first row */
+   nir_def *n = hdr(b, 2, 8);    /* bytes per row, rows */
+   nir_def *p = hdr(b, 2, 28);   /* VRAM pitch, V3D pitch */
+   nir_def *wg = nir_load_workgroup_id(b);
+   nir_def *c = nir_iadd(b, nir_imul_imm(b, nir_channel(b, wg, 0), MFWSP_LOCAL),
+                         nir_channel(b, nir_load_local_invocation_id(b), 0));
+   nir_def *x = nir_iadd(b, nir_channel(b, o, 0), nir_ishl_imm(b, c, 4));
+   nir_def *y = nir_iadd(b, nir_channel(b, o, 1), nir_channel(b, wg, 1));
+   nir_push_if(b, nir_iand(b, nir_ult(b, nir_ishl_imm(b, c, 4), nir_channel(b, n, 0)),
+                           nir_ult(b, nir_channel(b, wg, 1), nir_channel(b, n, 1))));
+   {
+      nir_def *vram = nir_iadd(b, nir_imul(b, y, nir_channel(b, p, 0)), x);
+      nir_def *ok, *addr = v3d_addr(b, MFWSP_SLOT_DST, nir_iadd(b, nir_imul(b, y, nir_channel(b, p, 1)), x), 16, &ok);
+      nir_push_if(b, ok);
+      if (in) {
+         nir_def *v = nir_load_global(b, 4, 32, addr, .align_mul = 16);
+         nir_store_ssbo(b, v, nir_imm_int(b, MFWSP_SLOT_DST), vram, .align_mul = 16, .write_mask = 0xf);
+      } else {
+         nir_def *v = nir_load_ssbo(b, 4, 32, nir_imm_int(b, MFWSP_SLOT_DST), vram, .align_mul = 16);
+         nir_store_global(b, v, addr, .align_mul = 16, .write_mask = 0xf);
+      }
+      nir_pop_if(b, NULL);
+   }
+   nir_pop_if(b, NULL);
+   return b->shader;
 }
 
 /* MFWSP_KEY_V3D_PROBE: thread i copies 16 bytes at V3D virtual address va + 16 i to dst + 16 i, finding
@@ -432,8 +467,26 @@ mfwsp_compile(uint64_t key, int dst_fmt, bool print_nir, bool disasm, struct pac
       return paco_compile_nir(build_v3d_probe(), local, 1u << MFWSP_SLOT_DRAW | 1u << MFWSP_SLOT_DST, print_nir,
                               disasm, out, err, errlen);
    }
-   const bool v3d = (dst_fmt & MFWSP_FMT_V3D) != 0;
-   dst_fmt &= ~MFWSP_FMT_V3D;
+   if (key == MFWSP_KEY_COPY_IN || key == MFWSP_KEY_COPY_OUT) {
+      if (!paco_nir_options()) {
+         snprintf(err, errlen, "Mesa has no Polaris device description");
+         return false;
+      }
+      static const unsigned local[3] = { MFWSP_LOCAL, 1, 1 };
+      return paco_compile_nir(build_copy(key == MFWSP_KEY_COPY_IN), local, 1u << MFWSP_SLOT_DRAW | 1u << MFWSP_SLOT_DST,
+                              print_nir, disasm, out, err, errlen);
+   }
+   unsigned slots = 0;
+   if (dst_fmt & MFWSP_FMT_V3D)
+      slots = 1u << MFWSP_SLOT_TEX0 | 1u << MFWSP_SLOT_TEX1 | 1u << MFWSP_SLOT_DST;
+   if (dst_fmt & MFWSP_FMT_V3D_TEX0)
+      slots |= 1u << MFWSP_SLOT_TEX0;
+   if (dst_fmt & MFWSP_FMT_V3D_TEX1)
+      slots |= 1u << MFWSP_SLOT_TEX1;
+   if (dst_fmt & MFWSP_FMT_V3D_DST)
+      slots |= 1u << MFWSP_SLOT_DST;
+   const bool v3d = slots != 0;
+   dst_fmt &= ~MFWSP_FMT_FLAGS;
    if (!supported(key, dst_fmt, err, errlen))
       return false;
    if (!paco_nir_options()) {
@@ -442,14 +495,13 @@ mfwsp_compile(uint64_t key, int dst_fmt, bool print_nir, bool disasm, struct pac
    }
    nir_shader *s = build_cs(key, dst_fmt);
    if (v3d) {
-      nir_shader_instructions_pass(s, lower_v3d_instr, nir_metadata_none, NULL);
-      s->info.name = ralloc_asprintf(s, "%s_v3d", s->info.name);
+      nir_shader_instructions_pass(s, lower_v3d_instr, nir_metadata_none, &slots);
+      s->info.name = ralloc_asprintf(s, "%s_v3d%x", s->info.name, slots);
    }
    nir_validate_shader(s, "mfws_polaris");
    static const unsigned local[3] = { MFWSP_LOCAL, 1, 1 };
-   const uint32_t used = v3d ? 1u << MFWSP_SLOT_DRAW | 1u << MFWSP_SLOT_PARAMS
-                             : 1u << MFWSP_SLOT_DRAW | 1u << MFWSP_SLOT_PARAMS | 1u << MFWSP_SLOT_TEX0 |
-                                  1u << MFWSP_SLOT_TEX1 | 1u << MFWSP_SLOT_DST;
+   const uint32_t used = (1u << MFWSP_SLOT_DRAW | 1u << MFWSP_SLOT_PARAMS | 1u << MFWSP_SLOT_TEX0 |
+                          1u << MFWSP_SLOT_TEX1 | 1u << MFWSP_SLOT_DST) & ~slots;
    return paco_compile_nir(s, local, used, print_nir, disasm, out, err, errlen);
 }
 

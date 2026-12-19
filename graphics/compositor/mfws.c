@@ -1310,9 +1310,10 @@ cap_record_locked(uint64_t key, const struct stage_draw *n, const void *dp, uint
 static void cap_sync_locked(uint32_t handle);
 static int (*g_rx_fn)(const struct mfws_rx_draw *);
 static struct {
-   bool on;
+   bool on, any; /* any: the RX 580 may hold VRAM copies (or pending work) */
+   bool bypass;  /* draw_locked again on the V3D after the RX 580 refused a draw it had accepted */
    uint64_t check_us, last_log_us;
-   uint64_t draws, declined, failed, us, drain_us, px;
+   uint64_t draws, declined, failed, us, drain_us, px, syncs, sync_us;
    float *rec;
    uint32_t rec_cap; /* floats */
 } g_rx; /* under g_lock */
@@ -1340,6 +1341,22 @@ mfws_set_rx(int (*fn)(const struct mfws_rx_draw *))
    pthread_mutex_unlock(&g_lock);
 }
 
+/* Before anything but the RX 580 touches these surfaces (all if n == 0): its VRAM copies go back to Pi
+ * RAM, its queue drains, and with drop the copies are forgotten. */
+static void
+rx_sync_locked(const uint32_t *handles, unsigned n, bool drop)
+{
+   if (!g_rx.any || !g_rx_fn)
+      return;
+   struct mfws_rx_draw r = { .op = MFWS_RX_SYNC, .handles = handles, .nhandles = n, .drop = drop };
+   const uint64_t t0 = now_us();
+   g_rx_fn(&r);
+   g_rx.sync_us += now_us() - t0;
+   g_rx.syncs++;
+   if (!n && drop)
+      g_rx.any = false;
+}
+
 static bool
 rx_poll_locked(void)
 {
@@ -1351,47 +1368,52 @@ rx_poll_locked(void)
       if (on != g_rx.on)
          logf_("mfws: RX 580 compositing %s", on ? "on" : "off");
       g_rx.on = on;
+      if (!on)
+         rx_sync_locked(NULL, 0, true);
    }
    if (g_rx.on && now - g_rx.last_log_us > 5000000u) {
       if (g_rx.last_log_us)
-         logf_("rx: %llu draws (%llu Mpx) on the RX 580, %llu declined, %llu failed, %.1f ms run + %.1f ms V3D drain",
+         logf_("rx: %llu draws (%llu Mpx) on the RX 580, %llu declined, %llu failed, %.1f ms queue + %.1f ms V3D drain, "
+               "%llu syncs %.1f ms",
                (unsigned long long)g_rx.draws, (unsigned long long)(g_rx.px >> 20), (unsigned long long)g_rx.declined,
-               (unsigned long long)g_rx.failed, g_rx.us / 1e3, g_rx.drain_us / 1e3);
+               (unsigned long long)g_rx.failed, g_rx.us / 1e3, g_rx.drain_us / 1e3, (unsigned long long)g_rx.syncs,
+               g_rx.sync_us / 1e3);
       g_rx.last_log_us = now;
    }
    return g_rx.on;
 }
 
-/* The draw on the RX 580, in place; false = the V3D draws it (nothing was written). */
-static bool
+/* The draw on the RX 580: 1 done, 0 not taken (nothing drained), -1 refused after the V3D was drained
+ * (the caller starts the draw over on the V3D). */
+static int
 rx_draw_locked(uint64_t key, const struct mfws_draw *d, const struct stage_draw *n, const void *dp,
                uint32_t param_bytes, struct mf_bo *const tb[2], const uint32_t tb_off[2], const bool foreign[2],
                uint32_t ntri, int x0, int y0, int x1, int y1, unsigned wm)
 {
    const int fmt = d->dst.fmt;
    if (fmt != MFWS_FMT_BGRA8 && fmt != MFWS_FMT_RGBA8 && fmt != MFWS_FMT_XR10 && fmt != MFWS_FMT_RGBA16F)
-      return false;
+      return 0;
    const uint32_t bpp = fmt == MFWS_FMT_RGBA16F ? 8u : 4u;
    if (!d->dst.handle || !d->dst.va || (uint64_t)d->dst.pitch * d->dst.height > d->dst.len - (uint64_t)d->dst.bo_offset)
-      return false;
+      return 0;
    for (int t = 0; t < 2; t++)
       if (n->used[t] && (!foreign[t] || !tb[t] || !tb[t]->offset))
-         return false; /* CPU-only textures are staged for the V3D: leave those draws to it */
+         return 0; /* CPU-only textures are staged for the V3D: leave those draws to it */
    /* the V3D's fixed-function blend: in the shader instead */
    if (KEY_BLEND(key)) {
       key &= ~((1ull << 25) | (15ull << 27));
       key |= (uint64_t)(d->blend == MFWS_BLEND_SOVER ? SB_SOVER : SB_STATE) << 27;
    }
-   struct mfws_rx_draw r = { .key = key, .dst_fmt = fmt, .check_only = 1 };
+   struct mfws_rx_draw r = { .op = MFWS_RX_CHECK, .key = key, .dst_fmt = fmt };
    if (!g_rx_fn(&r)) {
       g_rx.declined++;
-      return false;
+      return 0;
    }
    const uint32_t need = 16 + ntri * 3 * 10;
    if (need > g_rx.rec_cap) {
       float *v = realloc(g_rx.rec, need * sizeof(float));
       if (!v)
-         return false;
+         return 0;
       g_rx.rec = v;
       g_rx.rec_cap = need;
    }
@@ -1423,7 +1445,7 @@ rx_draw_locked(uint64_t key, const struct mfws_draw *d, const struct stage_draw 
    if (ex > x1) ex = x1;
    if (ey > y1) ey = y1;
    if (!nt || ex <= ox || ey <= oy)
-      return true; /* nothing to draw */
+      return 1; /* nothing to draw */
    memset(h, 0, sizeof(*h));
    h->ox = ox; h->oy = oy;
    h->clip[0] = x0; h->clip[1] = y0; h->clip[2] = x1; h->clip[3] = y1;
@@ -1438,7 +1460,11 @@ rx_draw_locked(uint64_t key, const struct mfws_draw *d, const struct stage_draw 
    h->va[2] = d->dst.va + d->dst.bo_offset;
    h->size[2] = d->dst.pitch * d->dst.height;
    (void)bpp;
-   r.check_only = 0;
+   r.op = MFWS_RX_DRAW;
+   for (int t = 0; t < 2; t++)
+      r.handle[t] = n->used[t] ? tb[t]->handle : 0;
+   r.handle[2] = d->dst.handle;
+   r.dst_rows = d->dst.height;
    r.rec = h;
    r.rec_bytes = (16 + nt * 3 * 10) * sizeof(float);
    r.params = dp;
@@ -1452,24 +1478,23 @@ rx_draw_locked(uint64_t key, const struct mfws_draw *d, const struct stage_draw 
       pclear_submit_locked();
    wait_all_locked();
    if (g_dead)
-      return false;
+      return -1;
    for (int t = 0; t < 2; t++)
       if (n->used[t])
-         cap_sync_locked(tb[t]->handle);
-   cap_sync_locked(d->dst.handle);
+         cap_sync_locked(tb[t]->handle); /* read in place unless the RX 580 has its own copy */
    const uint64_t t1 = now_us();
    const bool ok = g_rx_fn(&r) != 0;
    const uint64_t t2 = now_us();
-   cap_sync_locked(d->dst.handle); /* drop CPU cache lines the RX 580 wrote behind */
    g_rx.drain_us += t1 - t0;
    g_rx.us += t2 - t1;
+   g_rx.any = true;
    if (!ok) {
       g_rx.failed++;
-      return false;
+      return -1;
    }
    g_rx.draws++;
    g_rx.px += (uint64_t)(ex - ox) * (uint64_t)(ey - oy);
-   return true;
+   return 1;
 }
 
 static int
@@ -1901,11 +1926,24 @@ draw_locked(const struct mfws_draw *d)
    if (n.op == MFWS_OP_COPY_CLAMP || n.op == MFWS_OP_CS_BLUR || n.op == MFWS_OP_HDR_BACKDROP_QUARTER)
       memcpy(dp->copy_rc, d->copy_rc, sizeof(dp->copy_rc));
 
-   if (!g_cap.armed && !tiled && !cp_key && rx_poll_locked()) {
+   if (!g_cap.armed && !tiled && !cp_key && !g_rx.bypass && rx_poll_locked()) {
       const bool foreign[2] = { !use_big[0] && !staged[0], !use_big[1] && !staged[1] };
-      if (rx_draw_locked(key | (uint64_t)((f16 && d->unbounded) ? 1u : 0u) << 44, d, &n, dp, param_need, tb, tb_off,
-                         foreign, ntri, x0, y0, x1, y1, wm))
+      const int rx = rx_draw_locked(key | (uint64_t)((f16 && d->unbounded) ? 1u : 0u) << 44, d, &n, dp, param_need, tb,
+                                    tb_off, foreign, ntri, x0, y0, x1, y1, wm);
+      if (rx > 0)
          return 1;
+      if (rx < 0) { /* the batch was flushed: start over, on the V3D */
+         g_rx.bypass = true;
+         const int ret = draw_locked(d);
+         g_rx.bypass = false;
+         return ret;
+      }
+   }
+   if (g_rx.any) { /* the V3D reads these and writes the destination: the RX 580's copies go back first */
+      const uint32_t th[2] = { n.used[0] ? d->tex[0].handle : 0, n.used[1] ? d->tex[1].handle : 0 };
+      if (th[0] || th[1])
+         rx_sync_locked(th, 2, false);
+      rx_sync_locked(&d->dst.handle, 1, true);
    }
    if (g_cap.armed)
       cap_record_locked(key | cp_key | (uint64_t)((f16 && d->unbounded) ? 1u : 0u) << 44 | (uint64_t)tiled << 46, &n, dp,
@@ -2488,6 +2526,7 @@ mfws_clear(uint32_t conn, const struct mfws_surface *dst, const float rgba[4])
        (uint64_t)dst->bo_offset + (uint64_t)dst->pitch * dst->height <= dst->len) {
       pthread_mutex_lock(&g_lock);
       if (init_locked(conn)) {
+         rx_sync_locked(&dst->handle, 1, true); /* the V3D clears it: the RX 580's copy is out of date */
          if (g_batch.active && (!same_surface(&g_batch.dst, dst) || g_batch.draws > 0))
             submit_batch_locked(false);
          if (!g_dead && !g_batch.active && begin_locked(dst, MF_LOAD_CLEAR, c)) {
@@ -2603,6 +2642,7 @@ mfws_flush(void)
    const uint64_t t0 = mf_perf_now_ns();
    pthread_mutex_lock(&g_lock);
    const bool had_work = flush_locked();
+   rx_sync_locked(NULL, 0, true); /* the caller may touch any surface */
    pthread_mutex_unlock(&g_lock);
    mf_perf_record_flush((uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0)),
                         mf_perf_now_ns() - t0, had_work);
@@ -2633,6 +2673,7 @@ mfws_flush_for(const uint32_t *handles, unsigned n)
    for (int k = 0; k < NSUB; k++)
       had_work = had_work || g_slots[k].pending;
    wait_all_locked();
+   rx_sync_locked(handles, n, true);
    pthread_mutex_unlock(&g_lock);
    mf_perf_record_flush((uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0)),
                         mf_perf_now_ns() - t0, had_work);

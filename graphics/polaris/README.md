@@ -84,8 +84,11 @@ threadgroup count times the threadgroup size, also for `dispatchThreads:`.
   `graphics/compositor/mfws_capture.h`) for `polaris-metal-test --replay` and
   `--replay-v3d`. In WindowServer, touching `/private/tmp/pectin_ws_rx` sends
   draws whose textures are all GPU surfaces to the RX 580
-  (`graphics/metal/polaris_rx.inc`); it drains the V3D before each one and
-  waits for the card, so it is a correctness step, not yet a speed-up.
+  (`graphics/metal/polaris_rx.inc`). The card keeps VRAM copies of the
+  surfaces it draws into (uploaded once, changed rows written back to Pi RAM
+  only before the V3D, the CPU or the display uses them) and reads other
+  textures in place; draws are queued without waiting. Its log lines are
+  `rx:` and `rx vram:` in `/private/tmp/mfws.log`.
 
 ## Build and run
 

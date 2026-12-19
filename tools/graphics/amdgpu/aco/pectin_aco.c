@@ -135,8 +135,9 @@ compile_mfws(bool print_nir, bool disasm)
                                      cases[i].fmt1, cases[i].lin1, cases[i].blend, cases[i].tf, cases[i].dst);
       char err[512] = "", name[48];
       struct paco_kernel k;
-      snprintf(name, sizeof name, "%s (v3d)", cases[i].name);
-      if (!mfwsp_compile(key, cases[i].dst | MFWSP_FMT_V3D, print_nir, disasm, &k, err, sizeof(err))) {
+      snprintf(name, sizeof name, "%s (v3d%s)", cases[i].name, (i / 4) & 1 ? " tex" : "");
+      const int fl = (i / 4) & 1 ? MFWSP_FMT_V3D_TEX0 | MFWSP_FMT_V3D_TEX1 : MFWSP_FMT_V3D; /* VRAM dst */
+      if (!mfwsp_compile(key, cases[i].dst | fl, print_nir, disasm, &k, err, sizeof(err))) {
          printf("%-24s 0x%016llx FAILED: %s\n", name, (unsigned long long)key, err);
          bad++;
          continue;
@@ -144,6 +145,20 @@ compile_mfws(bool print_nir, bool disasm)
       printf("%-24s 0x%016llx %5u dwords, %3u SGPRs, %3u VGPRs, scratch %u\n", name, (unsigned long long)key,
              k.h.code_dw, k.h.num_sgprs, k.h.num_vgprs, k.h.scratch_bytes_per_wave);
       bad += k.h.scratch_bytes_per_wave != 0;
+      paco_kernel_free(&k);
+   }
+   static const struct { const char *name; uint64_t key; } extra[] = {
+      {"copy in", MFWSP_KEY_COPY_IN}, {"copy out", MFWSP_KEY_COPY_OUT}};
+   for (unsigned i = 0; i < 2; i++) {
+      char err[512] = "";
+      struct paco_kernel k;
+      if (!mfwsp_compile(extra[i].key, 0, print_nir, disasm, &k, err, sizeof(err))) {
+         printf("%-24s FAILED: %s\n", extra[i].name, err);
+         bad++;
+         continue;
+      }
+      printf("%-24s %18s %5u dwords, %3u SGPRs, %3u VGPRs, scratch %u\n", extra[i].name, "", k.h.code_dw,
+             k.h.num_sgprs, k.h.num_vgprs, k.h.scratch_bytes_per_wave);
       paco_kernel_free(&k);
    }
    char err[512] = "";

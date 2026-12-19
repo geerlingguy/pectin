@@ -69,6 +69,19 @@ mfwsp_key(unsigned op, unsigned in0, unsigned in1, unsigned fmt0, bool lin0, uns
 /* OR'd into dst_fmt: textures and destination are V3D memory named in the header (va, size), read and written
  * in place over PCIe through the V3D's page table (Pi 5), instead of buffers in slots 2-4. */
 #define MFWSP_FMT_V3D 0x100
+/* Or per slot: only that texture / the destination is V3D memory; the others are buffers in their slots
+ * (the RX 580 keeps its own VRAM copies of WindowServer's render targets). */
+#define MFWSP_FMT_V3D_TEX0 0x200
+#define MFWSP_FMT_V3D_TEX1 0x400
+#define MFWSP_FMT_V3D_DST 0x800
+#define MFWSP_FMT_FLAGS 0xf00
+
+/* Not pipeline keys: copies between a V3D surface and its VRAM copy (the buffer in slot 4, same layout but
+ * its own pitch), 16 bytes per thread. Header: ox = first byte of each row (16-aligned), oy = first row,
+ * clip[0] = bytes per row (multiple of 16), clip[1] = rows, dst_pitch = VRAM pitch, write_mask = V3D pitch,
+ * va[2] / size[2] = the V3D surface. Grid: ceil(clip[0] / 16 / 64) x clip[1]. */
+#define MFWSP_KEY_COPY_IN (~1ull)  /* V3D -> VRAM */
+#define MFWSP_KEY_COPY_OUT (~2ull) /* VRAM -> V3D */
 
 /* Not a pipeline key: a test kernel that reads V3D virtual memory over PCIe. Slot 0: uint64 bus address of
  * the V3D page table, uint64 bus address of Pi RAM's physical address 0 (OR'd with the physical address),
