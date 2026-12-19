@@ -228,7 +228,7 @@ int run(const Target &target, double fps, bool left) {
             [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *content, NSError *error) {
               failure = error;
               for (SCDisplay *d in content.displays)
-                  if (d.displayID == displayID) scDisplay = d;
+                  if (d.displayID == (target.capture_main ? CGMainDisplayID() : displayID)) scDisplay = d;
               dispatch_semaphore_signal(done);
             }];
             dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);

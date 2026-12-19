@@ -18,6 +18,7 @@ struct Target {
                       unsigned count) = nullptr;
     void (*gpu_stats)(void *cookie, double *gpuMs, uint64_t *submits) = nullptr;
     double seconds = 0; // stop after this long (0: until Ctrl-C)
+    bool capture_main = false; // diagnostic: show the main display's frames instead of the virtual display's
 };
 
 // Runs until Ctrl-C. Returns only on failure.

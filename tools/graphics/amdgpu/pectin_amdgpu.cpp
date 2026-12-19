@@ -1525,7 +1525,7 @@ int main(int argc, char **argv) {
     const char *fwDir = "firmware", *chip = nullptr, *check = "fill-buffer";
     bool directLoad = false;
     int connectorIndex = -1;
-    bool hdmi = false, left = false, cpuCopy = false;
+    bool hdmi = false, left = false, cpuCopy = false, captureMain = false;
     uint32_t sclkMHz = 0, mclkMHz = 0;
     int pcieGen = 0;
     int fanPct = -1;
@@ -1562,6 +1562,7 @@ int main(int argc, char **argv) {
         } else if (a == "--gray") video.mono = false;
         else if (a == "--seconds" && i + 1 < argc) video.seconds = atof(argv[++i]);
         else if (a == "--cpu-copy") cpuCopy = true;
+        else if (a == "--capture-main") captureMain = true;
         else if ((a[0] != '-' || a == "-") && command && !video.path) video.path = argv[i];
         else if (a[0] != '-' && !command) command = argv[i];
         else usage();
@@ -1658,6 +1659,7 @@ int main(int argc, char **argv) {
             target.gpu_stats = dmadesk::stats;
         }
         target.seconds = video.seconds;
+        target.capture_main = captureMain;
         const int r = pectin_desktop::run(target, video.fps, left);
         atom::destroy(ctx);
         return r;
