@@ -401,6 +401,7 @@ static void heap_free(uint64_t offset, uint64_t size) {
 }
 
 /* --- submission --- */
+static double now_s(void);
 static int gpu_submit_and_wait(const uint32_t *ib, uint32_t dwords) {
     const uint64_t ibOffset = gPol.priv + kIbOffset;
     vram_write_any(ibOffset, ib, 4ull * dwords);
@@ -422,11 +423,38 @@ static int gpu_submit_and_wait(const uint32_t *ib, uint32_t dwords) {
         const long s = e ? strtol(e, NULL, 10) : 0;
         waitUs = (s > 0 ? (uint64_t)s : 60) * 1000000ull;
     }
+    /* The kernel's WAIT polls every 50 us for 2 ms and then sleeps in 1 ms steps, which
+     * oversleeps on long command buffers. The fence word lives in gfx-init's area at the top
+     * of the aperture (writeback + 192, tools/graphics/amdgpu/gfx8.cpp), which this process
+     * has mapped, so spin on it here; it is only trusted once it has matched what WAIT
+     * returned. PECTIN_POLARIS_POLL=0 turns this off. */
+    static int poll = -1;
+    static uint64_t fenceOff;
+    if (poll < 0) {
+        const char *e = getenv("PECTIN_POLARIS_POLL");
+        poll = !e || atoi(e) ? 2 : 0;
+        fenceOff = gPol.clientOffset + gPol.clientBytes + (64u << 10) + 192u;
+        if (fenceOff + 4 > gPol.apertureBytes) poll = 0;
+    }
+    if (poll == 1) {
+        const volatile uint32_t *f = (const volatile uint32_t *)(gPol.vram + fenceOff);
+        const double p0 = now_s();
+        for (uint64_t spins = 0;; ++spins) {
+            if ((int32_t)(*f - (uint32_t)fence) >= 0) return 1;
+            if ((spins & 1023) == 1023 && now_s() - p0 > 5.0) break; /* WAIT takes over */
+        }
+    }
     const uint64_t w[2] = {fence, waitUs};
     uint64_t last = 0;
     n = 1;
     const CFTimeInterval t0 = CFAbsoluteTimeGetCurrent();
     kr = IOConnectCallScalarMethod(gPol.conn, 2, w, 2, &last, &n);
+    if (kr == KERN_SUCCESS && poll == 1 && (uint32_t)last != *(const volatile uint32_t *)(gPol.vram + fenceOff))
+        poll = 0; /* not the fence word after all */
+    if (kr == KERN_SUCCESS && poll == 2 && (uint32_t)last == *(const volatile uint32_t *)(gPol.vram + fenceOff)) {
+        poll = 1;
+        polaris_log("polling the fence at aperture offset 0x%llx", (unsigned long long)fenceOff);
+    }
     if (kr != KERN_SUCCESS) {
         fprintf(stderr, "[PectinPolaris] WAIT for fence %llu failed after %.1f s: 0x%x (%u dwords)\n",
                 (unsigned long long)fence, CFAbsoluteTimeGetCurrent() - t0, kr, dwords);
