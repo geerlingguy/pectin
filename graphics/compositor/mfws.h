@@ -292,6 +292,8 @@ int mfws_submit_async(void);
 
 /* Submit pending GPU work and wait for it. */
 void mfws_flush(void);
+/* Runs first in every mfws_flush and mfws_flush_for, for work queued outside mfws; NULL clears. */
+void mfws_set_pre_flush(void (*fn)(void));
 /* clearkeep: submit and wait for everything, like mfws_flush, except a held clear (clearfold) whose
  * target is none of 'handles': the caller runs GPU work that uses exactly these BOs. */
 void mfws_flush_for(const uint32_t *handles, unsigned n);

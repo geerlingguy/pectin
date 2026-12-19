@@ -3900,9 +3900,19 @@ mfws_wait_job(uint64_t seq)
    return mf_iokit_wait_seqno((struct mf_iokit *)g_dev.backend, seq);
 }
 
+static void (*volatile g_pre_flush)(void);
+
+void
+mfws_set_pre_flush(void (*fn)(void))
+{
+   g_pre_flush = fn;
+}
+
 void
 mfws_flush(void)
 {
+   if (g_pre_flush)
+      g_pre_flush();
    if (!g_inited)
       return;
    const uint64_t t0 = mf_perf_now_ns();
@@ -3923,6 +3933,8 @@ mfws_flush_for(const uint32_t *handles, unsigned n)
       mfws_flush();
       return;
    }
+   if (g_pre_flush)
+      g_pre_flush();
    const uint64_t t0 = mf_perf_now_ns();
    pthread_mutex_lock(&g_lock);
    bool had_work = submit_batch_locked(false); /* a batch that only clears becomes the held clear */

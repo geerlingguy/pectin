@@ -3314,6 +3314,23 @@ static int rv_trace_on(void) {
     } \
 } while (0)
 static int gRvForceLegacy = -1; /* -1 = not decided yet (env), 1 = legacy heuristic compositor */
+/* "nobarrier": an AIR pass followed by a GPU hand-path draw is not drained on the CPU.
+ * The kernel runs every V3D job in submission order, so GPU readers already see the pass;
+ * CPU access still drains it, through mfws_flush's pre-flush hook. Off unless the flag file exists. */
+extern void mfws_set_pre_flush(void (*fn)(void));
+#define RV_NOBARRIER_FLAG "/private/tmp/pectin_ws_nobarrier"
+static BOOL rv_nobarrier(void) {
+    static uint64_t next;
+    static BOOL on;
+    const uint64_t now = mach_absolute_time();
+    if (now >= next) {
+        struct stat st;
+        on = stat(RV_NOBARRIER_FLAG, &st) == 0;
+        if (on) mfws_set_pre_flush(mfrp_desktop_barrier);
+        next = now + 27000000ull; /* ~0.5 s at the Pi's 54 MHz timebase */
+    }
+    return on;
+}
 /* Texture memory last written by a QuartzCore compute kernel we do not execute (keyed by contents
  * pointer, so texture views of the same storage match). */
 static const void *gRvCsDirty[24];
@@ -6505,11 +6522,13 @@ static inline const uint8_t *rv_enc_vbuf(PectinV3DRenderCommandEncoder *e, NSUIn
     }
     const BOOL dynamicShader = fragment_requires_air(fc, fcl);
     const BOOL air = pso && pso->_rvAirState > 0 && gRvForceLegacy != 1 && pt <= 4u && rv_ws_air_allows(self, pso, dynamicShader);
+    const BOOL legacy = !pso || (pso->_rvVs == RV_VS_UNKNOWN && !air) || gRvForceLegacy == 1;
     if (!air) {
         rv_ws_air_pass_end(self);
-        mfrp_desktop_barrier();  /* hand-drawn and CPU paths have no AIR resource list */
+        if (legacy || !rv_nobarrier())
+            mfrp_desktop_barrier();  /* hand-drawn and CPU paths have no AIR resource list */
     }
-    if (!pso || (pso->_rvVs == RV_VS_UNKNOWN && !air) || gRvForceLegacy == 1) {
+    if (legacy) {
         ++gRvStatLegacy;
         if (pso && !pso->_rvLogged) pectin_rv_log_pso(pso);
         rv_tex_damage_all(_colorTex);
@@ -6536,7 +6555,8 @@ static inline const uint8_t *rv_enc_vbuf(PectinV3DRenderCommandEncoder *e, NSUIn
         if (rv_ws_air_draw(self, pso, pt, vstart, cnt, indexed, ibObj, ibo, it, bv, dynamicShader)) { ++gRvStatDraws; return YES; }
         /* declined (logged) or still compiling: the hand path draws it, after the pass's draws */
         rv_ws_air_pass_end(self);
-        mfrp_desktop_barrier();
+        if (pso->_rvVs == RV_VS_UNKNOWN || !rv_nobarrier())
+            mfrp_desktop_barrier();
         if (pso->_rvVs == RV_VS_UNKNOWN) {
             ++gRvStatLegacy;
             rv_tex_damage_all(_colorTex);
