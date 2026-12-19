@@ -155,7 +155,6 @@ enum : uint32_t {
     mmDENORM_CONTROL = 0x1a50,
     mmDEGAMMA_CONTROL = 0x1a58,
     mmGAMUT_REMAP_CONTROL = 0x1a59,
-    mmCUR_CONTROL = 0x1a66,
     mmDC_LUT_RW_MODE = 0x1a78,
     mmDC_LUT_RW_INDEX = 0x1a79,
     mmDC_LUT_30_COLOR = 0x1a7c,
