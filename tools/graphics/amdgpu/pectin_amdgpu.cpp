@@ -480,7 +480,19 @@ int host_test(int steps) {
     copy_dword(host + 4, g_fbMc + data + 8);
     if (!run("read CPU-written host word")) return 1;
     say("  VRAM now 0x%08x (want 0x5eed1234)", vw[2]);
-    say("RESULT: host memory steps done");
+    if (steps < 6) return 0;
+
+    say("step 6: CPU writes a word on a page the GPU never touched (+4096 = 0x7e57c0de), GPU reads it,");
+    say("        then re-reads word 1 in a new submission");
+    hw[1024] = 0x7e57c0de;
+    __asm__ volatile("dsb sy" ::: "memory");
+    copy_dword(host + 4096, g_fbMc + data + 12);
+    if (!run("read untouched page")) return 1;
+    copy_dword(host + 4, g_fbMc + data + 24);
+    if (!run("re-read word 1")) return 1;
+    say("  untouched page: 0x%08x (want 0x7e57c0de); word 1 again: 0x%08x (want 0x5eed1234)", vw[3], vw[6]);
+    say("  CPU view: word 1 0x%08x, +4096 0x%08x", hw[1], hw[1024]);
+    say("RESULT: host memory steps done; exiting (a hang after this line is teardown)");
     return 0;
 }
 #else
