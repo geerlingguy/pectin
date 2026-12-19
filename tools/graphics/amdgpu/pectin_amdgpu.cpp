@@ -1267,6 +1267,7 @@ void usage() {
             "       pectin-amdgpu client-run FILE.paco [--check fill-buffer]   (no sudo; after gfx-init)\n"
             "       pectin-amdgpu host-test [STEPS]   (no sudo; GPU access to host memory, step by step)\n"
             "       sudo pectin-amdgpu clocks [--sclk MHZ] [--mclk MHZ] [--fan PCT]   (show clocks/temp/fan, or set)\n"
+            "       sudo pectin-amdgpu pcie   (the card's side of the PCIe link: speed and width)\n"
             "       pectin-amdgpu --rom FILE info\n"
             "options:\n"
             "  --connector N   connector index from 'info' (default: first with a monitor, else 0)\n"
@@ -1342,7 +1343,7 @@ int main(int argc, char **argv) {
     const std::string cmd = command;
     if (cmd != "info" && cmd != "modeset" && cmd != "pattern" && cmd != "off" && cmd != "play" &&
         cmd != "desktop" && cmd != "gfx-status" && cmd != "gfx-test" && cmd != "run-kernel" && cmd != "gfx-init" &&
-        cmd != "client-run" && cmd != "clocks" && cmd != "host-test")
+        cmd != "client-run" && cmd != "clocks" && cmd != "host-test" && cmd != "pcie")
         usage();
     if (cmd == "host-test") return host_test(video.path ? atoi(video.path) : 99);
     if ((cmd == "play" || cmd == "run-kernel" || cmd == "client-run") != (video.path != nullptr)) usage();
@@ -1365,6 +1366,24 @@ int main(int argc, char **argv) {
         if (!memsize || memsize == 0xffffffffu) die("the GPU is not posted; boot a kernel with AtomBIOS post support");
     }
 
+    if (cmd == "pcie") {
+        /* The card's side of the PCIe link, through the BIF's indirect port
+         * registers (vi.c vi_pcie_rreg: mmPCIE_INDEX 0xe, mmPCIE_DATA 0xf;
+         * bif_5_0 ixPCIE_LC_LINK_WIDTH_CNTL / ixPCIE_LC_SPEED_CNTL). Read only. */
+        auto port = [&](uint32_t reg) {
+            dev.wr(0xe, reg);
+            (void)dev.rd(0xe);
+            return dev.rd(0xf);
+        };
+        const uint32_t width = port(0x100100a2), speed = port(0x100100a4);
+        static const char *const kWidth[8] = {"x0", "x1", "x2", "x4", "x8", "x12", "x16", "?"};
+        printf("\n===== Results =====\n");
+        printf("PCIE_LC_SPEED_CNTL 0x%08x: current Gen%u, gen2 strap %u, gen3 strap %u, speed change failed %u\n", speed,
+               ((speed >> 13) & 3u) + 1u, speed & 1u, (speed >> 1) & 1u, (speed >> 11) & 1u);
+        printf("PCIE_LC_LINK_WIDTH_CNTL 0x%08x: width %s\n", width, kWidth[(width >> 4) & 7u]);
+        atom::destroy(ctx);
+        return 0;
+    }
     if (!chip) chip = pectin::amdgpu::firmware_chip(dev.deviceId);
     if (cmd == "gfx-init") {
         pectin::amdgpu::Bus bus{&dev, card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId, dev.revision};
