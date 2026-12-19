@@ -1,5 +1,5 @@
 // Moves the pointer in a circle on the main display, to exercise hardware cursor paths.
-// Build on the Pi: clang -O2 -framework CoreGraphics -o ~/cursor-wiggle cursor_wiggle.c
+// Build on the Pi: clang -O2 -framework CoreGraphics -framework CoreFoundation -o ~/cursor-wiggle cursor_wiggle.c
 // Run it in the GUI session (Terminal): ~/cursor-wiggle [SECONDS]; it ends where it started.
 #include <CoreGraphics/CoreGraphics.h>
 #include <math.h>
