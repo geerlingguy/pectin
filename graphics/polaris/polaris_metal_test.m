@@ -1135,8 +1135,10 @@ int main(int argc, char **argv) {
             check(NO, @"allocate two 64 MiB private buffers");
         }
         free(want);
-        printf(failures ? "\nRESULT: %d check(s) failed\n" : "\nRESULT: all checks passed, Metal blits and compute kernels ran on the RX 460.\n",
-               failures);
+        if (failures)
+            printf("\nRESULT: %d check(s) failed\n", failures);
+        else
+            printf("\nRESULT: all checks passed, Metal blits and compute kernels ran on the %s.\n", dev.name.UTF8String);
         return failures ? 1 : 0;
     }
 }

@@ -105,7 +105,7 @@ void release(Accel *a, const void *client, uint64_t offset, bool all) {
 
 // The RAM is never given back: once a client has mapped it uncached, macOS
 // reusing those pages hung the Pi (round 26). A freed slot keeps its region
-// for the next HOSTALLOC that fits. Not cleared between clients.
+// for the next HOSTALLOC that fits, cleared first (no data between clients).
 void host_free(Host &h) { h.owner = nullptr; }
 // HOSTALLOC: out[0] GPU (bus) address, out[1] index (clientMemoryForType index + 1 maps it).
 IOReturn host_alloc(Accel *a, const void *client, uint64_t bytes, uint64_t *out) {
@@ -123,7 +123,14 @@ IOReturn host_alloc(Accel *a, const void *client, uint64_t bytes, uint64_t *out)
     }
     if (pick == kMaxHosts) return kIOReturnNoMemory;
     Host &h = a->hosts[pick];
-    if (!h.dma.desc && !h.dma.alloc(size, 0x10000)) return kIOReturnNoMemory;
+    if (!h.dma.desc) {
+        if (!h.dma.alloc(size, 0x10000)) return kIOReturnNoMemory; // zeroed
+    } else {
+        void *p = kpi_IOBufferMemoryDescriptor_getBytesNoCopy(h.dma.desc);
+        mem_zero(p, h.dma.size_bytes);
+        cpu_cache_clean_inv(p, h.dma.size_bytes);
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
     h.owner = client;
     out[0] = platform::phys_to_bcm2712_dma(h.dma.phys);
     out[1] = pick;

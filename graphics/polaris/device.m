@@ -2279,9 +2279,10 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
         gBatch.arena = 0;
     }
     const double t2 = now_s();
+    const double gpuRecord = gStats.gpu - gpu0; /* waits inside recording (not the readbacks after t2) */
     if (deferred) {
         gStats.prepare += t1 - t0;
-        gStats.record += t2 - t1;
+        gStats.record += (t2 - t1) - gpuRecord;
         gStats.commits++;
         _pending = YES;
         os_unfair_lock_unlock(&gPol.gpuLock);
@@ -2294,7 +2295,7 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
     if (ok && !watchOps) watch_check(_ops, _opCount, -1);
     if (ok) verify_check();
     gStats.prepare += t1 - t0;
-    gStats.record += (t2 - t1) - (gStats.gpu - gpu0);
+    gStats.record += (t2 - t1) - gpuRecord;
     gStats.finish += now_s() - t2;
     gStats.commits++;
     _gpuEnd = host_seconds();
