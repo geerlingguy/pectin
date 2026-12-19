@@ -825,7 +825,9 @@ static uint64_t batch_dispatch(uint64_t codeOffset, const struct paco_header *h,
     if (skip < 0) skip = getenv("PECTIN_POLARIS_CONCURRENT_SKIP") ? atoi(getenv("PECTIN_POLARIS_CONCURRENT_SKIP")) : 3;
     /* With async submission the previous submission may still be running when this one starts
      * (the ring does not wait between indirect buffers), so the first dispatch waits too. */
-    if ((gBatch.dispatches++ || gAsyncSlots) && !(overlap && (skip & 1))) {
+    static int submitWait = -1; /* PECTIN_POLARIS_SUBMIT_WAIT=0: off (A/B only; consecutive submissions may overlap) */
+    if (submitWait < 0) submitWait = !getenv("PECTIN_POLARIS_SUBMIT_WAIT") || atoi(getenv("PECTIN_POLARIS_SUBMIT_WAIT"));
+    if ((gBatch.dispatches++ || (gAsyncSlots && submitWait)) && !(overlap && (skip & 1))) {
         /* the previous dispatch finishes before this one starts (Metal's
          * serial dispatch type, or a memory barrier): EVENT_WRITE CS_PARTIAL_FLUSH */
         ib_emit(pm4_type3(PM4_EVENT_WRITE, 0));
