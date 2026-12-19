@@ -589,6 +589,53 @@ extern void os_unfair_lock_unlock(void *lock);
 #include "stage_damage.inc"
 #undef os_unfair_lock
 #undef OS_UNFAIR_LOCK_INIT
+/* scanout damage for mirrors (graphics/compositor/scanout_damage.h): what each direct conversion
+ * wrote, published before its flip. "scandamage" in /private/tmp/pectin_off stops publishing; the
+ * mirror then copies whole frames. */
+#include "scanout_damage.h"
+extern void *mmap(void *addr, size_t len, int prot, int flags, int fd, long long off);
+extern int ftruncate(int, long long);
+static void rv_dmg_publish(uint32_t w, uint32_t h, const int (*rects)[4], int nrects) {
+    static RvDamageFile *f;
+    static int failed;
+    if (!gIsWindowServer || failed) return;
+    if (!f) {
+        const int fd = open(RV_DMG_PATH, 0x0202 /* O_RDWR | O_CREAT */, 0644);
+        if (fd < 0 || ftruncate(fd, RV_DMG_FILE_BYTES) != 0) {
+            if (fd >= 0) close(fd);
+            failed = 1;
+            return;
+        }
+        void *m = mmap(NULL, RV_DMG_FILE_BYTES, 3 /* PROT_READ | PROT_WRITE */, 1 /* MAP_SHARED */, fd, 0);
+        close(fd);
+        if (m == (void *)-1 || !m) { failed = 1; return; }
+        f = (RvDamageFile *)m;
+        /* a new writer: readers see the generation change and copy in full */
+        __atomic_store_n(&f->head, 0, __ATOMIC_RELEASE);
+        for (unsigned i = 0; i < RV_DMG_RING; ++i) f->ring[i].seq = 0;
+        f->magic = RV_DMG_MAGIC;
+        f->version = RV_DMG_VERSION;
+        __atomic_store_n(&f->generation, mach_absolute_time() ^ ((uint64_t)getpid() << 40), __ATOMIC_RELEASE);
+    }
+    const uint64_t seq = __atomic_load_n(&f->head, __ATOMIC_RELAXED) + 1;
+    RvDamageRecord *r = &f->ring[seq % RV_DMG_RING];
+    __atomic_store_n(&r->seq, 0, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    r->width = w;
+    r->height = h;
+    r->full = nrects < 0 || w > 32u * RV_DMG_CELL_W || h > RV_DMG_ROWS * RV_DMG_CELL_H;
+    for (unsigned i = 0; i < RV_DMG_ROWS; ++i) r->row[i] = r->full ? ~0u : 0u;
+    for (int k = 0; !r->full && k < nrects; ++k) {
+        const int x0 = rects[k][0], y0 = rects[k][1], x1 = rects[k][2], y1 = rects[k][3];
+        if (x0 >= x1 || y0 >= y1 || x0 < 0 || y0 < 0) continue;
+        const unsigned c0 = (unsigned)x0 / RV_DMG_CELL_W, c1 = ((unsigned)x1 - 1u) / RV_DMG_CELL_W;
+        const uint32_t mask = (~0u << c0) & (~0u >> (31u - c1));
+        for (unsigned row = (unsigned)y0 / RV_DMG_CELL_H; row <= ((unsigned)y1 - 1u) / RV_DMG_CELL_H; ++row)
+            r->row[row] |= mask;
+    }
+    __atomic_store_n(&r->seq, seq, __ATOMIC_RELEASE);
+    __atomic_store_n(&f->head, seq, __ATOMIC_RELEASE);
+}
 /* texture 't' is written in a way the record cannot place: its surface is converted in full next time */
 static inline void rv_tex_damage_all(PectinV3DTexture *t) {
     PectinV3DTexture *r = (t && t->_viewOf) ? t->_viewOf : t;
@@ -10212,6 +10259,8 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
             if (!seq) mfws_flush();
             rv_gpu_onepass_pair(source, stage);
             if (direct) {
+                if (!rv_off_word("scandamage"))
+                    rv_dmg_publish(width, height, (const int (*)[4])rects, fresh ? -1 : nrects);
                 const kern_return_t rc = rv_direct_call(1, sid, (uint64_t)directIndex, seq, 0, NULL);
                 if (seq && rc != KERN_SUCCESS) mfws_flush();
                 else *job = seq;

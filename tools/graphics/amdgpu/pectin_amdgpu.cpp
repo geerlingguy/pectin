@@ -43,6 +43,9 @@
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
 #include <libkern/OSCacheControl.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include "../../../graphics/compositor/scanout_damage.h"
 #endif
 
 bool g_atom_trace = false;
@@ -692,14 +695,87 @@ bool open(uint64_t scanMc, uint32_t W, uint32_t H, uint32_t pitch) {
     return true;
 }
 
+// Damage published by WindowServer's Metal plug-in (graphics/compositor/scanout_damage.h): which
+// 128x64 cells changed since the frame the mirror copied last. false means "copy everything".
+struct DamageReader {
+    const RvDamageFile *f = nullptr;
+    uint64_t gen = 0, used = 0;
+    double retryAt = 0;
+    unsigned silentFlips = 0; // flips that came with no new record: the writer is not publishing
+
+    bool mask(double now, uint32_t W, uint32_t H, uint32_t rows[RV_DMG_ROWS]) {
+        if (!f) {
+            if (now < retryAt) return false;
+            retryAt = now + 1;
+            const int fd = ::open(RV_DMG_PATH, O_RDONLY);
+            if (fd < 0) return false;
+            void *m = mmap(nullptr, RV_DMG_FILE_BYTES, PROT_READ, MAP_SHARED, fd, 0);
+            ::close(fd);
+            if (m == MAP_FAILED) return false;
+            f = static_cast<const RvDamageFile *>(m);
+            used = 0;
+            gen = 0;
+        }
+        if (f->magic != RV_DMG_MAGIC || f->version != RV_DMG_VERSION) return false;
+        const uint64_t g0 = __atomic_load_n(&f->generation, __ATOMIC_ACQUIRE);
+        const uint64_t head = __atomic_load_n(&f->head, __ATOMIC_ACQUIRE);
+        const uint64_t prev = used;
+        const bool sameWriter = g0 == gen && head >= used && used;
+        gen = g0;
+        used = head;
+        if (!sameWriter) return false;
+        if (head == prev) {
+            if (++silentFlips >= 3) return false;
+        } else {
+            silentFlips = 0;
+        }
+        // Records are written before their flip: take the last two used ones again.
+        const uint64_t lower = prev >= 2 ? prev - 2 : 0;
+        if (head - lower >= RV_DMG_RING) return false;
+        for (unsigned i = 0; i < RV_DMG_ROWS; ++i) rows[i] = 0;
+        for (uint64_t q = lower + 1; q <= head; ++q) {
+            const RvDamageRecord *r = &f->ring[q % RV_DMG_RING];
+            if (__atomic_load_n(&r->seq, __ATOMIC_ACQUIRE) != q) return false;
+            const bool full = r->full || r->width != W || r->height != H;
+            uint32_t got[RV_DMG_ROWS];
+            memcpy(got, r->row, sizeof got);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&r->seq, __ATOMIC_ACQUIRE) != q || full) return false;
+            for (unsigned i = 0; i < RV_DMG_ROWS; ++i) rows[i] |= got[i];
+        }
+        return true;
+    }
+};
+
+// Queues copies of the Pi scanout rows [y0, y1) x [x0, x1) (pixels) into the card's scanout.
+bool queue_region(uint64_t src, uint32_t spitch, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+                  uint64_t *bytesOut) {
+    const uint64_t rowBytes = uint64_t(g.pitch) * 4;
+    if (x0 == 0 && x1 == g.W && spitch == rowBytes) {
+        for (uint64_t off = uint64_t(y0) * rowBytes, end = uint64_t(y1) * rowBytes; off < end; off += kPiece) {
+            if (g.n + 7 + 8 > kIbBytes / 4 && !flush()) return false;
+            const uint64_t bytes = std::min<uint64_t>(kPiece, end - off);
+            packet(src + off - g.hostMc, off, uint32_t(bytes));
+        }
+    } else {
+        for (uint32_t r = y0; r < y1; ++r) {
+            if (g.n + 7 + 8 > kIbBytes / 4 && !flush()) return false;
+            packet(src + uint64_t(r) * spitch + uint64_t(x0) * 4 - g.hostMc, uint64_t(r) * rowBytes + uint64_t(x0) * 4,
+                   (x1 - x0) * 4);
+        }
+    }
+    *bytesOut += uint64_t(x1 - x0) * 4 * (y1 - y0);
+    return true;
+}
+
 // desktop --scanout: the GPU reads the Pi's own scanout buffer straight out of Pi RAM
 // (accelerator selector 8 names it) and copies it into the card's scanout. No virtual
 // display, no ScreenCaptureKit, no CPU copies: WindowServer does no extra work. Each new
-// flip is copied once; single-buffered scanout (no flips) is refreshed at --fps.
-// Not shown: the Pi's hardware cursor, which is a separate display plane.
-int scanout_mirror(const Device &dev, double fps, double seconds) {
+// flip is copied once, and only the cells WindowServer reports as changed; a full copy
+// at least once a second repairs anything missed. Single-buffered scanout (no flips) is
+// refreshed in full at --fps. --full-frames turns the damage tracking off.
+int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage) {
     if (!g.aperture) return 1;
-    const uint64_t rowBytes = uint64_t(g.pitch) * 4;
     // VRAM for the cursor image: 128 x 128 BGRA, rows 512 bytes apart
     constexpr uint32_t kCurSide = 128;
     uint64_t curMc = 0;
@@ -709,13 +785,17 @@ int scanout_mirror(const Device &dev, double fps, double seconds) {
         if (IOConnectCallScalarMethod(g_accel, 4, in, 2, out, &n) == KERN_SUCCESS) curMc = g.fbMc + out[0];
     }
     uint64_t last[2] = {~0ull, ~0ull}, lastCur[3] = {~0ull, ~0ull, ~0ull};
-    timespec start, now, lastCopy{};
+    timespec start, now;
     clock_gettime(CLOCK_MONOTONIC, &start);
     const double period = 1.0 / (fps > 0 ? fps : 30);
     bool flips = false;
     uint64_t frames = 0, polls = 0, cursorImages = 0;
-    double reportAt = 5;
-    printf("Mirroring the Pi's scanout to the card%s; Ctrl-C to stop.\n", curMc ? " with its cursor" : "");
+    // per-report window
+    uint64_t wFrames = 0, wFull = 0, wBytes = 0;
+    double wGpuMs = 0, lastCopy = -1, lastFull = -1, reportAt = 5, windowStart = 0;
+    DamageReader damage;
+    printf("Mirroring the Pi's scanout to the card%s%s; Ctrl-C to stop.\n", curMc ? " with its cursor" : "",
+           useDamage ? ", changed areas only" : "");
     for (;;) {
         uint64_t v[7] = {};
         uint32_t n = 7;
@@ -727,34 +807,57 @@ int scanout_mirror(const Device &dev, double fps, double seconds) {
         ++polls;
         clock_gettime(CLOCK_MONOTONIC, &now);
         const double t = double(now.tv_sec - start.tv_sec) + (now.tv_nsec - start.tv_nsec) / 1e9;
-        const double since = double(now.tv_sec - lastCopy.tv_sec) + (now.tv_nsec - lastCopy.tv_nsec) / 1e9;
         const bool flipped = v[0] != last[0] || v[3] != last[1];
         if (flipped && frames) flips = true;
         // A flipping desktop shows each new picture once; a single buffer is redrawn in place.
-        if (flipped || since >= (flips ? 1.0 : period)) {
+        if (flipped || t - lastCopy >= (flips ? 1.0 : period)) {
             const uint64_t src = v[0];
             const uint32_t sw = uint32_t(v[1]), sh = uint32_t(v[1] >> 32), spitch = uint32_t(v[2]);
             const uint32_t w = std::min(sw, g.W), h = std::min(sh, g.H);
             if (frames == 0)
                 printf("  Pi scanout %ux%u pitch %u bytes at bus 0x%llx -> card %ux%u\n", sw, sh, spitch,
                        (unsigned long long)src, g.W, g.H);
-            if (spitch == rowBytes && w == g.W) {
-                for (uint64_t off = 0, total = uint64_t(h) * rowBytes; off < total; off += kPiece) {
-                    if (g.n + 7 + 8 > kIbBytes / 4 && !flush()) return 1;
-                    const uint64_t bytes = std::min<uint64_t>(kPiece, total - off);
-                    packet(src + off - g.hostMc, off, uint32_t(bytes));
-                }
+            uint32_t rows[RV_DMG_ROWS];
+            // Every flip goes through the reader so it stays in step; a partial copy also needs a
+            // same-size frame over a complete picture, and a full copy within the last second.
+            const bool known = useDamage && flipped && damage.mask(t, sw, sh, rows);
+            const bool partial = known && flips && frames && sw == g.W && sh == g.H && t - lastFull < 1.0;
+            const double ms0 = g.gpuMs;
+            uint64_t bytes = 0;
+            bool ok = true;
+            if (!partial) {
+                ok = queue_region(src, spitch, 0, 0, w, h, &bytes);
             } else {
-                for (uint32_t r = 0; r < h; ++r) {
-                    if (g.n + 7 + 8 > kIbBytes / 4 && !flush()) return 1;
-                    packet(src + uint64_t(r) * spitch - g.hostMc, uint64_t(r) * rowBytes, w * 4);
+                const uint32_t nrows = (h + RV_DMG_CELL_H - 1) / RV_DMG_CELL_H;
+                const uint32_t ncols = (w + RV_DMG_CELL_W - 1) / RV_DMG_CELL_W;
+                const uint32_t colMask = ncols >= 32 ? ~0u : (1u << ncols) - 1;
+                for (uint32_t r = 0; ok && r < nrows;) {
+                    const uint32_t m0 = rows[r] & colMask;
+                    uint32_t r1 = r + 1;
+                    while (r1 < nrows && (rows[r1] & colMask) == m0) ++r1; // equal rows: one band
+                    for (uint32_t c = 0, m = m0; ok && m && c < 32;) {
+                        if (!(m >> c & 1u)) { ++c; continue; }
+                        uint32_t c1 = c;
+                        while (c1 < 32 && (m >> c1 & 1u)) m &= ~(1u << c1++);
+                        ok = queue_region(src, spitch, c * RV_DMG_CELL_W, r * RV_DMG_CELL_H,
+                                          std::min(c1 * RV_DMG_CELL_W, w), std::min(r1 * RV_DMG_CELL_H, h), &bytes);
+                        c = c1;
+                    }
+                    r = r1;
                 }
             }
-            if (!flush()) return 1;
+            if (!ok || !flush()) return 1;
             last[0] = v[0];
             last[1] = v[3];
-            lastCopy = now;
+            lastCopy = t;
+            if (!partial) {
+                lastFull = t;
+                ++wFull;
+            }
             ++frames;
+            ++wFrames;
+            wBytes += bytes;
+            wGpuMs += g.gpuMs - ms0;
         }
         // The Pi's cursor is its own display plane: show it as the card's hardware cursor.
         if (curMc && n >= 7 && (v[4] != lastCur[0] || v[5] != lastCur[1] || v[6] != lastCur[2])) {
@@ -792,12 +895,17 @@ int scanout_mirror(const Device &dev, double fps, double seconds) {
             lastCur[1] = v[5];
             lastCur[2] = v[6];
         }
-        if (!flipped) usleep(2000);
+        if (!flipped) usleep(1000);
         if (t >= reportAt) {
-            printf("  %.1f fps, GPU copies %.1f ms each, %llu polls, %llu cursor images\n", frames / t,
-                   frames ? g.gpuMs / frames : 0.0, (unsigned long long)polls, (unsigned long long)cursorImages);
+            const double span = t - windowStart;
+            printf("  %.1f fps (%llu full), %.1f MB/s copied, GPU copies %.2f ms each, %llu polls, %llu cursor images\n",
+                   wFrames / span, (unsigned long long)wFull, wBytes / span / 1e6, wFrames ? wGpuMs / wFrames : 0.0,
+                   (unsigned long long)polls, (unsigned long long)cursorImages);
             fflush(stdout);
-            reportAt += 5;
+            wFrames = wFull = wBytes = 0;
+            wGpuMs = 0;
+            windowStart = t;
+            reportAt = t + 5;
         }
         if (seconds > 0 && t >= seconds) {
             dev.wr(mmCUR_CONTROL, 0);
@@ -1546,7 +1654,7 @@ void usage() {
     fprintf(stderr,
             "usage: sudo pectin-amdgpu [options] info|modeset|pattern|off\n"
             "       sudo pectin-amdgpu play FILE|- [--size WxH] [--fps N] [--gray]\n"
-            "       sudo pectin-amdgpu desktop [--fps N] [--left] [--seconds S] [--cpu-copy] [--capture-main | --scanout]\n"
+            "       sudo pectin-amdgpu desktop [--fps N] [--left] [--seconds S] [--cpu-copy] [--capture-main | --scanout [--full-frames]]\n"
             "       sudo pectin-amdgpu snapshot FILE.ppm   (what CRTC 0 shows)\n"
             "                                         (macOS: extend the desktop onto the card; frames go by GPU DMA\n"
             "                                          after gfx-init, else or with --cpu-copy by CPU stores)\n"
@@ -1647,7 +1755,7 @@ int main(int argc, char **argv) {
     const char *fwDir = "firmware", *chip = nullptr, *check = "fill-buffer";
     bool directLoad = false;
     int connectorIndex = -1;
-    bool hdmi = false, left = false, cpuCopy = false, captureMain = false, scanout = false;
+    bool hdmi = false, left = false, cpuCopy = false, captureMain = false, scanout = false, fullFrames = false;
     uint32_t sclkMHz = 0, mclkMHz = 0;
     int pcieGen = 0;
     int fanPct = -1;
@@ -1686,6 +1794,7 @@ int main(int argc, char **argv) {
         else if (a == "--cpu-copy") cpuCopy = true;
         else if (a == "--capture-main") captureMain = true;
         else if (a == "--scanout") scanout = true;
+        else if (a == "--full-frames") fullFrames = true;
         else if ((a[0] != '-' || a == "-") && command && !video.path) video.path = argv[i];
         else if (a[0] != '-' && !command) command = argv[i];
         else usage();
@@ -1779,7 +1888,7 @@ int main(int argc, char **argv) {
                                 dev.rd(mmGRPH_PRIMARY_SURFACE_ADDRESS);
         if (scanout) {
             const bool ok = dmadesk::open(scanMc, so.W, so.H, so.pitch);
-            const int r = ok ? dmadesk::scanout_mirror(dev, video.fps, video.seconds) : 1;
+            const int r = ok ? dmadesk::scanout_mirror(dev, video.fps, video.seconds, !fullFrames) : 1;
             atom::destroy(ctx);
             return r;
         }
