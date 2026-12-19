@@ -54,8 +54,10 @@
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/Scalar/DeadStoreElimination.h"
 #include "llvm/Transforms/Scalar/EarlyCSE.h"
+#include "llvm/Transforms/Scalar/LoopUnrollPass.h"
 #include "llvm/Transforms/Scalar/SROA.h"
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
+#include "llvm/Transforms/Utils/LoopSimplify.h"
 #include "llvm/Transforms/Utils/LowerSwitch.h"
 
 using namespace llvm;
@@ -84,6 +86,65 @@ keep_inf_nan_semantics(Module &m)
       }
    }
 }
+
+/* simdgroup_matrix kernels (ggml's mul_mm) keep their 8x8 tiles in small thread-memory arrays
+ * (ma[4], mb[2], mc[8]) filled and consumed by constant-count loops that Apple's frontend leaves
+ * rolled. air2nir can only keep such a tile as SSA, and read A rows / B columns lazily straight
+ * from threadgroup memory instead of gathering them with lane shuffles, when the loads and the
+ * multiply-accumulates are straight-line code over constant indices. So loops that contain
+ * simdgroup_matrix calls and run a small constant number of times are marked for full unrolling
+ * (any earlier loop metadata, such as unroll.disable, is replaced); the unroller then runs only on
+ * marked loops, and SROA turns the arrays into values. Modules without simdgroup_matrix calls
+ * (everything V3D runs) take none of this. */
+static bool
+is_matrix_call(const Instruction &i)
+{
+   const CallBase *cb = dyn_cast<CallBase>(&i);
+   const Function *callee = cb ? cb->getCalledFunction() : nullptr;
+   return callee && callee->getName().starts_with("air.simdgroup_matrix_");
+}
+
+static bool
+module_uses_simdgroup_matrix(const Module &m)
+{
+   for (const Function &f : m)
+      if (f.isDeclaration() && f.getName().starts_with("air.simdgroup_matrix_") && !f.use_empty())
+         return true;
+   return false;
+}
+
+struct MarkMatrixLoopsForUnroll : PassInfoMixin<MarkMatrixLoopsForUnroll> {
+   PreservedAnalyses run(Function &f, FunctionAnalysisManager &fam)
+   {
+      if (f.isDeclaration())
+         return PreservedAnalyses::all();
+      LoopInfo &li = fam.getResult<LoopAnalysis>(f);
+      ScalarEvolution &se = fam.getResult<ScalarEvolutionAnalysis>(f);
+      LLVMContext &ctx = f.getContext();
+      for (Loop *l : li.getLoopsInPreorder()) {
+         unsigned trips = se.getSmallConstantTripCount(l);
+         if (trips == 0 || trips > 64)
+            continue;
+         bool has = false;
+         for (BasicBlock *bb : l->blocks()) {
+            for (Instruction &i : *bb)
+               if (is_matrix_call(i)) {
+                  has = true;
+                  break;
+               }
+            if (has)
+               break;
+         }
+         if (!has)
+            continue;
+         Metadata *ops[] = {nullptr, MDNode::get(ctx, MDString::get(ctx, "llvm.loop.unroll.full"))};
+         MDNode *id = MDNode::getDistinct(ctx, ops);
+         id->replaceOperandWith(0, id);
+         l->setLoopID(id);
+      }
+      return PreservedAnalyses::all();
+   }
+};
 
 extern "C" int
 mf_air_run_cleanup_passes(LLVMModuleRef mod)
@@ -157,6 +218,15 @@ mf_air_run_cleanup_passes(LLVMModuleRef mod)
    fpm.addPass(DSEPass());
    fpm.addPass(LowerSwitchPass());
    fpm.addPass(SimplifyCFGPass());
+   if (module_uses_simdgroup_matrix(*m)) {
+      fpm.addPass(LoopSimplifyPass());   /* preheaders/dedicated exits for trip counts */
+      fpm.addPass(MarkMatrixLoopsForUnroll());
+      fpm.addPass(LoopUnrollPass(LoopUnrollOptions(2, /*OnlyWhenForced=*/true, /*ForgetSCEV=*/false)));
+      fpm.addPass(SROAPass(SROAOptions::PreserveCFG));
+      fpm.addPass(EarlyCSEPass(/*UseMemorySSA=*/false));
+      fpm.addPass(InstCombinePass());
+      fpm.addPass(SimplifyCFGPass());
+   }
 
    ModulePassManager mpm;
    mpm.addPass(GlobalOptPass());
