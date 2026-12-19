@@ -12515,11 +12515,13 @@ static void rv_ws_air_census(const RvWsAir *w, PectinV3DTexture *dst, uint32_t v
 /* AIR draw capture (for replaying on the RX 580: graphics/polaris/air_capture.h, polaris-metal-test
  * --air-replay): while /private/tmp/pectin_ws_aircap holds "COUNT [STRIDE]", the next COUNT AIR draws
  * (every STRIDE-th) into RGBA16F / BGRA8 / RGBA8 targets are written to /private/tmp/air_cap, each drawn
- * in a pass of its own with the V3D idle before and after. The flag file is removed once read. */
+ * in a pass of its own with the V3D idle before and after. Remove the flag file to capture again. */
 #include "../polaris/air_capture.h"
 extern int mkdir(const char *path, unsigned short mode);
 extern int unlink(const char *path);
-static struct { int left, stride, skip; uint32_t seq; uint64_t checkAt; } gAirCap;
+/* WindowServer can't remove the flag file (another user's file in sticky /private/tmp): after a capture the
+ * file must be gone once before it arms again */
+static struct { int left, stride, skip, needGone; uint32_t seq; uint64_t checkAt; } gAirCap;
 typedef struct {
     struct aircap_head h;
     const void *vbc, *fbc;
@@ -12537,7 +12539,10 @@ static int rv_aircap_armed(void) {
     if (!gAirCap.left && now - gAirCap.checkAt > 27000000ull) {   /* ~0.5 s at 54 MHz */
         gAirCap.checkAt = now;
         const int fd = open("/private/tmp/pectin_ws_aircap", 0);
-        if (fd >= 0) {
+        if (fd < 0) gAirCap.needGone = 0;
+        else if (gAirCap.needGone) close(fd);
+        else {
+            gAirCap.needGone = 1;
             char b[32];
             const long n = read(fd, b, sizeof(b) - 1);
             close(fd);

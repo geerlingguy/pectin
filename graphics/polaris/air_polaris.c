@@ -46,7 +46,7 @@
 #include "mfcs_tex_lower.inc"
 
 _Static_assert(sizeof(struct airp_header) == AIRP_HEADER_BYTES, "airp_header layout");
-_Static_assert(AIRP_PARAM_BYTES == PARAM_BYTES, "texture parameter block");
+_Static_assert(PARAM_BYTES <= AIRP_MIP_TABLE, "texture parameter block");
 
 struct airp_pipeline {
    char name[200];
@@ -892,8 +892,10 @@ build_fs(const struct airp_pipeline *p, const struct airp_key *k, char *err, siz
       ralloc_free(s);
       return NULL;
    }
+   uint32_t mip_used = 0;   /* levels past 0 come from the parameter block's mip table (AIRP_MIP_TABLE) */
    struct lower_ctx lc = {.tex_fmt = tfmt, .tex_swz = tswz, .smp = smp, .ubo = true, .unbound_zero = true,
-                          .tex_mem_base = AIRP_SLOT_TEX0, .tex_param_base = 0, .err = err, .err_size = errlen};
+                          .tex_mem_base = AIRP_SLOT_TEX0, .tex_param_base = 0, .mip_used = &mip_used,
+                          .mip_slot_base = 0, .err = err, .err_size = errlen};
    NIR_PASS(_, s, nir_shader_instructions_pass, lower_instr, nir_metadata_none, &lc);
    if (lc.failed) {
       ralloc_free(s);
@@ -1314,3 +1316,5 @@ airp_selftest(bool print_nir)
    }
    return bad;
 }
+
+_Static_assert(RP_MIP_TABLE == AIRP_MIP_TABLE && RP_MIP_SLOT_BYTES == AIRP_MIP_SLOT_BYTES, "air_polaris.h mip table");

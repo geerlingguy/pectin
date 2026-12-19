@@ -1362,6 +1362,16 @@ static int air_replay(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *dir)
             memcpy(tb[t].contents, tex[t], h.tex_bytes[t]);
             uint32_t *pw = (uint32_t *)prm.contents + (16 + 16 * t) / 4;
             pw[0] = tx->width; pw[1] = tx->height; pw[2] = tx->pitch; pw[3] = tx->layers > 1 ? tx->layers : 1;
+            const uint32_t lvls = tx->levels > 1 ? (tx->levels < MFCS_MAX_LEVELS ? tx->levels : MFCS_MAX_LEVELS) : 1;
+            uint32_t *mt = (uint32_t *)prm.contents + (AIRP_MIP_TABLE + t * AIRP_MIP_SLOT_BYTES) / 4;
+            for (uint32_t l = 0; l < MFCS_MAX_LEVELS; l++) {   /* as captured: level offsets from level 0 */
+                const uint32_t cl = l < lvls ? l : lvls - 1u;
+                mt[l * 4 + 0] = tx->width >> cl ? tx->width >> cl : 1;
+                mt[l * 4 + 1] = tx->height >> cl ? tx->height >> cl : 1;
+                mt[l * 4 + 2] = cl ? tx->level_pitch[cl] : tx->pitch;
+                mt[l * 4 + 3] = cl ? tx->level_offset[cl] : 0;
+            }
+            mt[15 * 4] = lvls - 1u;
         }
         const size_t dstBytes = (size_t)hd.dst_pitch * h.dst_height;
         id<MTLBuffer> dst = [dev newBufferWithLength:(dstBytes + 4095) & ~(size_t)4095 options:MTLResourceStorageModeShared];
@@ -1432,6 +1442,20 @@ static int air_replay(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *dir)
                 } else chgOk += changed;
                 if (d > worst) worst = d;
             }
+        if (badPx)
+            for (int t = 0; t < AIRP_MAX_TEX; t++) {
+                if (!key.tex_format[t]) continue;
+                const struct mfcs_texture *tx = &st->fs.textures[t];
+                printf("    texture %d: %ux%u pf %u, %u levels, pitch %u, swizzle %08x\n", t, tx->width, tx->height,
+                       tx->pixel_format, tx->levels, tx->pitch, tx->swizzle);
+            }
+        if (badPx)
+            for (int s = 0; s < 16; s++)
+                if (key.smp[s].valid)
+                    printf("    sampler %d: min %u mag %u mip %u addr %u/%u norm %u lod %u [%.2f, %.2f] aniso %u\n", s,
+                           key.smp[s].min_linear, key.smp[s].mag_linear, key.smp[s].mip, key.smp[s].addr_s,
+                           key.smp[s].addr_t, key.smp[s].normalized, key.smp[s].lod_clamp, key.smp[s].lod_min,
+                           key.smp[s].lod_max, key.smp[s].max_aniso);
         k->px += px; k->badPx += badPx; k->chgPx += chg; k->chgOk += chgOk;
         if (worst > k->worst) k->worst = worst;
         if (!ok || badPx) { k->badDraws++; bad++; }

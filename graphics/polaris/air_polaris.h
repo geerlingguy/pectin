@@ -20,7 +20,7 @@
  *   vertex kernel: the vertex function's buffers at their own slots (< AIRP_SLOT_PARAM), the header,
  *     the vertex-out buffer, the index list (u16 / u32 as the key says, starting at the draw's first);
  *   fragment kernel: the fragment function's buffers at their own slots (< AIRP_SLOT_TEX0), texture t's
- *     memory (pixel 0, 0) at AIRP_SLOT_TEX0 + t, its parameters in the parameter block, the header, the
+ *     memory (level 0 pixel 0, 0) at AIRP_SLOT_TEX0 + t, its parameters and mip table in the parameter block, the header, the
  *     vertex-out buffer, the destination (pixel 0, 0).
  * A slot whose bit is in the key's in_place mask is not bound: its memory is V3D memory read in place
  * through the V3D's page table (the header's va / size for that slot), as mfws_polaris does.
@@ -48,7 +48,12 @@ enum {
    /* vertex-out: per 32 vertices int32 bounds x0, y0, x1, y1 (inclusive pixels, a vertex behind the eye: all),
     * then the vertices from here */
    AIRP_VOUT_BASE = 2048,
-   AIRP_PARAM_BYTES = 16 + 16 * 16,
+   /* parameter block: texture t at 16 + 16 t (width, height, pitch, images), then from AIRP_MIP_TABLE per
+    * texture t AIRP_MIP_SLOT_BYTES: levels 0..14 (width, height, pitch, byte offset from level 0; levels past
+    * the texture's last repeat it) and in entry 15 the last level (as mfrp's render stages have it) */
+   AIRP_MIP_TABLE = 768,
+   AIRP_MIP_SLOT_BYTES = 256,
+   AIRP_PARAM_BYTES = AIRP_MIP_TABLE + 16 * AIRP_MIP_SLOT_BYTES,
 };
 
 /* Slot AIRP_SLOT_HDR (both kernels). */
