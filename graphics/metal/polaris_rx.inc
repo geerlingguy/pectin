@@ -462,7 +462,7 @@ static RxSurf *rx_texcache(uint32_t handle, uint32_t va, uint32_t bytes, uint64_
 }
 
 /* AIR draws on the card (below) */
-static struct { uint64_t draws, declined, compiling, failed, vbytes, dstInPlace, mirBytes; uint64_t mirKind[3][2]; uint32_t mirMax[3]; } gRxAir;
+static struct { uint64_t draws, declined, compiling, failed, vbytes, dstInPlace, mirBytes; uint64_t mirKind[4][2]; uint32_t mirMax[4]; int wholeVb; uint64_t wholeVbAt; } gRxAir;
 
 static void rx_log(void) {
     const uint64_t now = mach_absolute_time();
@@ -505,10 +505,11 @@ static void rx_log(void) {
                      gRxAir.mirBytes / 1e6);
     if (gRx.logAt && gRxAir.mirBytes)
         mfws_rx_logf("rx air mirrors: vertex range %llu %.1f MB (max %u B), function size %llu %.1f MB (max %u B), "
-                     "rest of binding %llu %.1f MB (max %u B)",
+                     "rest of binding %llu %.1f MB (max %u B), vertex elements %llu %.1f MB (max %u B)",
                      (unsigned long long)gRxAir.mirKind[0][0], gRxAir.mirKind[0][1] / 1e6, gRxAir.mirMax[0],
                      (unsigned long long)gRxAir.mirKind[1][0], gRxAir.mirKind[1][1] / 1e6, gRxAir.mirMax[1],
-                     (unsigned long long)gRxAir.mirKind[2][0], gRxAir.mirKind[2][1] / 1e6, gRxAir.mirMax[2]);
+                     (unsigned long long)gRxAir.mirKind[2][0], gRxAir.mirKind[2][1] / 1e6, gRxAir.mirMax[2],
+                     (unsigned long long)gRxAir.mirKind[3][0], gRxAir.mirKind[3][1] / 1e6, gRxAir.mirMax[3]);
     if (gRx.logAt) {
         char line[3072];
         int at = snprintf(line, sizeof(line), "rx lost by:");
@@ -1013,6 +1014,14 @@ static int rx_air(const RxAirRec *a, int op) {
     if (st->has_blend_color) memcpy(h.blend_color, st->blend_color, sizeof(h.blend_color));
     uint32_t vlo = 0, vhi = 0;
     rx_air_vrange(a, &vlo, &vhi);
+    const uint64_t tnow = mach_absolute_time();
+    if (tnow - gRxAir.wholeVbAt > 27000000ull) { /* ~0.5 s: A/B, whole bindings as before */
+        gRxAir.wholeVbAt = tnow;
+        const int fd = open("/private/tmp/pectin_ws_rx_air_wholevb", 0);
+        if (fd >= 0) close(fd);
+        if ((fd >= 0) != gRxAir.wholeVb) mfws_rx_logf("mfws: RX AIR whole vertex bindings %s", fd >= 0 ? "on" : "off");
+        gRxAir.wholeVb = fd >= 0;
+    }
     uint32_t off[2][16], len[2][16], src[2][16];
     uint32_t total = AIRP_HEADER_BYTES + AIRP_PARAM_BYTES;
     for (int s = 0; s < 2; s++)
@@ -1030,7 +1039,8 @@ static int rx_air(const RxAirRec *a, int op) {
             if (!a->buf[s][i]) return 0;   /* a buffer the function reads is not bound */
             uint32_t n = a->bufBytes[s][i], from = 0;
             const BOOL mir = !s && (k.in_place & (1u << i)) && a->mirBuf[i];
-            int kind = 2; /* mirror statistics: 0 vertex range, 1 the function's buffer size, 2 rest of the binding */
+            int kind = 2; /* mirror statistics: 0 vertex range, 1 the function's buffer size, 2 rest of the binding,
+                           * 3 vertex elements by AIR's element size */
             const uint32_t air = s ? p->info.fs_buffer_size[i] : p->info.vs_buffer_size[i];
             if (!s && (p->info.attr_buffers & (1u << i)) && p->d.layout[i].step_function == 1) {
                 uint32_t stride = p->d.layout[i].stride;
@@ -1045,6 +1055,14 @@ static int rx_air(const RxAirRec *a, int op) {
                     if (!mir) h.vbias[i] = from;
                 }
             } else if (air && air < n) { n = air; kind = 1; }
+            else if (!s && !air && !gRxAir.wholeVb && p->info.vs_buffer_elem[i] && p->info.vs_buffer_elem[i] <= 4096u &&
+                     (!dr->instance_count || dr->instance_count == 1)) {
+                /* a pointer into an array of vertices ([[vertex_id]]-indexed in QuartzCore's shaders): only this
+                 * draw's elements (VS-10: copies to the binding's end were 6.75 GB of 6.75 GB) */
+                const uint64_t el = p->info.vs_buffer_elem[i], to = (uint64_t)(vhi + 1u) * el;
+                const uint32_t f = mir ? (uint32_t)((uint64_t)vlo * el) : 0u;
+                if (to < n && f < to) { from = f; n = (uint32_t)(to - f); kind = 3; }
+            }
             if (mir) { /* in place once the range it reads is in the mirror */
                 gRxAir.mirKind[kind][0]++; gRxAir.mirKind[kind][1] += n;
                 if (n > gRxAir.mirMax[kind]) gRxAir.mirMax[kind] = n;

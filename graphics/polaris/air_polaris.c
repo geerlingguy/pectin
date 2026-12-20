@@ -173,6 +173,7 @@ airp_create(const struct mfrp_pipeline_desc *d, char *err, size_t errlen)
    for (unsigned i = 0; i < 31; i++) {
       in->vs_buffer_size[i] = p->vsi.buffer_size[i];
       in->fs_buffer_size[i] = p->fsi.buffer_size[i];
+      in->vs_buffer_elem[i] = p->vsi.buffer_elem[i];
    }
    for (unsigned loc = 0; loc < MFRP_MAX_ATTRS; loc++) {
       if (!(p->vsi.vertex_input_mask >> loc & 1))

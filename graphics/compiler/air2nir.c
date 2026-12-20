@@ -949,8 +949,11 @@ bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md)
             a->res = loc;
             a->offset = nir_imm_int(b, 0);
             c->info->buffer_mask |= 1u << loc;
-            if (loc < 31)
+            if (loc < 31) {
                c->info->buffer_size[loc] = sz >= 0 ? (uint32_t)md_int(ops[sz + 1], 0) : 0;
+               const int ts = md_find(ops, n, "air.arg_type_size");
+               c->info->buffer_elem[loc] = ts >= 0 ? (uint32_t)md_int(ops[ts + 1], 0) : 0;
+            }
          }
       } else if (!strcmp(kind, "air.texture")) {
          new_val(c, arg, AV_TEXTURE)->res = loc;

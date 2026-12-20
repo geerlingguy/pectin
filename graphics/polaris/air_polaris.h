@@ -114,6 +114,8 @@ struct airp_info {
    uint32_t fs_samplers;
    uint32_t varyings;       /* vertex-out stride = (1 + varyings) * 16 */
    bool reads_dst;          /* blending or [[color(0)]]: the destination is read */
+   uint32_t vs_buffer_elem[31]; /* AIR's element size of each vertex buffer pointer (0 unknown); last: older
+                                 * bundles' info is shorter */
 };
 const struct airp_info *airp_info(const struct airp_pipeline *p);
 
