@@ -22,11 +22,22 @@ static inline void pectin_buffer_action(mach_port_t connection, unsigned method,
     IOConnectCallScalarMethod(connection, method, &handle, 1, NULL, NULL);
 }
 
+/* BO handles that were ever an IOSurface import (other processes and the kernel can read those without the
+ * plug-in knowing). Never cleared: a reused handle only stays on the safe side. Handles past the map count. */
+#define PECTIN_IOS_HANDLES 65536u
+static uint32_t gPectinIosHandle[PECTIN_IOS_HANDLES / 32u];
+static inline bool pectin_handle_was_iosurface(uint32_t handle) {
+    return handle >= PECTIN_IOS_HANDLES ||
+           (__atomic_load_n(&gPectinIosHandle[handle / 32u], __ATOMIC_RELAXED) >> (handle % 32u) & 1u);
+}
+
 static inline bool pectin_import(mach_port_t connection, uint32_t surface, uint32_t *handle,
                                   uint32_t *address) {
     PectinGpuBuffer buffer;
     if (!connection || !surface || !pectin_buffer(connection, PECTIN_IMPORT_SURFACE, surface, &buffer))
         return false;
+    if (buffer.handle < PECTIN_IOS_HANDLES)
+        __atomic_fetch_or(&gPectinIosHandle[buffer.handle / 32u], 1u << (buffer.handle % 32u), __ATOMIC_RELAXED);
     *handle = buffer.handle;
     *address = buffer.gpuVa;
     return true;

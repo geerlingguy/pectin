@@ -86,6 +86,10 @@ static struct {
     uint64_t texCheckAt, seenTick;
     struct { const char *why; uint64_t n, bytes; } lost[24];  /* writer syncs that forgot a copy's contents */
     struct { uint32_t handle, pitch, rows; uint64_t n, bytes; } lostDst[8];
+    /* /private/tmp/pectin_ws_rx_presentios (A/B): present's read-all writes back only surfaces that were ever an
+     * IOSurface import (others can read those without a sync); the rest stay on the card until a sync asks */
+    int presentIos;
+    uint64_t presentIosAt, wbIos[2], wbPriv[2], wbKept[2]; /* read-all write-backs: count, bytes */
     int noTexCache;          /* textures are always read in place unless /private/tmp/pectin_ws_rx_texcache exists:
                               * an app's surface can change without a new generation (stale Terminal text, round 2) */
     uint64_t throughAt;
@@ -536,6 +540,10 @@ static void rx_log(void) {
                                gRx.lostDst[i].pitch, gRx.lostDst[i].rows, (unsigned long long)gRx.lostDst[i].n,
                                gRx.lostDst[i].bytes / 1e6);
         mfws_rx_logf("%s", line);
+        mfws_rx_logf("rx read-all: IOSurfaces %llu %.1f MB, private %llu %.1f MB written back; private %llu %.1f MB "
+                     "left on the card (presentios)", (unsigned long long)gRx.wbIos[0], gRx.wbIos[1] / 1e6,
+                     (unsigned long long)gRx.wbPriv[0], gRx.wbPriv[1] / 1e6, (unsigned long long)gRx.wbKept[0],
+                     gRx.wbKept[1] / 1e6);
         at = snprintf(line, sizeof(line), "rx read-all wrote back:");
         for (int i = 0; i < 8 && at < (int)sizeof(line) - 80; i++)
             if (gRx.presentWb[i].n)
@@ -661,6 +669,17 @@ static void rx_lost(const char *why, const RxSurf *s) {
 }
 
 static void rx_sync(const struct mfws_rx_draw *r) {
+    if (r->nhandles == 0 && r->reads) {
+        const uint64_t now = mach_absolute_time();
+        if (now - gRx.presentIosAt > 12000000ull) { /* ~0.5 s */
+            gRx.presentIosAt = now;
+            const int fd = open("/private/tmp/pectin_ws_rx_presentios", 0);
+            if (fd >= 0) close(fd);
+            if ((fd >= 0) != gRx.presentIos)
+                mfws_rx_logf("mfws: RX present writes back %s", fd >= 0 ? "IOSurfaces only" : "everything");
+            gRx.presentIos = fd >= 0;
+        }
+    }
     RxSurf *hit[RX_SURFS];
     int n = 0;
     BOOL wait = r->drop || (r->nhandles == 0 && gRx.ninplace > 0), hadDirty = NO;
@@ -672,6 +691,15 @@ static void rx_sync(const struct mfws_rx_draw *r) {
         for (unsigned k = 0; k < r->nhandles && !match; k++) match = r->handles[k] && r->handles[k] == s->handle;
         if (!match) continue;
         if (r->nhandles == 0 && r->reads && s->scan) continue; /* present's "read all": only the card shows it */
+        if (r->nhandles == 0 && r->reads && s->dirty) {
+            const uint64_t b = (uint64_t)(s->x1 - s->x0) * (s->y1 - s->y0);
+            if (!pectin_handle_was_iosurface(s->handle)) {
+                if (gRx.presentIos) { gRx.wbKept[0]++; gRx.wbKept[1] += b; continue; }
+                gRx.wbPriv[0]++; gRx.wbPriv[1] += b;
+            } else {
+                gRx.wbIos[0]++; gRx.wbIos[1] += b;
+            }
+        }
         wait |= s->dirty;
         hadDirty |= s->dirty;
         if (r->nhandles == 0 && r->reads && s->dirty) {
