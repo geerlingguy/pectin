@@ -471,7 +471,7 @@ static RxSurf *rx_texcache(uint32_t handle, uint32_t va, uint32_t bytes, uint64_
 }
 
 /* AIR draws on the card (below) */
-static struct { uint64_t draws, declined, compiling, failed, vbytes, dstInPlace, mirBytes; uint64_t mirKind[4][2]; uint32_t mirMax[4]; int wholeVb; uint64_t wholeVbAt; } gRxAir;
+static struct { uint64_t draws, declined, compiling, failed, vbytes, dstInPlace, mirBytes, compileWaits; double compileWaitMs; uint64_t mirKind[4][2]; uint32_t mirMax[4]; int wholeVb; uint64_t wholeVbAt; } gRxAir;
 
 static void rx_log(void) {
     const uint64_t now = mach_absolute_time();
@@ -512,6 +512,9 @@ static void rx_log(void) {
                      (unsigned long long)gRxAir.draws, (unsigned long long)gRxAir.dstInPlace,
                      (unsigned long long)gRxAir.compiling, (unsigned long long)gRxAir.declined, gRxAir.vbytes / 1e6,
                      gRxAir.mirBytes / 1e6);
+    if (gRx.logAt && gRxAir.compileWaits)
+        mfws_rx_logf("rx air: %llu draws waited %.1f ms for their kernels' compiles", (unsigned long long)gRxAir.compileWaits,
+                     gRxAir.compileWaitMs);
     if (gRx.logAt && gRxAir.mirBytes)
         mfws_rx_logf("rx air mirrors: vertex range %llu %.1f MB (max %u B), function size %llu %.1f MB (max %u B), "
                      "rest of binding %llu %.1f MB (max %u B), vertex elements %llu %.1f MB (max %u B)",
@@ -947,7 +950,40 @@ static id gRxAirVout;
 static uint64_t gRxAirVoutBytes;
 
 /* op 0: can it be drawn now (no side effects but starting compiles); op 1: queue it (the V3D is drained). */
+/* /private/tmp/pectin_ws_rx_air_waitcompile (A/B, round WR-3): a draw whose kernels are still being translated or
+ * compiled waits for them (up to 1 s) instead of going to the V3D. Bad frames came right after compiles. */
+static int rx_air_wait_compile(void) {
+    static uint64_t at;
+    static int on;
+    const uint64_t now = mach_absolute_time();
+    if (!at || rx_ms(now - at) > 500.0) {
+        at = now;
+        const int fd = open("/private/tmp/pectin_ws_rx_air_waitcompile", 0);
+        if (fd >= 0) close(fd);
+        if ((fd >= 0) != on) mfws_rx_logf("mfws: RX AIR draws %s for their compiles", fd >= 0 ? "wait" : "don't wait");
+        on = fd >= 0;
+    }
+    return on;
+}
+
 static int rx_air(const RxAirRec *a, int op) {
+    if (!op && rx_air_wait_compile()) {
+        const uint64_t t0 = mach_absolute_time();
+        for (;;) {
+            RxAirPipe *q = rx_air_pipe(a);
+            const RxAirPipe *slot = (const RxAirPipe *)*a->slot;
+            if (!slot || __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) < 0) break;
+            if (q) {
+                struct airp_key k;
+                id vs = nil, fs = nil;
+                if (!rx_air_key(a, q, &k) || rx_air_variant(q, &k, &vs, &fs) != 0) break;
+            }
+            if (rx_ms(mach_absolute_time() - t0) > 1000.0) break;
+            usleep(500u);
+        }
+        const double ms = rx_ms(mach_absolute_time() - t0);
+        if (ms > 1.0) { gRxAir.compileWaits++; gRxAir.compileWaitMs += ms; }
+    }
     RxAirPipe *p = rx_air_pipe(a);
     if (!p) { gRxAir.compiling += op; return 0; }
     struct airp_key k;
