@@ -23,6 +23,7 @@
 #include "boot_device.hpp"
 #include "eth_rp1_macb.hpp"
 #include "platform.hpp"
+#include "apple_block_raw.hpp"
 #include "nvme_bcm2712.hpp"
 #include "sdhci_bcm2712.hpp"
 #include "vc_mailbox.hpp"
@@ -656,13 +657,19 @@ const char *resolve_root_disk(StartupDisk &ref, uint8_t (&uuid)[16]) noexcept {
     // Every link from the GPT partition to its physical provider must be unique.
     constexpr const char *kProviderClasses[] = {"IOGUIDPartitionScheme", "IOMedia", "IOBlockStorageDriver"};
     IORegistryEntry *entry = media;
+    IORegistryEntry *whole = nullptr;  // the whole-disk IOMedia, for Apple-driven disks
     for (const char *expected : kProviderClasses) {
         IORegistryEntry *parent = kpi_IORegistryEntry_copyParentEntry(entry, kpi_gIOServicePlane);
         const bool ok = parent && kpi_IORegistryEntry_isParent(entry, parent, kpi_gIOServicePlane, true) &&
                         kpi_OSMetaClassBase_metaCast(parent, expected);
+        if (ok && expected == kProviderClasses[2]) {
+            kpi_OSObject_retain(reinterpret_cast<OSObject *>(entry));
+            whole = entry;
+        }
         release_registry_object(entry);
         if (!ok) {
             release_registry_object(parent);
+            release_registry_object(whole);
             return "startup media has an unexpected or ambiguous provider chain";
         }
         entry = parent;
@@ -680,9 +687,15 @@ const char *resolve_root_disk(StartupDisk &ref, uint8_t (&uuid)[16]) noexcept {
             ref.read = sdhci::raw_read;
             ref.write = sdhci::raw_write;
             ref.sync = sdhci::raw_sync_cache;
+        } else if (apple_block::raw_disk_for_driver(entry, whole, ref)) {
+            ref.name = "USB";
+            ref.read = apple_block::raw_read;
+            ref.write = apple_block::raw_write;
+            ref.sync = apple_block::raw_sync_cache;
         }
     }
     release_registry_object(provider);
+    release_registry_object(whole);
     release_registry_object(entry);
     if (!ref.name) return "no live startup storage provider";
     g_st.root_media_id = media_id;
@@ -1025,24 +1038,31 @@ void init() noexcept {
     mem_copy(id_input, mac, 6u);
     for (uint32_t i = 0; i < 4u; ++i) id_input[6u + i] = static_cast<uint8_t>(tel.board_rev >> (8u * i));
 
-    platform::ScopedIoLock guard(lk);
-    g_st.rebind = (rebind == 1);
-    g_st.store_wait_sec = static_cast<uint32_t>(wait_sec);
-    g_st.disabled = have_flag && disabled == 0;
-    if (mac_ok) {
-        sha256_tagged(pectin::store_v1::identity, id_input, sizeof(id_input), nullptr, 0u, g_st.identity);
-        /* Stored in the metadata so a drive moved to another board is detected (not a secret:
-         * it is a hash of the identity, which itself is derived from public board data). */
-        uint8_t check[32];
-        sha256_tagged(pectin::store_v1::keycheck, g_st.identity, sizeof(g_st.identity), nullptr, 0u, check);
-        mem_copy(g_st.key_check, check, sizeof(g_st.key_check));
-        g_st.identity_ok = true;
+    {
+        platform::ScopedIoLock guard(lk);
+        g_st.rebind = (rebind == 1);
+        g_st.store_wait_sec = static_cast<uint32_t>(wait_sec);
+        g_st.disabled = have_flag && disabled == 0;
+        if (mac_ok) {
+            sha256_tagged(pectin::store_v1::identity, id_input, sizeof(id_input), nullptr, 0u, g_st.identity);
+            /* Stored in the metadata so a drive moved to another board is detected (not a secret:
+             * it is a hash of the identity, which itself is derived from public board data). */
+            uint8_t check[32];
+            sha256_tagged(pectin::store_v1::keycheck, g_st.identity, sizeof(g_st.identity), nullptr, 0u, check);
+            mem_copy(g_st.key_check, check, sizeof(g_st.key_check));
+            g_st.identity_ok = true;
+        }
+        g_st.entry_usec = now_usec();
+        __atomic_store_n(&g_st.entry_seen, true, __ATOMIC_RELEASE);
+        klog("[pectin:nv] init: identity %s (board rev %08x), wait %us%s%s\n", mac_ok ? "ok" : "UNAVAILABLE",
+             tel.board_rev, g_st.store_wait_sec, g_st.rebind ? ", rebind" : "", g_st.disabled ? ", disabled" : "");
+        if (g_st.disabled) {
+            decide_locked(Mode::Volatile, "pectin_nv=0");
+            return;
+        }
     }
-    g_st.entry_usec = now_usec();
-    __atomic_store_n(&g_st.entry_seen, true, __ATOMIC_RELEASE);
-    klog("[pectin:nv] init: identity %s (board rev %08x), wait %us%s%s\n", mac_ok ? "ok" : "UNAVAILABLE",
-         tel.board_rev, g_st.store_wait_sec, g_st.rebind ? ", rebind" : "", g_st.disabled ? ", disabled" : "");
-    if (g_st.disabled) decide_locked(Mode::Volatile, "pectin_nv=0");
+    // Apple's USB stack signals no attachment here, so watch for the startup media instead.
+    if (bootdev::booted_from_usb()) start_probe_once();
 }
 
 void on_startup_disk_attached() noexcept { start_probe_once(); }

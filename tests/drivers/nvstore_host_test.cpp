@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <uuid/uuid.h>
 
+#include "apple_block_raw.hpp"
 #include "boot_device.hpp"
 #include "nvstore_ean.hpp"
 #include "nvme_bcm2712.hpp"
@@ -177,6 +178,7 @@ OSDictionary *copy_root_media_matching(char *label, size_t len) noexcept {
     snprintf(label, len, "PARTUUID=%s", id);
     return reinterpret_cast<OSDictionary *>(&g_uuid_matching);
 }
+bool booted_from_usb() noexcept { return getenv("BOOTED_FROM_USB") != nullptr; }
 }  // namespace pectin::bootdev
 
 namespace pectin::mbox {
@@ -257,6 +259,22 @@ bool raw_write(const RawDiskRef &r, uint64_t lba, uint32_t n, const void *b) noe
 }
 bool raw_sync_cache(const RawDiskRef &r) noexcept { return fixture::raw_sync_cache(r); }
 }  // namespace pectin::sdhci
+
+// Apple's USB storage: the keystore binds the IOBlockStorageDriver and its whole-disk IOMedia.
+namespace pectin::apple_block {
+bool raw_disk_for_driver(IORegistryEntry *driver, const IORegistryEntry *whole, RawDiskRef &ref) noexcept {
+    if (reinterpret_cast<const RegistryFixture *>(driver) != &g_driver ||
+        reinterpret_cast<const RegistryFixture *>(whole) != &g_whole) return false;
+    return match_disk("USB", reinterpret_cast<const IORegistryEntry *>(&g_provider), ref);
+}
+bool raw_read(const RawDiskRef &r, uint64_t lba, uint32_t n, void *b) noexcept {
+    return fixture::raw_read(r, lba, n, b);
+}
+bool raw_write(const RawDiskRef &r, uint64_t lba, uint32_t n, const void *b) noexcept {
+    return fixture::raw_write(r, lba, n, b);
+}
+bool raw_sync_cache(const RawDiskRef &r) noexcept { return fixture::raw_sync_cache(r); }
+}  // namespace pectin::apple_block
 
 namespace pectin::eth {
 bool get_mac_address(uint8_t[6]) noexcept { return false; }

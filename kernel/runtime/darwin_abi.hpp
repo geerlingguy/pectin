@@ -332,6 +332,14 @@ int kpi_uuid_parse(const char *input, uint8_t out[16]);
 /* IOBlockStorageDevice */
 void kpi_IOBlockStorageDevice_ctor(void *self, const pectin::OSMetaClass *mc);
 bool kpi_IOBlockStorageDevice_init(void *self, pectin::OSDictionary *props);
+pectin::IOReturn kpi_IOStorage_read(void *self, void *client, uint64_t byteStart, pectin::IOMemoryDescriptor *buffer,
+                                    pectin::IOStorageAttributes *attributes, uint64_t *actualByteCount);
+pectin::IOReturn kpi_IOStorage_write(void *self, void *client, uint64_t byteStart, pectin::IOMemoryDescriptor *buffer,
+                                     pectin::IOStorageAttributes *attributes, uint64_t *actualByteCount);
+pectin::IOReturn kpi_IOBlockStorageDriver_synchronize(void *self, void *client, uint64_t byteStart,
+                                                      uint64_t byteCount, uint32_t options);
+bool kpi_IOService_isInactive(const void *self);
+uint64_t kpi_OSNumber_unsigned64BitValue(const void *self);
 
 /* IOUserClient, IOAccelerator, IOGPU, IOMobileFramebuffer, IOEthernetInterface */
 void kpi_IOUserClient_ctor(void *self, const pectin::OSMetaClass *mc);
