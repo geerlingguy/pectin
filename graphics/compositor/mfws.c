@@ -1328,6 +1328,8 @@ static struct {
 } g_rx; /* under g_lock */
 /* /private/tmp/pectin_ws_rx_stage_inplace: staged textures are read in place again (A/B) */
 static bool g_rx_stage_inplace;
+/* /private/tmp/pectin_ws_rx_syncall: every BO of an AIR draw is cache-synced before it (A/B) */
+static bool g_rx_syncall;
 
 /* Clean CPU cache lines to RAM: the RX 580 reads Pi RAM over PCIe without snooping them */
 static void
@@ -1452,6 +1454,7 @@ rx_poll_locked(void)
          logf_("mfws: RX 580 VRAM scanout %s", scan ? "on" : "off");
       g_rx.scanout = scan;
       g_rx_stage_inplace = on && stat("/private/tmp/pectin_ws_rx_stage_inplace", &st) == 0;
+      g_rx_syncall = on && stat("/private/tmp/pectin_ws_rx_syncall", &st) == 0;
       if (!on)
          rx_sync_locked(NULL, 0, true, false, "off");
    }
@@ -1511,8 +1514,11 @@ mfws_rx_air(const void *air, const uint32_t *handles, unsigned n, void (*before)
    wait_all_locked();
    int ok = 0;
    if (!g_dead) {
-      for (unsigned i = 0; i < n; i++)
-         cap_sync_locked(handles[i]); /* read in place unless the RX 580 has its own copy */
+      /* the hook syncs what the card reads in Pi RAM (mfws_rx_cache_sync); round VS-2: syncing every BO here,
+       * the whole desktop surface included, was 45% of WindowServer's main thread. syncall: the old way (A/B) */
+      if (g_rx_syncall)
+         for (unsigned i = 0; i < n; i++)
+            cap_sync_locked(handles[i]);
       r.op = MFWS_RX_AIR;
       ok = g_rx_fn(&r) != 0;
       g_rx.any = true;
@@ -1524,6 +1530,13 @@ mfws_rx_air(const void *air, const uint32_t *handles, unsigned n, void (*before)
       g_rx.air_declined++;
    pthread_mutex_unlock(&g_lock);
    return ok;
+}
+
+void
+mfws_rx_cache_sync(uint32_t handle)
+{
+   if (!g_rx_syncall)
+      cap_sync_locked(handle);
 }
 
 int
@@ -1540,8 +1553,7 @@ mfws_rx_scanout(const struct mfws_rx_scanout *sc)
    if (!sc) { /* stopped: the hook lets go of the card's display */
       pthread_mutex_lock(&g_lock);
       struct mfws_rx_draw r = { .op = MFWS_RX_SCANOUT, .air = NULL };
-      if (g_rx.any)
-         g_rx_fn(&r);
+      g_rx_fn(&r); /* also after RX compositing went off with it (round VS-2: the card kept a frozen frame) */
       pthread_mutex_unlock(&g_lock);
       return 0;
    }
@@ -1558,8 +1570,7 @@ mfws_rx_scanout(const struct mfws_rx_scanout *sc)
          pclear_submit_locked();
       wait_all_locked();
       if (!g_dead) {
-         cap_sync_locked(sc->handle);
-         struct mfws_rx_draw r = { .op = MFWS_RX_SCANOUT, .air = sc };
+         struct mfws_rx_draw r = { .op = MFWS_RX_SCANOUT, .air = sc }; /* the hook syncs if it uploads */
          ok = g_rx_fn(&r) != 0;
          g_rx.any = true;
       }
