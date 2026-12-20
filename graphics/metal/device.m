@@ -12756,13 +12756,37 @@ static void rv_ws_air_rx_before(void *ctx) {
     PectinV3DRenderCommandEncoder *e = (PectinV3DRenderCommandEncoder *)ctx;
     if (e->_airPass) rv_ws_air_pass_end(e);
 }
+/* Why AIR draws stayed on the V3D while the card takes them (logged with the rx lines, ~5 s): each one makes
+ * the card's copy of its target stale (round AIR-7: 1.8 GB of desktop surface "lost" to these). */
+static struct { const char *why; uint64_t n, px; } gRvAirV3d[12];
+static uint64_t gRvAirV3dLogAt, gRvAirRxOk;
+static void rv_air_v3d_note(const char *why, PectinV3DTexture *dst) {
+    if (!gRvAirRxOk) return; /* only while the card is taking AIR draws */
+    int k = 0;
+    while (k < 12 && gRvAirV3d[k].why && strcmp(gRvAirV3d[k].why, why)) k++;
+    if (k < 12) {
+        gRvAirV3d[k].why = why;
+        gRvAirV3d[k].n++;
+        gRvAirV3d[k].px += (uint64_t)dst->_width * dst->_height;
+    }
+    const uint64_t now = mach_absolute_time();
+    if (now - gRvAirV3dLogAt < 5 * 54000000ull) return;
+    gRvAirV3dLogAt = now;
+    char line[1024];
+    int at = snprintf(line, sizeof(line), "rx air left to the V3D:");
+    for (int i = 0; i < 12 && gRvAirV3d[i].why && at < (int)sizeof(line) - 100; i++)
+        at += snprintf(line + at, sizeof(line) - at, " [%s] %llu (targets %.0f Mpx);", gRvAirV3d[i].why,
+                       (unsigned long long)gRvAirV3d[i].n, gRvAirV3d[i].px / 1e6);
+    mfws_rx_logf("%s", line);
+}
 /* The draw on the RX 580 (polaris_rx.inc rx_air): YES = drawn there, the target's generation and damage marked. */
 static BOOL rv_ws_air_rx(PectinV3DRenderCommandEncoder *e, RvWsAir *w, PectinV3DTexture *dst,
                          const struct mfcs_texture *mt, const struct mfrp_draw_state *st, const struct mfrp_draw *dr,
                          id ibObj, NSUInteger ibo) {
     const uint32_t pf = (uint32_t)dst->_pixelFormat;
     /* the desktop's half-float surfaces only: those are what the card composites (round AIR-3) */
-    if (pf != 115 || !mt->handle || !mt->va || dst->_parentBuf) return NO;
+    if (pf != 115) { rv_air_v3d_note(pf == 80 ? "target BGRA8" : pf == 70 ? "target RGBA8" : "target other format", dst); return NO; }
+    if (!mt->handle || !mt->va || dst->_parentBuf) { rv_air_v3d_note("target without BO", dst); return NO; }
     RxAirRec a;
     memset(&a, 0, sizeof(a));
     a.slot = &w->rx;
@@ -12778,7 +12802,7 @@ static BOOL rv_ws_air_rx(PectinV3DRenderCommandEncoder *e, RvWsAir *w, PectinV3D
             if (!b->handle) continue;
             PectinV3DBuffer *o = s ? e->_fbufs[i] : e->_vbufs[i];
             const uint8_t *base = o ? (const uint8_t *)[o contents] : NULL;
-            if (!base) return NO;
+            if (!base) { rv_air_v3d_note("buffer without CPU bytes", dst); return NO; }
             a.buf[s][i] = base + (s ? e->_foffs[i] : e->_voffs[i]);
             a.bufBytes[s][i] = b->size;
             /* a host buffer's V3D mirror is only uploaded when a V3D pass is prepared (round AIR-4: stale
@@ -12795,7 +12819,7 @@ static BOOL rv_ws_air_rx(PectinV3DRenderCommandEncoder *e, RvWsAir *w, PectinV3D
     }
     if (dr->indexed) {
         const uint8_t *base = pectin_is_cls(ibObj, "PectinV3DBuffer") ? (const uint8_t *)[(PectinV3DBuffer *)ibObj contents] : NULL;
-        if (!base) return NO;
+        if (!base) { rv_air_v3d_note("index buffer", dst); return NO; }
         a.index = base + ibo;
     }
     a.dstHandle = mt->handle; a.dstVa = mt->va + mt->offset; a.dstPitch = mt->pitch; a.dstRows = mt->height;
@@ -12819,8 +12843,10 @@ static BOOL rv_ws_air_rx(PectinV3DRenderCommandEncoder *e, RvWsAir *w, PectinV3D
         if (!tx->handle) continue;
         /* a texture view of a host buffer reads its (stale) mirror: leave the draw to the V3D */
         PectinV3DTexture *tt = t < 16 ? e->_textures.fragment[t] : nil;
-        if (!tt || (tt->_parentBuf && tt->_parentBuf->_mirHandle && !(tt->_parentBuf->_boHandle && tt->_parentBuf->_gpuVa)))
+        if (!tt || (tt->_parentBuf && tt->_parentBuf->_mirHandle && !(tt->_parentBuf->_boHandle && tt->_parentBuf->_gpuVa))) {
+            rv_air_v3d_note("texture view of a host buffer", dst);
             return NO;
+        }
         a.texGen[t] = tx->gen;
         const uint32_t imgs = tx->layers > 1 ? tx->layers : 1;
         uint64_t end = (uint64_t)tx->pitch * tx->height * imgs;
@@ -12833,7 +12859,8 @@ static BOOL rv_ws_air_rx(PectinV3DRenderCommandEncoder *e, RvWsAir *w, PectinV3D
         a.texBytes[t] = end > 0xffffffffull ? 0xffffffffu : (uint32_t)end;
         sync[ns++] = tx->handle;
     }
-    if (!mfws_rx_air(&a, sync, ns, rv_ws_air_rx_before, e)) return NO;
+    if (!mfws_rx_air(&a, sync, ns, rv_ws_air_rx_before, e)) { rv_air_v3d_note("card declined or compiling", dst); return NO; }
+    gRvAirRxOk++;
     /* drawn into the RX 580's copy of the target: a new generation (the copy takes it: mfws_rx_note_gen) */
     rv_cs_mark(dst->_contents, 0);
     rv_tex_finish_gpu_draw(dst, 1, ++gPectinTexGen);
@@ -12980,6 +13007,7 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
     if (ready < 0) { rv_mirror_free(&mir); rv_ws_air_decline(pso, err); return NO; }
     if (ready == 0) { rv_mirror_free(&mir); rv_ws_air_compiling(pso); return NO; }
     /* On the RX 580 (polaris_rx.inc), when AIR draws go there and this kind of draw is compiled */
+    if (gIsWindowServer && texMirrors) rv_air_v3d_note("host texture (no BO)", dst);
     if (gIsWindowServer && !texMirrors && rv_ws_air_rx(e, w, dst, &mt, &st, &dr, ibObj, ibo)) {
         rv_mirror_free(&mir);
         mfws_census_air(0);
