@@ -1472,64 +1472,6 @@ static void pectin_note_present_reject(PectinV3DTexture *t, const char *where) {
                       gDisplay.mode.width, gDisplay.mode.height);
 }
 
-/* One V3D import per IOSurface in this process. Each import is its own BO (handle and V3D address) over the
- * same memory, and the RX 580's VRAM copies are kept by BO: what WindowServer drew through one texture of a
- * surface stayed in the card's copy of that BO while the desktop picture was converted from another BO's copy
- * (round WR-2/3: whole frames with the Dock or window chrome missing). Imports are counted; the last texture or
- * buffer to go releases the BO. The word "importshare" in /private/tmp/pectin_off: one import each again. */
-static int rv_off_word(const char *word);
-extern int mfws_rx_logf(const char *fmt, ...);
-typedef struct { uint32_t sid, handle, va, refs; } RvImport;
-static RvImport gRvImports[1024];
-static rv_sd_lock_t gRvImportLock;
-static uint64_t gRvImportShared, gRvImportNew;
-static BOOL rv_import_get(uint32_t sid, uint32_t *h, uint32_t *va) {
-    const BOOL share = !rv_off_word("importshare");
-    if (share) {
-        os_unfair_lock_lock(&gRvImportLock);
-        for (unsigned i = 0; i < sizeof(gRvImports) / sizeof(gRvImports[0]); ++i) {
-            RvImport *m = &gRvImports[i];
-            if (m->refs && m->sid == sid) {
-                m->refs++;
-                *h = m->handle; *va = m->va;
-                const uint64_t n = ++gRvImportShared;
-                os_unfair_lock_unlock(&gRvImportLock);
-                if (n <= 8 || (n & (n - 1)) == 0)
-                    mfws_rx_logf("mfws: IOSurface %u imported again: BO %u shared (%llu shared imports, %llu BOs)", sid,
-                                 *h, (unsigned long long)n, (unsigned long long)gRvImportNew);
-                return YES;
-            }
-        }
-        os_unfair_lock_unlock(&gRvImportLock);
-    }
-    if (!pectin_import(gDev.conn, sid, h, va)) return NO;
-    if (!share) return YES;
-    os_unfair_lock_lock(&gRvImportLock);
-    gRvImportNew++;
-    for (unsigned i = 0; i < sizeof(gRvImports) / sizeof(gRvImports[0]); ++i) {
-        RvImport *m = &gRvImports[i];
-        if (m->refs) continue;
-        *m = (RvImport){ sid, *h, *va, 1 };
-        break;
-    } /* table full: this import stays the texture's own (rv_import_put finds no entry) */
-    os_unfair_lock_unlock(&gRvImportLock);
-    return YES;
-}
-/* YES: the caller held the last reference to BO h (or its own import): it releases the BO */
-static BOOL rv_import_put(uint32_t h) {
-    if (!h) return YES;
-    BOOL last = YES;
-    os_unfair_lock_lock(&gRvImportLock);
-    for (unsigned i = 0; i < sizeof(gRvImports) / sizeof(gRvImports[0]); ++i) {
-        RvImport *m = &gRvImports[i];
-        if (!m->refs || m->handle != h) continue;
-        last = --m->refs == 0;
-        break;
-    }
-    os_unfair_lock_unlock(&gRvImportLock);
-    return last;
-}
-
 static inline uint32_t pectin_tex_ensure_gpu_va(PectinV3DTexture *tex) {
     if (!tex) return 0u;
     if (tex->_gpuVa) return tex->_gpuVa;
@@ -1541,7 +1483,7 @@ static inline uint32_t pectin_tex_ensure_gpu_va(PectinV3DTexture *tex) {
     if (tex->_iosurface && gDev.conn) {
         uint32_t sid = IOSurfaceGetID(tex->_iosurface);
         uint32_t h = 0, va = 0;
-        if (sid && rv_import_get(sid, &h, &va)) {
+        if (sid && pectin_import(gDev.conn, sid, &h, &va)) {
             tex->_boHandle = h;
             tex->_gpuVa = va;
             return va;
@@ -4014,7 +3956,7 @@ PECTIN_RESOLVE_FALLBACK
     }
     if (_iosurface) {
         /* the surface's memory: drop the V3D import, unlock, release; nothing to free */
-        if (_boHandle && _conn && rv_import_put(_boHandle)) {
+        if (_boHandle && _conn) {
             mfcs_invalidate_bo(_boHandle);
             uint64_t fh = _boHandle; IOConnectCallScalarMethod(_conn, 3, &fh, 1, NULL, NULL);
         }
@@ -4257,8 +4199,6 @@ PECTIN_RESOLVE_FALLBACK
         [super dealloc];
         return;
     }
-    /* another texture or buffer of the surface still uses the shared import (rv_import_get): the BO stays */
-    if (_boHandle && _iosurface && !rv_import_put(_boHandle)) { _boHandle = 0; _gpuVa = 0; }
     if (_boHandle) {
         mfrp_wait_resource(_boHandle);
         const uint32_t h = _boHandle;
@@ -13764,7 +13704,7 @@ static void pectin_warn_stub_library(void) {
     buf->_iosurface = surf; buf->_ioLockOpts = lockOpts;
     buf->_contents = base; buf->_length = sz;
     uint32_t h = 0, va = 0;
-    if (gDev.conn && rv_import_get(IOSurfaceGetID(surf), &h, &va) && h && va) {
+    if (gDev.conn && pectin_import(gDev.conn, IOSurfaceGetID(surf), &h, &va) && h && va) {
         buf->_boHandle = h; buf->_gpuVa = va;
     } /* else rv_buf_gpu gives GPU jobs a mirror of the surface's memory */
     return buf;
