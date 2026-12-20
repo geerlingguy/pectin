@@ -1241,6 +1241,9 @@ static struct {
      * greater than the last one into /private/tmp/pectin_ws_rx_scandump writes them out as BMPs to
      * /private/tmp/rxs_cap (at the next frame: move the mouse over something) */
     int cap;
+    /* bisection (round WR-5): /private/tmp/pectin_ws_rx_nodraw: the card takes no draws (V3D draws everything,
+     * the scanout converts the uploaded picture); /private/tmp/pectin_ws_rx_noair: no AIR draws on the card */
+    int noDraw, noAir;
     id capBuf[32];
     uint64_t capN[32];
     uint32_t capW, capH, capPitch;
@@ -1325,6 +1328,14 @@ static void rxs_poll_flags(void) {
     if (cf >= 0) close(cf);
     if ((cf >= 0) != gRxs.cap) mfws_rx_logf("mfws: RX scanout capture %s", cf >= 0 ? "on" : "off");
     gRxs.cap = cf >= 0;
+    const int nd = open("/private/tmp/pectin_ws_rx_nodraw", 0);
+    if (nd >= 0) close(nd);
+    if ((nd >= 0) != gRxs.noDraw) mfws_rx_logf("mfws: RX draws %s", nd >= 0 ? "off (V3D draws, card converts)" : "on");
+    gRxs.noDraw = nd >= 0;
+    const int na = open("/private/tmp/pectin_ws_rx_noair", 0);
+    if (na >= 0) close(na);
+    if ((na >= 0) != gRxs.noAir) mfws_rx_logf("mfws: RX AIR draws %s", na >= 0 ? "off (bisection)" : "on");
+    gRxs.noAir = na >= 0;
 }
 
 #define RXS_CAP 32u
@@ -1641,6 +1652,8 @@ static int rx_hook(const struct mfws_rx_draw *r) {
         return 0;
     }
     if (st != 2) return 0;
+    if ((gRxs.noDraw || gRxs.noAir) && (r->op == MFWS_RX_AIR_CHECK || r->op == MFWS_RX_AIR)) return 0;
+    if (gRxs.noDraw && r->op != MFWS_RX_SCANOUT && r->op != MFWS_RX_OWNS) return 0;
     if (r->op == MFWS_RX_AIR_CHECK || r->op == MFWS_RX_AIR) {
         void *pool = objc_autoreleasePoolPush();
         const int ok = rx_air((const RxAirRec *)r->air, r->op == MFWS_RX_AIR);
