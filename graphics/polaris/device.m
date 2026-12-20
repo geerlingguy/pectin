@@ -1394,6 +1394,8 @@ static void verify_forget(PectinPolarisBuffer *b) {
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeTracked; }
 - (NSUInteger)allocatedSize { return (NSUInteger)_allocLength; }
 - (id)heap { return _heapOwner; }
+- (id)iosurface { return nil; }
+- (NSUInteger)iosurfacePlane { return 0; }
 - (NSUInteger)heapOffset { return 0; }
 - (BOOL)isAliasable { return NO; }
 - (void)makeAliasable { }
@@ -1652,6 +1654,7 @@ static void free_dispatch(struct PolarisDispatch *d);
     uint64_t _seq; /* place in the queue's order; 0 until enqueued */
     uint32_t _fence; /* submitted and not waited for (commit): complete once this fence passes */
     BOOL _pending;
+    NSMutableDictionary *_userDictionary; /* MPS keeps per-command-buffer state here (made on first use) */
 }
 - (void)addOp:(PolarisOp)op;
 @end
@@ -2589,9 +2592,16 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
     [_scheduledHandlers release];
     [_error release];
     [_label release];
+    [_userDictionary release];
     [_queue release];
     [super dealloc];
 }
+/* MPSCommandBuffer forwards only what the command buffer it wraps responds to (Geekbench's GPU run asked) */
+- (NSMutableDictionary *)userDictionary {
+    if (!_userDictionary) _userDictionary = [[NSMutableDictionary alloc] init];
+    return _userDictionary;
+}
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 - (BOOL)conformsToProtocol:(Protocol *)p {
     if (!strcmp(protocol_getName(p), "MTLCommandBuffer")) return YES;
     return [super conformsToProtocol:p];
