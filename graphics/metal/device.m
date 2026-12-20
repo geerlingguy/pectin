@@ -4035,6 +4035,7 @@ PECTIN_RESOLVE_FALLBACK
 extern void mfws_flush(void);
 extern void mfws_flush_for(const uint32_t *handles, unsigned n);
 extern void mfws_flush_rw(const uint32_t *reads, unsigned nr, const uint32_t *writes, unsigned nw);
+extern int mfws_rx_air_on(void);
 extern void mfws_flush_drop(const uint32_t *handles, unsigned n);
 #define RV_RW_ALL (~0u) /* mfws.h MFWS_RW_ALL */
 /* mfws_flush for a caller that reads texture r and writes texture w (either nil) and touches nothing else */
@@ -13007,6 +13008,24 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
     if (ready < 0) { rv_mirror_free(&mir); rv_ws_air_decline(pso, err); return NO; }
     if (ready == 0) { rv_mirror_free(&mir); rv_ws_air_compiling(pso); return NO; }
     /* On the RX 580 (polaris_rx.inc), when AIR draws go there and this kind of draw is compiled */
+    /* Host textures (no BO) go into their V3D mirror before the card's turn when AIR draws go to the card:
+     * it reads the mirror in place (round AIR-8: 2489 of 2671 AIR draws left to the V3D were these). The
+     * V3D path below then needs no upload of its own. */
+    if (gIsWindowServer && texMirrors && mfws_rx_air_on()) {
+        for (int s = 0; s < 2 && texMirrors; ++s) {
+            struct mfrp_stage_bindings *sb = s ? &st.fs : &st.vs;
+            for (int i = 0; i < 16; ++i) {
+                if (!(texMirrors & (1u << (s * 16 + i)))) continue;
+                PectinV3DTexture *t = s ? e->_textures.fragment[i] : e->_textures.vertex[i];
+                if (!rv_cs_tex_mirror(&sb->textures[i], t)) {
+                    rv_mirror_free(&mir);
+                    rv_ws_air_decline(pso, "could not mirror host texture for sampling");
+                    return NO;
+                }
+                texMirrors &= ~(1u << (s * 16 + i));
+            }
+        }
+    }
     if (gIsWindowServer && texMirrors) rv_air_v3d_note("host texture (no BO)", dst);
     if (gIsWindowServer && !texMirrors && rv_ws_air_rx(e, w, dst, &mt, &st, &dr, ibObj, ibo)) {
         rv_mirror_free(&mir);

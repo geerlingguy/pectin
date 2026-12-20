@@ -1460,6 +1460,13 @@ rx_poll_locked(void)
    return g_rx.on;
 }
 
+/* AIR draws go to the RX 580 (flags polled by mfws; a racy read is fine: a hint) */
+int
+mfws_rx_air_on(void)
+{
+   return g_inited && g_rx_fn && g_rx.on && g_rx.air && !g_dead;
+}
+
 int
 mfws_rx_air(const void *air, const uint32_t *handles, unsigned n, void (*before)(void *), void *ctx)
 {
