@@ -222,20 +222,9 @@ sync_handles(struct mf_iokit *k, const uint32_t *handles, uint32_t n, uint64_t n
    return ok;
 }
 
-void (*volatile mf_iokit_pre_gpu)(void);
-
-static inline void
-pre_gpu(void)
-{
-   void (*f)(void) = mf_iokit_pre_gpu;
-   if (f)
-      f();
-}
-
 uint64_t
 mf_iokit_submit_cl_async(struct mf_iokit *k, const struct mf_submit_cl *s, bool *out_need_post_sync)
 {
-   pre_gpu();
    if (out_need_post_sync)
       *out_need_post_sync = false;
    if (!k->has_v2 || s->bo_handle_count > PECTIN_JOB_BUFFERS)
@@ -300,7 +289,6 @@ static bool
 io_submit_cl(void *ctx, const struct mf_submit_cl *s)
 {
    struct mf_iokit *k = ctx;
-   pre_gpu();
    if (k->has_v2 && s->bo_handle_count <= PECTIN_JOB_BUFFERS) {
       struct timespec t0, t1;
       clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -339,7 +327,6 @@ static bool
 io_submit_tfu(void *ctx, const struct mf_submit_tfu *s)
 {
    struct mf_iokit *k = ctx;
-   pre_gpu();
    if (!sync_handles(k, s->bo_handles, 4, s->bo_pre_nosync_mask))
       return false;
    PectinTfuJob req = {
@@ -365,7 +352,6 @@ static bool
 io_submit_csd(void *ctx, const struct mf_submit_csd *s)
 {
    struct mf_iokit *k = ctx;
-   pre_gpu();
    if (!sync_handles(k, s->bo_handles, s->bo_handle_count, s->bo_pre_nosync_mask))
       return false;
    PectinCsdJob req;
