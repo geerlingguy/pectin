@@ -1321,7 +1321,22 @@ static struct {
    float *rec;
    uint32_t rec_cap; /* floats */
    const char *no_why; /* why rx_draw_locked left the last draw to the V3D (the "rx lost by" log) */
+   uint64_t staged;    /* draws that read a staged (CPU) texture in place and waited for the card */
 } g_rx; /* under g_lock */
+
+/* Clean CPU cache lines to RAM: the RX 580 reads Pi RAM over PCIe without snooping them */
+static void
+cpu_clean_range(const void *p, uint32_t len)
+{
+#if defined(__aarch64__)
+   for (uintptr_t a = (uintptr_t)p & ~(uintptr_t)63, end = (uintptr_t)p + len; a < end; a += 64)
+      __asm__ volatile("dc cvac, %0" ::"r"(a) : "memory");
+   __asm__ volatile("dsb sy" ::: "memory");
+#else
+   (void)p;
+   (void)len;
+#endif
+}
 
 /* "what +0xOFFSET": a writer sync's reason with its caller (offset in the caller's image, for atos -l 0), interned */
 static const char *
@@ -1433,10 +1448,10 @@ rx_poll_locked(void)
    if (g_rx.on && now - g_rx.last_log_us > 5000000u) {
       if (g_rx.last_log_us)
          logf_("rx: %llu draws (%llu Mpx) on the RX 580, %llu declined, %llu failed, %.1f ms queue + %.1f ms V3D drain, "
-               "%llu syncs %.1f ms",
+               "%llu syncs %.1f ms, %llu with staged textures",
                (unsigned long long)g_rx.draws, (unsigned long long)(g_rx.px >> 20), (unsigned long long)g_rx.declined,
                (unsigned long long)g_rx.failed, g_rx.us / 1e3, g_rx.drain_us / 1e3, (unsigned long long)g_rx.syncs,
-               g_rx.sync_us / 1e3);
+               g_rx.sync_us / 1e3, (unsigned long long)g_rx.staged);
       if (g_rx.air)
          logf_("rx: %llu AIR draws on the RX 580 (%.1f ms), %llu left to the V3D", (unsigned long long)g_rx.air_draws,
                g_rx.air_us / 1e3, (unsigned long long)g_rx.air_declined);
@@ -1504,9 +1519,24 @@ rx_draw_locked(uint64_t key, const struct mfws_draw *d, const struct stage_draw 
    if (!d->dst.handle || !d->dst.va || (uint64_t)d->dst.pitch * d->dst.height > d->dst.len - (uint64_t)d->dst.bo_offset)
       return 0;
    g_rx.no_why = "v3d draw dst (staged texture)";
-   for (int t = 0; t < 2; t++)
-      if (n->used[t] && (!foreign[t] || !tb[t] || !tb[t]->offset))
-         return 0; /* CPU-only textures are staged for the V3D: leave those draws to it */
+   /* CPU-only textures were staged into an upload BO in Pi RAM for the V3D: the card reads that copy in
+    * place, and the draw waits for the card before the upload space can be used again (round AIR-6: leaving
+    * these draws to the V3D sent ~1 GB of desktop surface back and forth in 90 s) */
+   uint32_t staged_bytes[2] = { 0, 0 };
+   for (int t = 0; t < 2; t++) {
+      if (!n->used[t])
+         continue;
+      if (!tb[t] || !tb[t]->offset)
+         return 0;
+      if (foreign[t])
+         continue;
+      if (!tb[t]->map || n->fmt[t] == MFWS_FMT_XR10_2P || mfws_fmt_ycc_planes(n->fmt[t]))
+         return 0;
+      const uint64_t need = upload_bytes_need(&d->tex[t], n->fmt[t], NULL, NULL, NULL);
+      if (!need || tb_off[t] >= tb[t]->size || need > tb[t]->size - tb_off[t])
+         return 0;
+      staged_bytes[t] = (uint32_t)need;
+   }
    g_rx.no_why = "v3d draw dst (declined)";
    /* the V3D's fixed-function blend: in the shader instead */
    if (KEY_BLEND(key)) {
@@ -1576,7 +1606,7 @@ rx_draw_locked(uint64_t key, const struct mfws_draw *d, const struct stage_draw 
    r.handle[2] = d->dst.handle;
    r.dst_rows = d->dst.height;
    for (int t = 0; t < 2; t++)
-      r.gen[t] = n->used[t] ? d->tex[t].gen : 0;
+      r.gen[t] = n->used[t] && !staged_bytes[t] ? d->tex[t].gen : 0; /* 0: no VRAM copy of an upload BO */
    r.gen[2] = d->dst.gen;
    r.rec = h;
    r.rec_bytes = (16 + nt * 3 * 10) * sizeof(float);
@@ -1595,6 +1625,9 @@ rx_draw_locked(uint64_t key, const struct mfws_draw *d, const struct stage_draw 
    for (int t = 0; t < 2; t++)
       if (n->used[t])
          cap_sync_locked(tb[t]->handle); /* read in place unless the RX 580 has its own copy */
+   for (int t = 0; t < 2; t++)
+      if (staged_bytes[t])
+         cpu_clean_range((const uint8_t *)tb[t]->map + tb_off[t], staged_bytes[t]); /* the CPU's copy reaches RAM */
    const uint64_t t1 = now_us();
    const bool ok = g_rx_fn(&r) != 0;
    const uint64_t t2 = now_us();
@@ -1607,6 +1640,11 @@ rx_draw_locked(uint64_t key, const struct mfws_draw *d, const struct stage_draw 
    }
    g_rx.draws++;
    g_rx.px += (uint64_t)(ex - ox) * (uint64_t)(ey - oy);
+   for (int t = 0; t < 2; t++)
+      if (staged_bytes[t]) {
+         rx_sync_locked(&tb[t]->handle, 1, false, true, "staged texture"); /* waits: the card reads it in place */
+         g_rx.staged++;
+      }
    return 1;
 }
 
@@ -2795,6 +2833,26 @@ mfws_flush_rw(const uint32_t *reads, unsigned nr, const uint32_t *writes, unsign
          rx_sync_locked(writes, nw, false, false,
                         rx_why_at("flush_rw write", __builtin_extract_return_addr(__builtin_return_address(0))));
    }
+   pthread_mutex_unlock(&g_lock);
+   mf_perf_record_flush((uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0)),
+                        mf_perf_now_ns() - t0, had_work);
+}
+
+/* mfws_flush for a surface that goes away (mfws.h): only its RX 580 copies go back and are dropped. */
+void
+mfws_flush_drop(const uint32_t *handles, unsigned n)
+{
+   if (g_pre_flush)
+      g_pre_flush();
+   if (!g_inited)
+      return;
+   const uint64_t t0 = mf_perf_now_ns();
+   pthread_mutex_lock(&g_lock);
+   const bool had_work = flush_locked();
+   if (g_rx.allsync)
+      rx_sync_locked(NULL, 0, false, false, "drop allsync");
+   else if (n)
+      rx_sync_locked(handles, n, true, true, "drop");
    pthread_mutex_unlock(&g_lock);
    mf_perf_record_flush((uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0)),
                         mf_perf_now_ns() - t0, had_work);

@@ -4035,6 +4035,7 @@ PECTIN_RESOLVE_FALLBACK
 extern void mfws_flush(void);
 extern void mfws_flush_for(const uint32_t *handles, unsigned n);
 extern void mfws_flush_rw(const uint32_t *reads, unsigned nr, const uint32_t *writes, unsigned nw);
+extern void mfws_flush_drop(const uint32_t *handles, unsigned n);
 #define RV_RW_ALL (~0u) /* mfws.h MFWS_RW_ALL */
 /* mfws_flush for a caller that reads texture r and writes texture w (either nil) and touches nothing else */
 static void rv_flush_rw(PectinV3DTexture *r, PectinV3DTexture *w) {
@@ -4183,7 +4184,8 @@ PECTIN_RESOLVE_FALLBACK
     }
     if (_boHandle) {
         mfrp_wait_resource(_boHandle);
-        mfws_flush();
+        const uint32_t h = _boHandle;
+        mfws_flush_drop(&h, 1); /* not mfws_flush: that forgets every RX 580 copy (round AIR-6: 520 MB) */
     }
     retire_texture(self);
     if (_depthBuf) { free(_depthBuf); _depthBuf = NULL; }

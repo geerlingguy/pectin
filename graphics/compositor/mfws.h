@@ -299,6 +299,9 @@ void mfws_flush(void);
  * and forgotten). The RX 580's copies of any other surface stay in VRAM as they are. */
 #define MFWS_RW_ALL (~0u)
 void mfws_flush_rw(const uint32_t *reads, unsigned nr, const uint32_t *writes, unsigned nw);
+/* mfws_flush for surfaces (BO handles) that go away: the RX 580's copies of them are written back and dropped,
+ * no other copy is touched (a plain mfws_flush forgets every copy) */
+void mfws_flush_drop(const uint32_t *handles, unsigned n);
 
 /* RX 580 compositing (Pi 5 + a Polaris card, opt-in: /private/tmp/pectin_ws_rx exists). A draw whose
  * textures are all GPU surfaces can run on the RX 580 instead of the V3D: mfws drains the V3D, then calls
