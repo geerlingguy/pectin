@@ -87,11 +87,11 @@ static struct {
     uint64_t texCheckAt, seenTick;
     struct { const char *why; uint64_t n, bytes; } lost[24];  /* writer syncs that forgot a copy's contents */
     struct { uint32_t handle, pitch, rows; uint64_t n, bytes; } lostDst[8];
-    /* /private/tmp/pectin_ws_rx_presentios (A/B): present's read-all writes back only surfaces that were ever an
+    /* on by default (/private/tmp/pectin_ws_rx_presentwait turns it and presentDefer off): present's read-all writes back only surfaces that were ever an
      * IOSurface import (others can read those without a sync); the rest stay on the card until a sync asks */
     int presentIos;
     uint64_t presentIosAt, wbIos[2], wbPriv[2], wbKept[2]; /* read-all write-backs: count, bytes */
-    /* /private/tmp/pectin_ws_rx_presentdefer (A/B): when present's read-all wrote nothing back, it doesn't wait for
+    /* on by default (see presentIos): when present's read-all wrote nothing back, it doesn't wait for
      * the card's queued work: the command buffer completes once the card is done (rx_take_deferred) */
     int presentDefer;
     uint64_t deferred;
@@ -719,16 +719,16 @@ static void rx_sync(const struct mfws_rx_draw *r) {
         const uint64_t now = mach_absolute_time();
         if (now - gRx.presentIosAt > 12000000ull) { /* ~0.5 s */
             gRx.presentIosAt = now;
-            const int fd = open("/private/tmp/pectin_ws_rx_presentios", 0);
+            /* default since VS-21 (776d174: +55% WS frames to the card, p99 28 -> 18.5 ms); this flag = old waits */
+            const int fd = open("/private/tmp/pectin_ws_rx_presentwait", 0);
             if (fd >= 0) close(fd);
-            if ((fd >= 0) != gRx.presentIos)
-                mfws_rx_logf("mfws: RX present writes back %s", fd >= 0 ? "IOSurfaces only" : "everything");
-            gRx.presentIos = fd >= 0;
-            const int dd = open("/private/tmp/pectin_ws_rx_presentdefer", 0);
-            if (dd >= 0) close(dd);
-            if ((dd >= 0) != gRx.presentDefer)
-                mfws_rx_logf("mfws: RX present %s", dd >= 0 ? "completes when the card is done (no wait)" : "waits");
-            gRx.presentDefer = dd >= 0;
+            const int on = fd < 0;
+            if (on != gRx.presentIos)
+                mfws_rx_logf("mfws: RX present writes back %s", on ? "IOSurfaces only" : "everything");
+            gRx.presentIos = on;
+            if (on != gRx.presentDefer)
+                mfws_rx_logf("mfws: RX present %s", on ? "completes when the card is done (no wait)" : "waits");
+            gRx.presentDefer = on;
         }
     }
     RxSurf *hit[RX_SURFS];
