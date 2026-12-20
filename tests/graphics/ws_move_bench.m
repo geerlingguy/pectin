@@ -13,9 +13,10 @@
 // Needs no permission: the app moves only its own window. The window holds a
 // static picture (gradient, text) drawn once into its layer, like most app
 // windows during a drag, so each step costs the compositor and not the app.
-// Writes one result line to /tmp/ws_move_bench.txt: steps asked for, steps
-// done, and the CPU time WindowServer used over the run is measured outside
-// (top, sample).
+// Writes one result line to /tmp/ws_move_bench.txt: moves done, moves/s, and
+// the gaps between consecutive moves (median, 95th/99th percentile, worst):
+// a move waits for WindowServer, so long gaps are the hitches a person sees
+// while dragging. The CPU time WindowServer used is measured outside (top, sample).
 #import <Cocoa/Cocoa.h>
 
 @interface BenchView : NSView
@@ -39,7 +40,13 @@
 @property NSTimer *timer;
 @property double seconds, start, x0, span;
 @property long steps;
+@property double last;
+@property NSMutableData *gaps; // double ms between moves
 @end
+static int cmp_double(const void *a, const void *b) {
+    const double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y;
+}
 @implementation Bench
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
     NSArray<NSString *> *args = NSProcessInfo.processInfo.arguments;
@@ -73,6 +80,8 @@
 }
 - (void)go {
     self.start = CACurrentMediaTime();
+    self.last = 0;
+    self.gaps = [NSMutableData data];
     self.timer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 240 target:self selector:@selector(step)
                                                 userInfo:nil repeats:YES];
 }
@@ -80,10 +89,21 @@
     const double t = CACurrentMediaTime() - self.start;
     if (t >= self.seconds) {
         [self.timer invalidate];
+        const size_t n = self.gaps.length / sizeof(double);
+        double *g = (double *)self.gaps.mutableBytes;
+        double p50 = 0, p95 = 0, p99 = 0, worst = 0;
+        long over50 = 0;
+        if (n) {
+            qsort(g, n, sizeof(double), cmp_double);
+            p50 = g[n / 2]; p95 = g[(size_t)(n * 0.95)]; p99 = g[(size_t)(n * 0.99)]; worst = g[n - 1];
+            for (size_t i = 0; i < n; ++i) over50 += g[i] > 50.0;
+        }
         FILE *f = fopen("/tmp/ws_move_bench.txt", "w");
         if (f) {
-            fprintf(f, "WSMoveBench %.1f s, window %.0fx%.0f: %ld moves, %.1f moves/s\n", t,
-                    self.window.frame.size.width, self.window.frame.size.height, self.steps, self.steps / t);
+            fprintf(f, "WSMoveBench %.1f s, window %.0fx%.0f: %ld moves, %.1f moves/s; "
+                       "gap ms p50 %.1f p95 %.1f p99 %.1f max %.1f, %ld gaps > 50 ms\n", t,
+                    self.window.frame.size.width, self.window.frame.size.height, self.steps, self.steps / t,
+                    p50, p95, p99, worst, over50);
             fclose(f);
         }
         [NSApp terminate:nil];
@@ -93,6 +113,12 @@
     const double phase = fmod(t, 4.0) / 2.0;
     const double x = self.x0 + self.span * (phase < 1 ? phase : 2 - phase);
     [self.window setFrameOrigin:NSMakePoint(round(x), self.window.frame.origin.y)];
+    const double now = CACurrentMediaTime();
+    if (self.last > 0) {
+        const double ms = (now - self.last) * 1000.0;
+        [self.gaps appendBytes:&ms length:sizeof(ms)];
+    }
+    self.last = now;
     self.steps++;
 }
 @end
