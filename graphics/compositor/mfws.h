@@ -323,6 +323,7 @@ enum {
    MFWS_RX_NOTE,   /* the destination handle[2] the RX 580 just drew is now at content generation gen[2] */
    MFWS_RX_AIR_CHECK, /* can the AIR draw 'air' run on the card now? nothing is drained (mfws_rx_air) */
    MFWS_RX_AIR,       /* queue the AIR draw 'air' (the V3D is idle); 0 = not drawn, nothing changed */
+   MFWS_RX_SCANOUT,   /* show the desktop picture 'air' (struct mfws_rx_scanout) on the card's display; 0 = not shown */
 };
 struct mfws_rx_draw {
    int op;
@@ -355,6 +356,17 @@ void mfws_set_rx_drain(void (*fn)(void));
  * then marks the destination's new generation), 0 = draw it elsewhere (nothing changed). */
 int mfws_rx_air_on(void);
 int mfws_rx_air(const void *air, const uint32_t *handles, unsigned n, void (*before)(void *), void *ctx);
+/* VRAM scanout (graphics/compositor/rx_scanout.h; opt-in on top of AIR draws: /private/tmp/pectin_ws_rx_scanout):
+ * a finished RGBA16F desktop picture is converted on the card from its VRAM copy into a scanout buffer that the
+ * card's display shows, instead of going to the Pi's display. mfws drains the V3D and makes CPU writes to the
+ * surface visible first. 1 = queued for the card's display; 0 = nothing changed, use the Pi's display path. */
+struct mfws_rx_scanout {
+   uint32_t handle, va, pitch, rows; /* the surface: BO, V3D address, bytes per row, rows */
+   uint32_t width, height;           /* pixels */
+   uint64_t gen;                     /* its content generation (0 = unknown) */
+};
+int mfws_rx_scanout_on(void);
+int mfws_rx_scanout(const struct mfws_rx_scanout *s);
 /* The caller marked a destination mfws_draw just drew with a new content generation (MFWS_RX_NOTE). */
 void mfws_rx_note_gen(uint32_t handle, uint64_t gen);
 /* Runs first in every mfws_flush and mfws_flush_for, for work queued outside mfws; NULL clears. */

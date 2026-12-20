@@ -29,6 +29,7 @@ extern int mfws_rx_logf(const char *fmt, ...);
 #define RX_FMT_V3D_TEX1 0x400
 #define RX_KEY_COPY_IN (~1ull)
 #define RX_KEY_COPY_OUT (~2ull)
+#define RX_KEY_SCANOUT (~3ull)
 
 enum {
     RX_REC_BYTES = 4 << 20, RX_SLOTS = 512, RX_SURFS = 384, RX_KEEP = 1024, RX_INPLACE = 64, RX_BATCH = 256,
@@ -46,6 +47,8 @@ typedef struct {
     uint64_t gen;            /* the surface's content generation the copy matches (0: unknown) */
     int awaiting;            /* drawn; the new generation comes with MFWS_RX_NOTE */
     int tex;                 /* a texture cache copy (rx_texcache): bytes as rows of 'pitch', never drawn into */
+    int scan;                /* a desktop picture the card's display shows (rx_scanout): presenting doesn't write it
+                              * back (the Pi's display doesn't read it); any other sync still does */
 } RxSurf;
 
 static struct {
@@ -560,6 +563,7 @@ static void rx_sync(const struct mfws_rx_draw *r) {
         BOOL match = r->nhandles == 0;
         for (unsigned k = 0; k < r->nhandles && !match; k++) match = r->handles[k] && r->handles[k] == s->handle;
         if (!match) continue;
+        if (r->nhandles == 0 && r->reads && s->scan) continue; /* present's "read all": only the card shows it */
         wait |= s->dirty;
         rx_writeback(s);
         if (!r->reads && s->vx1 > s->vx0 && s->vy1 > s->vy0) rx_lost(r->why, s);
@@ -1010,6 +1014,188 @@ static int rx_air(const RxAirRec *a, int op) {
     return 1;
 }
 
+/* ------------------------------------------------------------------------------------------------------------ */
+/* VRAM scanout (graphics/compositor/rx_scanout.h): each finished desktop picture is converted on the card, from its
+ * VRAM copy, into one of three BGRA scanout buffers, and the mirror (pectin-amdgpu desktop --scanout) shows it on
+ * the card's HDMI. Nothing crosses PCIe once the picture's copy is in VRAM. */
+#include "rx_scanout.h"
+
+static struct {
+    RvRxsFile *f;
+    const volatile RvRxsAck *ack;
+    int failed;
+    uint64_t ackTry;
+    id buf[RV_RXS_BUFFERS];
+    uint32_t w, h, pitch;
+    uint64_t seq;
+    uint64_t logAt, frames, noMirror, waited, waitTicks, dropped, failedConv;
+} gRxs;
+
+/* The mirror's acknowledgements, once it has made the file. */
+static int rxs_files(void) {
+    if (gRxs.failed) return 0;
+    if (!gRxs.f) {
+        const int fd = open(RV_RXS_PATH, 0x0202 /* O_RDWR | O_CREAT */, 0644);
+        if (fd < 0 || ftruncate(fd, RV_RXS_FILE_BYTES) != 0) {
+            if (fd >= 0) close(fd);
+            gRxs.failed = 1;
+            mfws_rx_logf("mfws: RX scanout: can't write %s", RV_RXS_PATH);
+            return 0;
+        }
+        void *m = mmap(NULL, RV_RXS_FILE_BYTES, 3 /* PROT_READ | PROT_WRITE */, 1 /* MAP_SHARED */, fd, 0);
+        close(fd);
+        if (m == (void *)-1 || !m) { gRxs.failed = 1; return 0; }
+        gRxs.f = (RvRxsFile *)m;
+        memset(gRxs.f, 0, sizeof(*gRxs.f));
+        gRxs.f->magic = RV_RXS_MAGIC;
+        gRxs.f->version = RV_RXS_VERSION;
+        gRxs.f->pid = getpid();
+    }
+    if (!gRxs.ack) {
+        const uint64_t now = mach_absolute_time();
+        if (gRxs.ackTry && now - gRxs.ackTry < 27000000ull) return 0; /* ~0.5 s */
+        gRxs.ackTry = now;
+        const int fd = open(RV_RXS_ACK_PATH, 0 /* O_RDONLY */);
+        if (fd < 0) return 0;
+        void *m = mmap(NULL, RV_RXS_FILE_BYTES, 1 /* PROT_READ */, 1 /* MAP_SHARED */, fd, 0);
+        close(fd);
+        if (m == (void *)-1 || !m) return 0;
+        gRxs.ack = (const volatile RvRxsAck *)m;
+    }
+    return 1;
+}
+
+/* The mirror is polling (its heartbeat is fresh). */
+static int rxs_mirror_live(void) {
+    const volatile RvRxsAck *k = gRxs.ack;
+    if (!k || k->magic != RV_RXS_ACK_MAGIC || k->version != RV_RXS_VERSION) return 0;
+    const uint64_t beat = __atomic_load_n(&k->beat, __ATOMIC_ACQUIRE);
+    return mach_absolute_time() - beat < RV_RXS_BEAT_TICKS;
+}
+
+/* The newest frame the card's display has taken (0: none of this generation). */
+static uint64_t rxs_taken(void) {
+    const volatile RvRxsAck *k = gRxs.ack;
+    if (!k || __atomic_load_n(&k->generation, __ATOMIC_ACQUIRE) != gRxs.f->generation) return 0;
+    return __atomic_load_n(&k->taken, __ATOMIC_ACQUIRE);
+}
+
+/* VRAM scanout stops: the mirror goes back to copying the Pi's display, and present writes desktop pictures back. */
+static void rxs_stop(void) {
+    if (gRxs.f && gRxs.f->active) {
+        __atomic_store_n(&gRxs.f->active, 0u, __ATOMIC_RELEASE);
+        mfws_rx_logf("mfws: RX scanout stopped after %llu frames", (unsigned long long)gRxs.seq);
+    }
+    for (int i = 0; i < RX_SURFS; i++) gRx.surf[i].scan = 0;
+}
+
+static void rxs_log(void) {
+    const uint64_t now = mach_absolute_time();
+    if (now - gRxs.logAt < 270000000ull) return; /* ~5 s */
+    if (gRxs.logAt)
+        mfws_rx_logf("rx scanout: %llu frames to the card's display, %llu waited %.1f ms for a free buffer, "
+                     "%llu dropped (no free buffer), %llu without a mirror, %llu not converted",
+                     (unsigned long long)gRxs.frames, (unsigned long long)gRxs.waited, gRxs.waitTicks / 54e3,
+                     (unsigned long long)gRxs.dropped, (unsigned long long)gRxs.noMirror,
+                     (unsigned long long)gRxs.failedConv);
+    gRxs.frames = gRxs.waited = gRxs.waitTicks = gRxs.dropped = gRxs.noMirror = gRxs.failedConv = 0;
+    gRxs.logAt = now;
+}
+
+/* New scanout buffers for w x h (a new generation: the mirror takes them from the next frame). */
+static int rxs_buffers(uint32_t w, uint32_t h) {
+    const uint32_t pitch = (w * 4u + 255u) & ~255u;
+    id nb[RV_RXS_BUFFERS] = { nil };
+    uint64_t mc[RV_RXS_BUFFERS] = { 0 };
+    for (unsigned i = 0; i < RV_RXS_BUFFERS; i++) {
+        nb[i] = ((id (*)(id, SEL, NSUInteger, NSUInteger))objc_msgSend)(gRx.dev, @selector(newBufferWithLength:options:),
+                                                                       (NSUInteger)pitch * h, RX_PRIVATE);
+        mc[i] = nb[i] ? ((uint64_t (*)(id, SEL))objc_msgSend)(nb[i], @selector(gpuAddress)) : 0;
+        if (!nb[i] || !mc[i] || (mc[i] & 255u)) {
+            for (unsigned j = 0; j <= i; j++) if (nb[j]) ((void (*)(id, SEL))objc_msgSend)(nb[j], @selector(release));
+            mfws_rx_logf("mfws: RX scanout: no VRAM for %ux%u scanout buffers", w, h);
+            return 0;
+        }
+    }
+    /* the old buffers may still be on screen until the mirror takes the new generation: freed once the card is idle */
+    for (unsigned i = 0; i < RV_RXS_BUFFERS; i++) if (gRxs.buf[i]) rx_keep(gRxs.buf[i]);
+    RvRxsFile *f = gRxs.f;
+    __atomic_store_n(&f->active, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&f->head, 0ull, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < RV_RXS_RING; i++) f->ring[i].seq = 0;
+    f->width = w; f->height = h; f->pitch = pitch; f->format = 0;
+    for (unsigned i = 0; i < RV_RXS_BUFFERS; i++) { gRxs.buf[i] = nb[i]; f->mc[i] = mc[i]; }
+    __atomic_store_n(&f->generation, mach_absolute_time() ^ ((uint64_t)getpid() << 40), __ATOMIC_RELEASE);
+    gRxs.w = w; gRxs.h = h; gRxs.pitch = pitch; gRxs.seq = 0;
+    mfws_rx_logf("mfws: RX scanout buffers %ux%u pitch %u at MC 0x%llx 0x%llx 0x%llx", w, h, pitch,
+                 (unsigned long long)mc[0], (unsigned long long)mc[1], (unsigned long long)mc[2]);
+    return 1;
+}
+
+static int rx_scanout(const struct mfws_rx_scanout *sc) {
+    if (!sc) { rxs_stop(); return 0; }
+    rxs_log();
+    if (!rxs_files() || !rxs_mirror_live()) { gRxs.noMirror++; rxs_stop(); return 0; }
+    if (!sc->width || !sc->height || sc->width > 4096u || sc->height > 2160u || sc->pitch < sc->width * 8u) return 0;
+    if ((!gRxs.buf[0] || sc->width != gRxs.w || sc->height != gRxs.h) && !rxs_buffers(sc->width, sc->height)) return 0;
+    /* frame n goes into buffer n % 3, which held frame n - 3: free once the display has taken frame n - 2 (it then
+     * shows n - 2 or later, and nothing older waits for vertical blank). The display takes a flip within a
+     * refresh, so wait up to two before leaving this picture to the Pi's path. */
+    const uint64_t n = gRxs.seq + 1;
+    if (n > 2 && rxs_taken() + 2 < n) {
+        const uint64_t t0 = mach_absolute_time();
+        while (rxs_taken() + 2 < n && mach_absolute_time() - t0 < 1800000ull /* 33 ms */ && rxs_mirror_live())
+            usleep(250u);
+        gRxs.waited++;
+        gRxs.waitTicks += mach_absolute_time() - t0;
+        if (rxs_taken() + 2 < n) { gRxs.dropped++; return 0; }
+    }
+    id pso = rx_pipeline(RX_KEY_SCANOUT, 0);
+    if (!pso) { gRxs.failedConv++; return 0; }
+    const uint32_t keep[2] = { sc->handle, 0 };
+    const uint32_t need[4] = { 0, sc->pitch, 0, sc->rows };
+    RxSurf *s = rx_dest(sc->handle, sc->va, sc->pitch, sc->rows, sc->gen, keep, need);
+    if (!s) { gRxs.failedConv++; return 0; }
+    s->used = ++gRx.tick;
+    s->scan = 1;
+    struct mfws_rx_header hh;
+    memset(&hh, 0, sizeof(hh));
+    hh.clip[0] = (int32_t)sc->width; hh.clip[1] = (int32_t)sc->height;
+    hh.dst_pitch = (int32_t)gRxs.pitch; hh.write_mask = (int32_t)sc->pitch;
+    id hb = rx_bytes(&hh, sizeof(hh), NULL, 0, NULL);
+    id e = hb ? rx_encoder() : nil;
+    if (!e) { gRxs.failedConv++; return 0; }
+    const unsigned b = (unsigned)(n % RV_RXS_BUFFERS);
+    rx_set(e, hb, 0, 0);
+    rx_set(e, s->buf, 0, 2);
+    rx_set(e, gRxs.buf[b], 0, 4);
+    rx_dispatch(e, pso, (sc->width + 63u) / 64u, sc->height);
+    rx_dispatched();
+    rx_submit();
+    static int hasFence = -1;
+    if (hasFence < 0)
+        hasFence = gRx.last && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(gRx.last, @selector(respondsToSelector:),
+                                                                     @selector(pectinFence));
+    uint32_t fence = 0;
+    if (hasFence > 0) fence = ((uint32_t (*)(id, SEL))objc_msgSend)(gRx.last, @selector(pectinFence));
+    else if (gRx.last) ((void (*)(id, SEL))objc_msgSend)(gRx.last, @selector(waitUntilCompleted));
+    RvRxsFile *f = gRxs.f;
+    RvRxsFrame *fr = &f->ring[n % RV_RXS_RING];
+    __atomic_store_n(&fr->seq, 0ull, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    fr->index = b;
+    fr->fence = fence;
+    __atomic_store_n(&fr->seq, n, __ATOMIC_RELEASE);
+    __atomic_store_n(&f->head, n, __ATOMIC_RELEASE);
+    if (!f->active) {
+        __atomic_store_n(&f->active, 1u, __ATOMIC_RELEASE);
+        mfws_rx_logf("mfws: RX scanout started (generation %llx)", (unsigned long long)f->generation);
+    }
+    gRxs.seq = n;
+    gRxs.frames++;
+    return 1;
+}
+
 static int rx_hook(const struct mfws_rx_draw *r) {
     int st = __atomic_load_n(&gRx.state, __ATOMIC_ACQUIRE);
     if (r->op == MFWS_RX_NOTE) {
@@ -1032,6 +1218,12 @@ static int rx_hook(const struct mfws_rx_draw *r) {
     if (r->op == MFWS_RX_AIR_CHECK || r->op == MFWS_RX_AIR) {
         void *pool = objc_autoreleasePoolPush();
         const int ok = rx_air((const RxAirRec *)r->air, r->op == MFWS_RX_AIR);
+        objc_autoreleasePoolPop(pool);
+        return ok;
+    }
+    if (r->op == MFWS_RX_SCANOUT) {
+        void *pool = objc_autoreleasePoolPush();
+        const int ok = rx_scanout((const struct mfws_rx_scanout *)r->air);
         objc_autoreleasePoolPop(pool);
         return ok;
     }

@@ -1315,6 +1315,8 @@ static struct {
    bool bypass;  /* draw_locked again on the V3D after the RX 580 refused a draw it had accepted */
    bool allsync; /* /private/tmp/pectin_ws_rx_allsync: mfws_flush_rw syncs every copy as a writer (A/B) */
    bool air;     /* /private/tmp/pectin_ws_rx_air: QuartzCore AIR draws on the card too (mfws_rx_air) */
+   bool scanout; /* /private/tmp/pectin_ws_rx_scanout: the desktop goes to the card's display (mfws_rx_scanout) */
+   uint64_t scan_frames, scan_declined, scan_us;
    uint64_t air_draws, air_declined, air_us;
    uint64_t check_us, last_log_us;
    uint64_t draws, declined, failed, us, drain_us, px, syncs, sync_us;
@@ -1442,6 +1444,10 @@ rx_poll_locked(void)
       if (air != g_rx.air)
          logf_("mfws: RX 580 AIR draws %s", air ? "on" : "off");
       g_rx.air = air;
+      const bool scan = air && stat("/private/tmp/pectin_ws_rx_scanout", &st) == 0;
+      if (scan != g_rx.scanout)
+         logf_("mfws: RX 580 VRAM scanout %s", scan ? "on" : "off");
+      g_rx.scanout = scan;
       if (!on)
          rx_sync_locked(NULL, 0, true, false, "off");
    }
@@ -1455,6 +1461,9 @@ rx_poll_locked(void)
       if (g_rx.air)
          logf_("rx: %llu AIR draws on the RX 580 (%.1f ms), %llu left to the V3D", (unsigned long long)g_rx.air_draws,
                g_rx.air_us / 1e3, (unsigned long long)g_rx.air_declined);
+      if (g_rx.scanout)
+         logf_("rx: %llu desktop frames to the RX 580's display (%.1f ms), %llu to the Pi's",
+               (unsigned long long)g_rx.scan_frames, g_rx.scan_us / 1e3, (unsigned long long)g_rx.scan_declined);
       g_rx.last_log_us = now;
    }
    return g_rx.on;
@@ -1506,6 +1515,53 @@ mfws_rx_air(const void *air, const uint32_t *handles, unsigned n, void (*before)
       g_rx.air_draws++;
    else
       g_rx.air_declined++;
+   pthread_mutex_unlock(&g_lock);
+   return ok;
+}
+
+int
+mfws_rx_scanout_on(void)
+{
+   return g_inited && g_rx_fn && g_rx.on && g_rx.air && g_rx.scanout && !g_dead;
+}
+
+int
+mfws_rx_scanout(const struct mfws_rx_scanout *sc)
+{
+   if (!g_inited || !g_rx_fn)
+      return 0;
+   if (!sc) { /* stopped: the hook lets go of the card's display */
+      pthread_mutex_lock(&g_lock);
+      struct mfws_rx_draw r = { .op = MFWS_RX_SCANOUT, .air = NULL };
+      if (g_rx.any)
+         g_rx_fn(&r);
+      pthread_mutex_unlock(&g_lock);
+      return 0;
+   }
+   void (*drain)(void) = g_rx_drain;
+   if (drain)
+      drain();
+   pthread_mutex_lock(&g_lock);
+   const uint64_t t0 = now_us();
+   int ok = 0;
+   if (rx_poll_locked() && g_rx.air && g_rx.scanout && !g_dead) {
+      /* the picture's V3D draws land in Pi RAM before the card copies what its VRAM copy lacks */
+      flush_locked();
+      if (g_pclear.active)
+         pclear_submit_locked();
+      wait_all_locked();
+      if (!g_dead) {
+         cap_sync_locked(sc->handle);
+         struct mfws_rx_draw r = { .op = MFWS_RX_SCANOUT, .air = sc };
+         ok = g_rx_fn(&r) != 0;
+         g_rx.any = true;
+      }
+   }
+   g_rx.scan_us += now_us() - t0;
+   if (ok)
+      g_rx.scan_frames++;
+   else
+      g_rx.scan_declined++;
    pthread_mutex_unlock(&g_lock);
    return ok;
 }

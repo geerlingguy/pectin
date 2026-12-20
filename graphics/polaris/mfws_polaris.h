@@ -83,6 +83,13 @@ mfwsp_key(unsigned op, unsigned in0, unsigned in1, unsigned fmt0, bool lin0, uns
 #define MFWSP_KEY_COPY_IN (~1ull)  /* V3D -> VRAM */
 #define MFWSP_KEY_COPY_OUT (~2ull) /* VRAM -> V3D */
 
+/* Not a pipeline key: the desktop picture for the card's own display (VRAM scanout, polaris_rx.inc). One pixel per
+ * thread from an RGBA16F surface's VRAM copy (slot 2) to a BGRA8 scanout buffer (slot 4), clamped to [0, 1] and
+ * rounded as mfws's BGRA8 stores are, alpha opaque. Header: ox, oy = first pixel, clip[0], clip[1] = pixels per
+ * row, rows; dst_pitch = scanout pitch (bytes), write_mask = source pitch (bytes). Grid: ceil(clip[0] / 64) x
+ * clip[1]. */
+#define MFWSP_KEY_SCANOUT (~3ull)
+
 /* Not a pipeline key: a test kernel that reads V3D virtual memory over PCIe. Slot 0: uint64 bus address of
  * the V3D page table, uint64 bus address of Pi RAM's physical address 0 (OR'd with the physical address),
  * uint32 V3D virtual address (16-byte aligned), uint32 16-byte chunks to copy; slot 4 receives them. */

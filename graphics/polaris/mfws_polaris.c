@@ -416,6 +416,39 @@ build_copy(bool in)
    return b->shader;
 }
 
+/* MFWSP_KEY_SCANOUT (mfws_polaris.h): RGBA16F VRAM copy -> BGRA8 scanout buffer, one pixel per thread. */
+static nir_shader *
+build_scanout(void)
+{
+   nir_builder bld = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, paco_nir_options(), "mfwsp_scanout");
+   nir_builder *b = &bld;
+   nir_def *o = hdr(b, 2, 0);    /* first pixel */
+   nir_def *n = hdr(b, 2, 8);    /* pixels per row, rows */
+   nir_def *p = hdr(b, 2, 28);   /* scanout pitch, source pitch */
+   nir_def *wg = nir_load_workgroup_id(b);
+   nir_def *i = nir_iadd(b, nir_imul_imm(b, nir_channel(b, wg, 0), MFWSP_LOCAL),
+                         nir_channel(b, nir_load_local_invocation_id(b), 0));
+   nir_push_if(b, nir_iand(b, nir_ult(b, i, nir_channel(b, n, 0)), nir_ult(b, nir_channel(b, wg, 1), nir_channel(b, n, 1))));
+   {
+      nir_def *x = nir_iadd(b, nir_channel(b, o, 0), i);
+      nir_def *y = nir_iadd(b, nir_channel(b, o, 1), nir_channel(b, wg, 1));
+      nir_def *w = nir_load_ssbo(b, 2, 32, nir_imm_int(b, MFWSP_SLOT_TEX0),
+                                 nir_iadd(b, nir_imul(b, y, nir_channel(b, p, 1)), nir_ishl_imm(b, x, 3)),
+                                 .align_mul = 8, .align_offset = 0);
+      nir_def *lo = nir_unpack_half_2x16(b, nir_channel(b, w, 0));
+      nir_def *hi = nir_unpack_half_2x16(b, nir_channel(b, w, 1));
+      nir_def *r = to_u8(b, nir_channel(b, lo, 0)), *g = to_u8(b, nir_channel(b, lo, 1));
+      nir_def *bl = to_u8(b, nir_channel(b, hi, 0));
+      nir_def *px = nir_ior_imm(b, nir_ior(b, nir_ior(b, bl, nir_ishl_imm(b, g, 8)), nir_ishl_imm(b, r, 16)),
+                                0xff000000u);
+      nir_store_ssbo(b, px, nir_imm_int(b, MFWSP_SLOT_DST),
+                     nir_iadd(b, nir_imul(b, y, nir_channel(b, p, 0)), nir_ishl_imm(b, x, 2)),
+                     .write_mask = 0x1, .align_mul = 4, .align_offset = 0);
+   }
+   nir_pop_if(b, NULL);
+   return b->shader;
+}
+
 /* MFWSP_KEY_V3D_PROBE: thread i copies 16 bytes at V3D virtual address va + 16 i to dst + 16 i, finding
  * the physical page through the V3D's own page table (a flat table of 4 KiB entries in Pi RAM) and reading
  * Pi RAM over PCIe through the AGP aperture. Unmapped pages (or frames past 16 GiB) read as 0xdead0000 | page
@@ -475,6 +508,16 @@ mfwsp_compile(uint64_t key, int dst_fmt, bool print_nir, bool disasm, struct pac
       static const unsigned local[3] = { MFWSP_LOCAL, 1, 1 };
       return paco_compile_nir(build_copy(key == MFWSP_KEY_COPY_IN), local, 1u << MFWSP_SLOT_DRAW | 1u << MFWSP_SLOT_DST,
                               print_nir, disasm, out, err, errlen);
+   }
+   if (key == MFWSP_KEY_SCANOUT) {
+      if (!paco_nir_options()) {
+         snprintf(err, errlen, "Mesa has no Polaris device description");
+         return false;
+      }
+      static const unsigned local[3] = { MFWSP_LOCAL, 1, 1 };
+      return paco_compile_nir(build_scanout(), local,
+                              1u << MFWSP_SLOT_DRAW | 1u << MFWSP_SLOT_TEX0 | 1u << MFWSP_SLOT_DST, print_nir, disasm,
+                              out, err, errlen);
    }
    unsigned slots = 0;
    if (dst_fmt & MFWSP_FMT_V3D)

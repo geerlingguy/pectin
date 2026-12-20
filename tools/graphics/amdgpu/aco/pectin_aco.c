@@ -149,8 +149,8 @@ compile_mfws(bool print_nir, bool disasm)
       paco_kernel_free(&k);
    }
    static const struct { const char *name; uint64_t key; } extra[] = {
-      {"copy in", MFWSP_KEY_COPY_IN}, {"copy out", MFWSP_KEY_COPY_OUT}};
-   for (unsigned i = 0; i < 2; i++) {
+      {"copy in", MFWSP_KEY_COPY_IN}, {"copy out", MFWSP_KEY_COPY_OUT}, {"scanout", MFWSP_KEY_SCANOUT}};
+   for (unsigned i = 0; i < sizeof(extra) / sizeof(extra[0]); i++) {
       char err[512] = "";
       struct paco_kernel k;
       if (!mfwsp_compile(extra[i].key, 0, print_nir, disasm, &k, err, sizeof(err))) {

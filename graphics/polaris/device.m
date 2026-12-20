@@ -2667,6 +2667,9 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
 }
 - (void)waitUntilScheduled { }
 - (void)waitUntilCompleted { [self settle]; }
+/* Pectin private (polaris_rx.inc rx_scanout): the ring fence the card writes once this command buffer is done,
+ * for another process to wait on (the accelerator's WAIT); 0 when it is done already. */
+- (uint32_t)pectinFence { return _pending && !gpu_fence_done(_fence) ? _fence : 0u; }
 POLARIS_FORWARDING("MTLCommandBuffer")
 @end
 

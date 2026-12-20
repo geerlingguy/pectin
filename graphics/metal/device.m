@@ -10211,6 +10211,23 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
     const uint32_t sid = IOSurfaceGetID(source->_iosurface);
     const uint32_t width = (uint32_t)source->_width, height = (uint32_t)source->_height;
     if (!sid || !width || !height) return;
+    /* RX 580 VRAM scanout (polaris_rx.inc rx_scanout, /private/tmp/pectin_ws_rx_scanout): the card converts the
+     * picture from its VRAM copy for its own display. The Pi's display then keeps what it shows: its swap flips
+     * to a back buffer that is not redrawn, and the first conversion after this stops is a whole one. */
+    static int rxScanout;
+    BOOL rxShown = NO;
+    if (mfws_rx_scanout_on()) {
+        (void)pectin_tex_ensure_gpu_va(source);
+        void *base = IOSurfaceGetBaseAddress(source->_iosurface);
+        const uint32_t off = base ? (uint32_t)((uint8_t *)source->_contents - (uint8_t *)base) : 0u;
+        const struct mfws_rx_scanout sc = { source->_boHandle, source->_gpuVa + off, (uint32_t)source->_pitch, height,
+                                            width, height, rv_tex_gen(source) };
+        rxShown = source->_boHandle && source->_gpuVa && mfws_rx_scanout(&sc);
+        rxScanout = 1;
+    } else if (rxScanout) {
+        rxScanout = 0;
+        (void)mfws_rx_scanout(NULL);
+    }
     // Convert RGhA at surface size. The framebuffer that receives the swap
     // owns the output timing and scaling. BGRA needs no Metal conversion.
     os_unfair_lock_lock(&gScanoutStagesLock);
@@ -10235,7 +10252,12 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
     const uint64_t acquireStart = rv_uptime_ns();
     PectinV3DTexture *direct = rv_direct_target(device, sid, width, height, &directIndex, &lost);
     const uint64_t acquireTime = rv_uptime_ns() - acquireStart;
-    if (lost || !direct) memset(history, 0, sizeof(history));
+    if (lost || !direct || rxShown) memset(history, 0, sizeof(history));
+    if (rxShown) {
+        if (direct) (void)rv_direct_call(1, sid, (uint64_t)directIndex, 0, 0, NULL); /* shown as it is */
+        os_unfair_lock_unlock(&gScanoutStagesLock);
+        return;
+    }
     if (direct) {
         next = (struct Conversion){gDisplay.mode, sid, direct->_boHandle, direct->_gpuVa};
         const struct Conversion prev = history[directIndex];
