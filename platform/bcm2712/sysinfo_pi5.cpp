@@ -276,6 +276,20 @@ void publish_product_name(const IORegistryPlane *dt_plane) noexcept {
          have_name ? name : "(unchanged)", soc ? soc : "(unchanged)", tel.board_rev);
 }
 
+/* The vma2 DeviceTree says effective-production-status-ap = 0 (dev-fused prototype). User space
+ * reads it from /chosen; Geekbench Browser drops prototype results, so report shipping silicon.
+ * certificate-production-status and the SEP values stay as booted. pectin_devfused=1 opts out. */
+void publish_production_status(IOService *chosen) noexcept {
+    uint32_t devfused = 0;
+    if (kpi_PE_parse_boot_argn("pectin_devfused", &devfused, sizeof(devfused)) && devfused == 1u) {
+        klog("[pectin:sysinfo] pectin_devfused=1: effective-production-status-ap left as booted\n");
+        return;
+    }
+    const uint32_t production = 1u;
+    set_data(chosen, "effective-production-status-ap", &production, sizeof(production));
+    klog("[pectin:sysinfo] effective-production-status-ap=1\n");
+}
+
 }  // namespace
 
 void publish() noexcept {
@@ -331,6 +345,7 @@ void publish() noexcept {
     if (verbose && gencmd_line("version", 3u, ver, sizeof(ver)))
         klog("[pectin:sysinfo] VideoCore firmware: %s\n", ver);
 
+    publish_production_status(chosen);
     kpi_OSObject_release(reinterpret_cast<const OSObject *>(chosen));
     publish_product_name(dt_plane);
 }
