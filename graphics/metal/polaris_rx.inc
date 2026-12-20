@@ -41,7 +41,7 @@ static double rx_ms(uint64_t ticks) {
 #define RX_KEY_SCANOUT (~3ull)
 
 enum {
-    RX_REC_BYTES = 4 << 20, RX_SLOTS = 512, RX_SURFS = 384, RX_KEEP = 1024, RX_INPLACE = 64, RX_BATCH = 256,
+    RX_REC_BYTES = 4 << 20, RX_SLOTS = 512, RX_SURFS = 384, RX_KEEP = 1024, RX_KEEP_SOFT = 256, RX_INPLACE = 64, RX_BATCH = 256,
     RX_PRIVATE = 2 << 4 /* MTLResourceStorageModePrivate */
 };
 #define RX_VRAM_BUDGET (1536ull << 20)
@@ -70,7 +70,8 @@ static struct {
     uint8_t keepCb[RX_KEEP]; /* keep[i] is a committed command buffer: it and everything kept before it are done
                               * once its fence is (rx_keep_trim) */
     int nkeep;
-    uint64_t trims, trimWaits;
+    uint64_t trims, trimWaits, roomWaits;
+    uint64_t allocFail, wbFail; /* the card's allocations refused (the kernel's VRAM block table is shared and finite) */
     struct { int line; uint64_t n, ticks; } waitAt[16]; /* rx_wait by source line (the "rx waits at" log) */
     struct { int line; uint64_t n; } failAt[16];        /* rx_draw's refusals by source line */
     struct { const char *why; uint64_t n, ticks, noWb; } syncWait[16];
@@ -212,6 +213,17 @@ static void rx_keep_as(id o, uint8_t cb) {
 }
 static void rx_keep(id o) { rx_keep_as(o, 0); }
 
+/* At the start of a hook (nothing of this call kept yet): a long keep list holds that many VRAM blocks, and the kernel
+ * has 1024 for every client together; with presents that don't wait (presentdefer) it filled and draws/writebacks
+ * were refused (VS-19). Trim what the card finished, else wait for it. */
+static void rx_keep_room(void) {
+    if (gRx.nkeep < RX_KEEP_SOFT) return;
+    rx_keep_trim();
+    if (gRx.nkeep < RX_KEEP_SOFT) return;
+    gRx.roomWaits++;
+    rx_wait();
+}
+
 /* The dispatches queued so far go to the card as one submission (no wait). */
 static void rx_submit(void) {
     if (!gRx.cb) return;
@@ -248,7 +260,7 @@ static id rx_bytes(const void *a, uint32_t na, const void *b, uint32_t nb, uint3
     const uint32_t off = (na + 255u) & ~255u;
     id buf = ((id (*)(id, SEL, NSUInteger, NSUInteger))objc_msgSend)(gRx.dev, @selector(newBufferWithLength:options:),
                                                                     (NSUInteger)(off + (nb ? nb : 16u)), 0);
-    if (!buf) return nil;
+    if (!buf) { gRx.allocFail++; return nil; }
     uint8_t *p = ((void *(*)(id, SEL))objc_msgSend)(buf, @selector(contents));
     memcpy(p, a, na);
     if (nb) memcpy(p + off, b, nb);
@@ -325,9 +337,16 @@ static BOOL rx_ensure(RxSurf *s, uint32_t x0, uint32_t x1, uint32_t y0, uint32_t
 }
 
 /* Its changed rows go back to Pi RAM (queued). */
-static void rx_writeback(RxSurf *s) {
-    if (s->buf && s->dirty) rx_copy(s, NO, s->x0, s->x1, s->y0, s->y1);
+/* The card's changes go back to Pi RAM (queued). A copy that can't be queued (no VRAM block for its header) is retried
+ * once the card is idle; if that fails too the copy stays dirty rather than its pixels being lost (VS-19 corruption). */
+static BOOL rx_writeback(RxSurf *s) {
+    if (!s->buf || !s->dirty) { s->dirty = 0; return YES; }
+    if (!rx_copy(s, NO, s->x0, s->x1, s->y0, s->y1)) {
+        rx_wait();
+        if (!rx_copy(s, NO, s->x0, s->x1, s->y0, s->y1)) { gRx.wbFail++; return NO; }
+    }
     s->dirty = 0;
+    return YES;
 }
 
 /* Forget the VRAM copy; the caller has waited for the card. */
@@ -367,7 +386,7 @@ static RxSurf *rx_dest(uint32_t handle, uint32_t va, uint32_t pitch, uint32_t ro
                        const uint32_t need[4]) {
     RxSurf *s = rx_find(handle, va);
     if (s && (s->pitch != pitch || s->rows != rows)) { /* the BO now holds another surface */
-        rx_writeback(s);
+        if (!rx_writeback(s)) return NULL;
         rx_wait();
         rx_free(s);
         s = NULL;
@@ -398,8 +417,7 @@ static RxSurf *rx_dest(uint32_t handle, uint32_t va, uint32_t pitch, uint32_t ro
             if (!lru || c->used < lru->used) lru = c;
         }
         if (slot && gRx.resident + bytes <= RX_VRAM_BUDGET) { s = slot; break; }
-        if (!lru) return NULL;
-        rx_writeback(lru);
+        if (!lru || !rx_writeback(lru)) return NULL;
         rx_wait();
         rx_free(lru);
         gRx.evicts++;
@@ -459,8 +477,7 @@ static RxSurf *rx_texcache(uint32_t handle, uint32_t va, uint32_t bytes, uint64_
                 if (!lru || c->used < lru->used) lru = c;
             }
             if (slot && gRx.resident + bytes <= RX_VRAM_BUDGET) { s = slot; break; }
-            if (!lru) return NULL;
-            rx_writeback(lru);
+            if (!lru || !rx_writeback(lru)) return NULL;
             rx_wait();
             rx_free(lru);
             gRx.evicts++;
@@ -497,6 +514,9 @@ static void rx_log(void) {
                      gRx.resident / 1e6, (unsigned long long)gRx.waits, rx_ms(gRx.waitTicks),
                      (unsigned long long)gRx.syncWaits, (unsigned long long)gRx.syncs,
                      (unsigned long long)gRx.submits, (unsigned long long)gRx.texCached, gRx.texBytes / 1e6);
+    if (gRx.logAt && (gRx.allocFail || gRx.wbFail || gRx.roomWaits))
+        mfws_rx_logf("rx vram: %llu card allocations refused, %llu writebacks failed (kept dirty), %llu waits for keep room",
+                     (unsigned long long)gRx.allocFail, (unsigned long long)gRx.wbFail, (unsigned long long)gRx.roomWaits);
     if (gRx.logAt && (gRx.trims || gRx.trimWaits))
         mfws_rx_logf("rx vram: keep list trimmed %llu times, %llu full waits", (unsigned long long)gRx.trims,
                      (unsigned long long)gRx.trimWaits);
@@ -569,8 +589,13 @@ static int rx_fail_at(int line) {
     return 0;
 }
 
+static void rx_draw_unhold(id sb[2]) {
+    for (int i = 0; i < 2; i++) if (sb[i]) ((void (*)(id, SEL))objc_msgSend)(sb[i], @selector(release));
+}
+
 static int rx_draw(const struct mfws_rx_draw *r) {
     const struct mfws_rx_header *rh = r->rec;
+    rx_keep_room();
     if (r->rec_bytes > RX_REC_BYTES || r->param_bytes > (64u << 10) || !r->groups_x || !r->groups_y) return rx_fail_at(__LINE__);
     const uint32_t keep[2] = { r->handle[0], r->handle[1] };
     /* the rows and bytes this draw may read (blending) and change */
@@ -590,7 +615,9 @@ static int rx_draw(const struct mfws_rx_draw *r) {
     for (int i = 0; i < 2; i++) {
         if (r->stage[i] && r->stage_bytes[i]) {
             sb[i] = rx_bytes(r->stage[i], r->stage_bytes[i], NULL, 0, NULL);
-            if (!sb[i]) return rx_fail_at(__LINE__);
+            if (!sb[i]) { rx_draw_unhold(sb); return rx_fail_at(__LINE__); }
+            /* our own reference: a wait below (writeback of the other texture) releases the keep list */
+            ((void (*)(id, SEL))objc_msgSend)(sb[i], @selector(retain));
             gRx.vramTex++;
             continue;
         }
@@ -617,11 +644,11 @@ static int rx_draw(const struct mfws_rx_draw *r) {
         }
     }
     id pso = rx_pipeline(r->key, fmt);
-    if (!pso) return rx_fail_at(__LINE__);
+    if (!pso) { rx_draw_unhold(sb); return rx_fail_at(__LINE__); }
     uint32_t pa = 0;
     id rb = rx_bytes(r->rec, r->rec_bytes, r->params, r->param_bytes, &pa);
     id e = rb ? rx_encoder() : nil;
-    if (!e) return rx_fail_at(__LINE__);
+    if (!e) { rx_draw_unhold(sb); return rx_fail_at(__LINE__); }
     rx_set(e, rb, 0, 0);
     rx_set(e, rb, pa, 1);
     for (int i = 0; i < 2; i++)
@@ -629,6 +656,7 @@ static int rx_draw(const struct mfws_rx_draw *r) {
         else if (t[i]) rx_set(e, t[i]->buf, rh->va[i] - t[i]->va, 2 + i);
     rx_set(e, d->buf, 0, 4);
     rx_dispatch(e, pso, r->groups_x, r->groups_y);
+    for (int i = 0; i < 2; i++) if (sb[i]) rx_keep(sb[i]); /* our reference, until the card is idle */
     rx_dispatched();
     if (!d->dirty) { d->x0 = x0; d->x1 = x1; d->y0 = y0; d->y1 = y1; d->dirty = 1; }
     else {
@@ -686,6 +714,7 @@ static id rx_take_deferred(void) {
 }
 
 static void rx_sync(const struct mfws_rx_draw *r) {
+    rx_keep_room();
     if (r->nhandles == 0 && r->reads) {
         const uint64_t now = mach_absolute_time();
         if (now - gRx.presentIosAt > 12000000ull) { /* ~0.5 s */
@@ -1024,6 +1053,7 @@ static int rx_air_wait_compile(void) {
 }
 
 static int rx_air(const RxAirRec *a, int op) {
+    rx_keep_room();
     if (!op && rx_air_wait_compile()) {
         const uint64_t t0 = mach_absolute_time();
         for (;;) {
@@ -1560,6 +1590,7 @@ static void rxs_cap_dump(void) {
 
 static int rx_scanout(const struct mfws_rx_scanout *sc) {
     if (!sc) { rxs_stop(); return 0; }
+    rx_keep_room();
     rxs_log();
     rxs_poll_flags();
     if (gRxs.cap) rxs_cap_dump();

@@ -26,7 +26,7 @@ struct Block {
     uint64_t offset, size;
     const void *owner; // the user client
 };
-constexpr unsigned kMaxBlocks = 1024;
+constexpr unsigned kMaxBlocks = 4096; // every client together (WindowServer keeps hundreds of small buffers)
 
 // Host memory a client got with HOSTALLOC: contiguous RAM the GPU reaches at its PCIe bus
 // address (gfx-init maps the inbound window 1:1 with the AGP aperture).
