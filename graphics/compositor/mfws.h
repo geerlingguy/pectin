@@ -299,6 +299,9 @@ void mfws_flush(void);
  * written back and stay valid; nr == MFWS_RW_ALL: every surface), writes[0..nw) are changed (copies written back
  * and forgotten). The RX 580's copies of any other surface stay in VRAM as they are. */
 #define MFWS_RW_ALL (~0u)
+/* as MFWS_RW_ALL, but when nothing had to be written back the hook leaves waiting for the card's queued work to
+ * the caller (polaris_rx.inc rx_take_deferred: present completes the command buffer once the card is done) */
+#define MFWS_RW_ALL_DEFER (~1u)
 void mfws_flush_rw(const uint32_t *reads, unsigned nr, const uint32_t *writes, unsigned nw);
 /* mfws_flush for surfaces (BO handles) that go away: the RX 580's copies of them are written back and dropped,
  * no other copy is touched (a plain mfws_flush forgets every copy) */

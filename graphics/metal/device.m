@@ -4054,6 +4054,7 @@ extern void mfws_flush_rw(const uint32_t *reads, unsigned nr, const uint32_t *wr
 extern int mfws_rx_air_on(void);
 extern void mfws_flush_drop(const uint32_t *handles, unsigned n);
 #define RV_RW_ALL (~0u) /* mfws.h MFWS_RW_ALL */
+#define RV_RW_ALL_DEFER (~1u) /* mfws.h MFWS_RW_ALL_DEFER */
 /* mfws_flush for a caller that reads texture r and writes texture w (either nil) and touches nothing else */
 static void rv_flush_rw(PectinV3DTexture *r, PectinV3DTexture *w) {
     PectinV3DTexture *rr = r ? rv_tex_root(r) : nil, *wr = w ? rv_tex_root(w) : nil;
@@ -10251,10 +10252,14 @@ static PectinV3DTexture *rv_direct_target(PectinV3DDevice *dev, uint32_t sid, ui
  * the picture when its job is done, and this queue then completes the command buffer (status, completed handlers), so
  * WindowServer gives a window's or video's picture back no earlier than before. Word "overlap" in pectin_off: waits. */
 extern PectinDispatchQueue dispatch_queue_create(const char *label, void *attr);
-struct rv_overlap { PectinV3DCommandBuffer *cb; uint64_t seq; int n; id done[32]; };
+struct rv_overlap { PectinV3DCommandBuffer *cb; uint64_t seq; id rxcb; int n; id done[32]; };
 static void rv_overlap_finish(void *ctx) {
     struct rv_overlap *o = ctx;
-    const int ok = mfws_wait_job(o->seq);
+    const int ok = o->seq ? mfws_wait_job(o->seq) : 1;
+    if (o->rxcb) { /* the RX 580's queued work (deferred read-all): polled, settling it is the owner's */
+        while (((uint32_t (*)(id, SEL))objc_msgSend)(o->rxcb, @selector(pectinFence))) usleep(200u);
+        ((void (*)(id, SEL))objc_msgSend)(o->rxcb, @selector(release));
+    }
     @autoreleasepool {
         PectinV3DCommandBuffer *cb = o->cb;
         static int sBad = 0;
@@ -10275,6 +10280,13 @@ static void rv_overlap_finish(void *ctx) {
 static PectinDispatchQueue rv_overlap_queue(void) {
     static PectinDispatchQueue q;   /* only the committing thread gets here, under gScanoutStagesLock */
     if (!q) q = dispatch_queue_create("io.github.cosmo.pectin.overlap", NULL);
+    return q;
+}
+/* the same queue from a thread that does not hold gScanoutStagesLock */
+static PectinDispatchQueue rv_overlap_queue_any(void) {
+    os_unfair_lock_lock(&gScanoutStagesLock);
+    PectinDispatchQueue q = rv_overlap_queue();
+    os_unfair_lock_unlock(&gScanoutStagesLock);
     return q;
 }
 
@@ -10694,8 +10706,14 @@ static int pectin_present_timing_fd(void) {
     uint64_t overlapJob = 0;
     if (gDev.displayDirectedSwaps)
         pectin_stage_dual_scanout(_device, _presentTex, gIsWindowServer && !_sigCount && !_rvDrawableCount && timingFd < 0, &overlapJob);
-    if (!overlapJob)
-        mfws_flush_rw(NULL, RV_RW_ALL, NULL, 0); /* presenting reads; the RX 580's VRAM copies stay valid */
+    id rxDeferred = nil;
+    if (!overlapJob) {
+        /* presenting reads; the RX 580's VRAM copies stay valid. presentdefer: completes once the card is done */
+        const BOOL mayDefer = gIsWindowServer && !_sigCount && !_rvDrawableCount && timingFd < 0 &&
+                              rx_present_defer_wanted() && rv_overlap_queue_any();
+        mfws_flush_rw(NULL, mayDefer ? RV_RW_ALL_DEFER : RV_RW_ALL, NULL, 0);
+        if (mayDefer) rxDeferred = rx_take_deferred();
+    }
     if (gDev.displayDirectedSwaps) {
         /* The IOMFB route bypasses doPresent. Count one CA framebuffer
          * per staging commit, excluding captures and offscreen work. */
@@ -11004,11 +11022,12 @@ static int pectin_present_timing_fd(void) {
     }
     static int sDefer = -1;
     if (sDefer < 0) sDefer = getenv("PECTIN_DEFER_DONE") ? 1 : 0;
-    if (overlapJob) {
+    if (overlapJob || rxDeferred) {
         struct rv_overlap *o = calloc(1, sizeof(*o));
         if (o) {
             o->cb = [self retain];
             o->seq = overlapJob;
+            o->rxcb = rxDeferred;
             o->n = nDone;
             for (int i = 0; i < nDone; ++i) o->done[i] = localDone[i];
             __atomic_store_n(&_rvOverlap, 1, __ATOMIC_RELEASE);
@@ -11016,7 +11035,11 @@ static int pectin_present_timing_fd(void) {
             [self release];
             return;
         }
-        mfws_flush();
+        if (overlapJob) mfws_flush();
+        if (rxDeferred) {
+            while (((uint32_t (*)(id, SEL))objc_msgSend)(rxDeferred, @selector(pectinFence))) usleep(200u);
+            ((void (*)(id, SEL))objc_msgSend)(rxDeferred, @selector(release));
+        }
     }
     if (sDefer) {
         /* experiment: completion handlers of this command buffer run after the NEXT commit */

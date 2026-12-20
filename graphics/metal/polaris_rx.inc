@@ -90,6 +90,10 @@ static struct {
      * IOSurface import (others can read those without a sync); the rest stay on the card until a sync asks */
     int presentIos;
     uint64_t presentIosAt, wbIos[2], wbPriv[2], wbKept[2]; /* read-all write-backs: count, bytes */
+    /* /private/tmp/pectin_ws_rx_presentdefer (A/B): when present's read-all wrote nothing back, it doesn't wait for
+     * the card's queued work: the command buffer completes once the card is done (rx_take_deferred) */
+    int presentDefer;
+    uint64_t deferred;
     int noTexCache;          /* textures are always read in place unless /private/tmp/pectin_ws_rx_texcache exists:
                               * an app's surface can change without a new generation (stale Terminal text, round 2) */
     uint64_t throughAt;
@@ -541,9 +545,10 @@ static void rx_log(void) {
                                gRx.lostDst[i].bytes / 1e6);
         mfws_rx_logf("%s", line);
         mfws_rx_logf("rx read-all: IOSurfaces %llu %.1f MB, private %llu %.1f MB written back; private %llu %.1f MB "
-                     "left on the card (presentios)", (unsigned long long)gRx.wbIos[0], gRx.wbIos[1] / 1e6,
+                     "left on the card (presentios); %llu presents completed later (presentdefer)",
+                     (unsigned long long)gRx.wbIos[0], gRx.wbIos[1] / 1e6,
                      (unsigned long long)gRx.wbPriv[0], gRx.wbPriv[1] / 1e6, (unsigned long long)gRx.wbKept[0],
-                     gRx.wbKept[1] / 1e6);
+                     gRx.wbKept[1] / 1e6, (unsigned long long)gRx.deferred);
         at = snprintf(line, sizeof(line), "rx read-all wrote back:");
         for (int i = 0; i < 8 && at < (int)sizeof(line) - 80; i++)
             if (gRx.presentWb[i].n)
@@ -668,6 +673,16 @@ static void rx_lost(const char *why, const RxSurf *s) {
     gRx.lostDst[j].n++; gRx.lostDst[j].bytes += b;
 }
 
+/* The card's command buffer a deferred read-all left for this thread's present (rx_take_deferred). */
+static __thread id tRxDeferred;
+static int rx_present_defer_wanted(void) { return __atomic_load_n(&gRx.presentDefer, __ATOMIC_RELAXED); }
+/* Retained, or nil: present waited (or wrote something back) as before. */
+static id rx_take_deferred(void) {
+    id cb = tRxDeferred;
+    tRxDeferred = nil;
+    return cb;
+}
+
 static void rx_sync(const struct mfws_rx_draw *r) {
     if (r->nhandles == 0 && r->reads) {
         const uint64_t now = mach_absolute_time();
@@ -678,6 +693,11 @@ static void rx_sync(const struct mfws_rx_draw *r) {
             if ((fd >= 0) != gRx.presentIos)
                 mfws_rx_logf("mfws: RX present writes back %s", fd >= 0 ? "IOSurfaces only" : "everything");
             gRx.presentIos = fd >= 0;
+            const int dd = open("/private/tmp/pectin_ws_rx_presentdefer", 0);
+            if (dd >= 0) close(dd);
+            if ((dd >= 0) != gRx.presentDefer)
+                mfws_rx_logf("mfws: RX present %s", dd >= 0 ? "completes when the card is done (no wait)" : "waits");
+            gRx.presentDefer = dd >= 0;
         }
     }
     RxSurf *hit[RX_SURFS];
@@ -724,6 +744,13 @@ static void rx_sync(const struct mfws_rx_draw *r) {
     gRx.syncs++;
     rx_submit(); /* nothing queued waits for a later sync to start */
     if (!wait) return;
+    if (r->reads == 2 && !hadDirty && gRx.last && !tRxDeferred) {
+        /* nothing came back to Pi RAM: what present waited for is the card's queued work, which reads surfaces
+         * in place that their owners may change once the command buffer completes. It completes later. */
+        tRxDeferred = ((id (*)(id, SEL))objc_msgSend)(gRx.last, @selector(retain));
+        gRx.deferred++;
+        return;
+    }
     gRx.syncWaits++;
     const uint64_t t0 = mach_absolute_time();
     rx_wait(); /* the writebacks landed, and the card no longer reads anything the caller is about to change */
