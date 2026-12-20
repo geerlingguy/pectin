@@ -1340,8 +1340,10 @@ static int polaris_open(io_service_t service) {
     uint64_t _preparedGen, _writtenGen; /* commits that uploaded it / that the GPU wrote it in */
     uint64_t _readGen, _writeOnlyGen; /* a commit that reads it / that only writes it (no upload) */
     uint64_t _writtenStart, _writtenEnd;
+    id _heapOwner;       /* newBufferWithLength:options: of a heap (retained): its usedSize counts this buffer */
 }
 @end
+static void heap_owner_release(id heap, uint64_t bytes);
 
 /* Read-only client memory above the aperture (a mmap'd model), for
  * PECTIN_POLARIS_VERIFY. Holds gpuLock or is set up before any commit. */
@@ -1367,6 +1369,7 @@ static void verify_forget(PectinPolarisBuffer *b) {
     } else if (!_clientHost) {
         free(_host);
     }
+    if (_heapOwner) heap_owner_release(_heapOwner, _allocLength);
     [_label release];
     [_device release];
     [super dealloc];
@@ -1390,7 +1393,7 @@ static void verify_forget(PectinPolarisBuffer *b) {
 - (MTLCPUCacheMode)cpuCacheMode { return (MTLCPUCacheMode)(_options & 0xf); }
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeTracked; }
 - (NSUInteger)allocatedSize { return (NSUInteger)_allocLength; }
-- (id)heap { return nil; }
+- (id)heap { return _heapOwner; }
 - (NSUInteger)heapOffset { return 0; }
 - (BOOL)isAliasable { return NO; }
 - (void)makeAliasable { }
@@ -1534,6 +1537,80 @@ static PectinPolarisBuffer *new_buffer(id device, NSUInteger length, NSUInteger 
     return b;
 }
 
+/* MTLHeap (MPSGraph allocates through heaps): a budget, not a block of VRAM. Each buffer is its own allocation,
+ * as from the device, and counts against the heap's size; placement heaps take any offset. Textures: none (the
+ * device has none). */
+@interface PectinPolarisHeap : NSObject {
+@public
+    id _device;
+    NSString *_label;
+    uint64_t _size;
+    volatile uint64_t _used;
+    NSUInteger _options; /* storage and CPU cache mode, as resource options */
+    MTLHazardTrackingMode _hazard;
+    MTLHeapType _type;
+}
+@end
+static void heap_owner_release(id heap, uint64_t bytes) {
+    PectinPolarisHeap *h = heap;
+    __atomic_fetch_sub(&h->_used, bytes, __ATOMIC_RELAXED);
+    [h release];
+}
+@implementation PectinPolarisHeap
+- (void)dealloc {
+    [_label release];
+    [_device release];
+    [super dealloc];
+}
+- (BOOL)conformsToProtocol:(Protocol *)p {
+    const char *n = protocol_getName(p);
+    if (!strcmp(n, "MTLHeap") || !strcmp(n, "MTLAllocation")) return YES;
+    return [super conformsToProtocol:p];
+}
+- (id)device { return _device; }
+- (NSString *)label { return _label; }
+- (void)setLabel:(NSString *)label {
+    [_label release];
+    _label = [label copy];
+}
+- (NSUInteger)size { return (NSUInteger)_size; }
+- (NSUInteger)usedSize { return (NSUInteger)__atomic_load_n(&_used, __ATOMIC_RELAXED); }
+- (NSUInteger)currentAllocatedSize { return (NSUInteger)_size; }
+- (NSUInteger)allocatedSize { return (NSUInteger)_size; }
+- (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment {
+    (void)alignment;
+    const uint64_t used = __atomic_load_n(&_used, __ATOMIC_RELAXED);
+    return used < _size ? (NSUInteger)(_size - used) : 0;
+}
+- (MTLStorageMode)storageMode { return (MTLStorageMode)((_options >> MTLResourceStorageModeShift) & 0xf); }
+- (MTLCPUCacheMode)cpuCacheMode { return (MTLCPUCacheMode)(_options & 0xf); }
+- (MTLHazardTrackingMode)hazardTrackingMode { return _hazard; }
+- (MTLResourceOptions)resourceOptions { return (MTLResourceOptions)_options; }
+- (MTLHeapType)type { return _type; }
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { (void)state; return MTLPurgeableStateNonVolatile; }
+- (id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
+    const uint64_t alloc = ((uint64_t)length + kAlign - 1) & ~(uint64_t)(kAlign - 1);
+    const uint64_t used = __atomic_load_n(&_used, __ATOMIC_RELAXED);
+    if (!length || used + alloc > _size) return nil;
+    /* the heap's storage mode wins over the options' */
+    const NSUInteger opts = (options & ~(NSUInteger)(0xf << MTLResourceStorageModeShift)) |
+                            (_options & (NSUInteger)(0xf << MTLResourceStorageModeShift));
+    const NSUInteger mode = (opts >> MTLResourceStorageModeShift) & 0xf;
+    PectinPolarisBuffer *b = new_buffer(_device, length, opts, mode == MTLStorageModePrivate || length > kDirectMaxBytes);
+    if (!b) return nil;
+    __atomic_fetch_add(&_used, b->_allocLength, __ATOMIC_RELAXED);
+    b->_heapOwner = [self retain];
+    return b;
+}
+- (id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options offset:(NSUInteger)offset {
+    (void)offset;
+    return [self newBufferWithLength:length options:options];
+}
+- (id)newTextureWithDescriptor:(id)desc { (void)desc; return nil; }
+- (id)newTextureWithDescriptor:(id)desc offset:(NSUInteger)offset { (void)desc; (void)offset; return nil; }
+POLARIS_FORWARDING("MTLHeap", "MTLAllocation")
+@end
+
 /* ------------------------------------------------------------------------- */
 /* Command queue, command buffer, blit encoder                               */
 /* ------------------------------------------------------------------------- */
@@ -1661,6 +1738,23 @@ static pthread_mutex_t gCompileLock = PTHREAD_MUTEX_INITIALIZER; /* paco_compile
 }
 @end
 
+/* VRAM for a variant's code, filled: in the CPU's aperture, or (when buffers filled it: Geekbench) above it
+ * through staging. */
+static int code_alloc(PolarisVariant *v, const struct paco_kernel *k) {
+    if (heap_alloc(v->codeBytes, &v->codeOffset)) {
+        for (uint32_t i = 0; i < k->h.code_dw; ++i) *vram32(v->codeOffset + 4u * i) = k->code[i];
+        vram_barrier();
+        return 1;
+    }
+    if (!gPol.highBytes || !heap_alloc_in(v->codeBytes, 1, &v->codeOffset)) return 0;
+    os_unfair_lock_lock(&gPol.gpuLock);
+    host_ensure();
+    const int ok = stage_upload(v->codeOffset, k->code, (uint64_t)k->h.code_dw * 4u);
+    os_unfair_lock_unlock(&gPol.gpuLock);
+    if (!ok) heap_free(v->codeOffset, v->codeBytes);
+    return ok;
+}
+
 /* Copies a compiled kernel into VRAM as the pipeline's next variant (under gCompileLock). NULL with a
  * reason in err if it can't run. */
 static const PolarisVariant *install_variant(PectinPolarisComputePipeline *p, const struct paco_kernel *k,
@@ -1677,11 +1771,9 @@ static const PolarisVariant *install_variant(PectinPolarisComputePipeline *p, co
                  kMaxLds);
     } else if (p->_variantCount == kMaxVariants) {
         snprintf(err, errlen, "%s: more than %d threadgroup sizes", p->_name, kMaxVariants);
-    } else if (!heap_alloc(v.codeBytes, &v.codeOffset)) {
+    } else if (!code_alloc(&v, k)) {
         snprintf(err, errlen, "%s: out of VRAM for the kernel's code", p->_name);
     } else {
-        for (uint32_t i = 0; i < k->h.code_dw; ++i) *vram32(v.codeOffset + 4u * i) = k->code[i];
-        vram_barrier();
         p->_variants[p->_variantCount] = v;
         polaris_log("compiled %s for %ux%ux%u: %u dwords, %u SGPRs, %u VGPRs, %u bytes LDS, %.1f ms", p->_name,
                     l[0], l[1], l[2], k->h.code_dw, k->h.num_sgprs, k->h.num_vgprs, k->h.lds_bytes,
@@ -3006,6 +3098,25 @@ static int is_private(NSUInteger options) {
         free(tmp);
     }
     return b;
+}
+- (id)newHeapWithDescriptor:(MTLHeapDescriptor *)desc {
+    if (!desc || ![desc size] || !gPol.ready) return nil;
+    PectinPolarisHeap *h = [[PectinPolarisHeap alloc] init];
+    h->_device = [self retain];
+    h->_size = ([desc size] + kAlign - 1) & ~(uint64_t)(kAlign - 1);
+    h->_options = (NSUInteger)[desc storageMode] << MTLResourceStorageModeShift | (NSUInteger)[desc cpuCacheMode];
+    h->_hazard = [desc respondsToSelector:@selector(hazardTrackingMode)] ? [desc hazardTrackingMode]
+                                                                         : MTLHazardTrackingModeTracked;
+    h->_type = [desc respondsToSelector:@selector(type)] ? [desc type] : MTLHeapTypeAutomatic;
+    return h;
+}
+- (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
+    (void)options;
+    return (MTLSizeAndAlign){((NSUInteger)length + kAlign - 1) & ~(NSUInteger)(kAlign - 1), kAlign};
+}
+- (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)desc {
+    const uint64_t texels = (uint64_t)[desc width] * [desc height] * [desc depth] * [desc arrayLength];
+    return (MTLSizeAndAlign){(NSUInteger)((texels * 16 + kAlign - 1) & ~(uint64_t)(kAlign - 1)), kAlign};
 }
 /* Metal enumerates this device in every process that lists devices: a
  * selector it lacks is answered with zeros and named on stderr rather than
