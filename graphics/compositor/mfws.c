@@ -2922,7 +2922,8 @@ mfws_flush_rw(const uint32_t *reads, unsigned nr, const uint32_t *writes, unsign
       if (nr == MFWS_RW_ALL)
          rx_sync_locked(NULL, 0, false, true, "flush_rw read all");
       else if (nr)
-         rx_sync_locked(reads, nr, false, true, "flush_rw read");
+         rx_sync_locked(reads, nr, false, true,
+                        rx_why_at("flush_rw read", __builtin_extract_return_addr(__builtin_return_address(0))));
       if (nw)
          rx_sync_locked(writes, nw, false, false,
                         rx_why_at("flush_rw write", __builtin_extract_return_addr(__builtin_return_address(0))));

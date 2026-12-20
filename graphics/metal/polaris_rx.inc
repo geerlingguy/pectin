@@ -64,6 +64,7 @@ static struct {
     uint64_t trims, trimWaits;
     struct { int line; uint64_t n, ticks; } waitAt[16]; /* rx_wait by source line (the "rx waits at" log) */
     struct { int line; uint64_t n; } failAt[16];        /* rx_draw's refusals by source line */
+    struct { const char *why; uint64_t n, ticks, noWb; } syncWait[16]; /* waited syncs by caller (mfws's why) */
     struct { uint64_t key; int fmt; id pso; BOOL tried; } slot[RX_SLOTS];
     RxSurf surf[RX_SURFS];
     uint32_t inplace[RX_INPLACE]; /* BOs that queued work reads in Pi RAM (cleared once the card is idle) */
@@ -480,11 +481,16 @@ static void rx_log(void) {
         mfws_rx_logf("rx vram: keep list trimmed %llu times, %llu full waits", (unsigned long long)gRx.trims,
                      (unsigned long long)gRx.trimWaits);
     if (gRx.logAt && gRx.waitAt[0].line) {
-        char line[1024];
+        char line[2048];
         int at = snprintf(line, sizeof(line), "rx waits at (polaris_rx.inc line: n ms):");
         for (int k = 0; k < 16 && gRx.waitAt[k].line && at < (int)sizeof(line) - 60; k++)
             at += snprintf(line + at, sizeof(line) - at, " %d: %llu %.1f;", gRx.waitAt[k].line,
                            (unsigned long long)gRx.waitAt[k].n, gRx.waitAt[k].ticks / 54e3);
+        if (gRx.syncWait[0].why) at += snprintf(line + at, sizeof(line) - at, " syncs waited by:");
+        for (int k = 0; k < 16 && gRx.syncWait[k].why && at < (int)sizeof(line) - 90; k++)
+            at += snprintf(line + at, sizeof(line) - at, " [%s] %llu %.1f ms (%llu without writeback);",
+                           gRx.syncWait[k].why, (unsigned long long)gRx.syncWait[k].n, gRx.syncWait[k].ticks / 54e3,
+                           (unsigned long long)gRx.syncWait[k].noWb);
         if (gRx.failAt[0].line) at += snprintf(line + at, sizeof(line) - at, " draws refused at line:");
         for (int k = 0; k < 16 && gRx.failAt[k].line && at < (int)sizeof(line) - 40; k++)
             at += snprintf(line + at, sizeof(line) - at, " %d: %llu;", gRx.failAt[k].line, (unsigned long long)gRx.failAt[k].n);
@@ -630,7 +636,7 @@ static void rx_lost(const char *why, const RxSurf *s) {
 static void rx_sync(const struct mfws_rx_draw *r) {
     RxSurf *hit[RX_SURFS];
     int n = 0;
-    BOOL wait = r->drop || (r->nhandles == 0 && gRx.ninplace > 0);
+    BOOL wait = r->drop || (r->nhandles == 0 && gRx.ninplace > 0), hadDirty = NO;
     for (unsigned k = 0; k < r->nhandles && !wait; k++) wait = r->handles[k] && rx_inplace_has(r->handles[k]);
     for (int i = 0; i < RX_SURFS; i++) {
         RxSurf *s = &gRx.surf[i];
@@ -640,6 +646,7 @@ static void rx_sync(const struct mfws_rx_draw *r) {
         if (!match) continue;
         if (r->nhandles == 0 && r->reads && s->scan) continue; /* present's "read all": only the card shows it */
         wait |= s->dirty;
+        hadDirty |= s->dirty;
         rx_writeback(s);
         if (!r->reads && s->vx1 > s->vx0 && s->vy1 > s->vy0) rx_lost(r->why, s);
         if (!r->reads) { /* a writer: Pi RAM changes before the generation does, so the copy holds nothing now */
@@ -653,7 +660,13 @@ static void rx_sync(const struct mfws_rx_draw *r) {
     rx_submit(); /* nothing queued waits for a later sync to start */
     if (!wait) return;
     gRx.syncWaits++;
+    const uint64_t t0 = mach_absolute_time();
     rx_wait(); /* the writebacks landed, and the card no longer reads anything the caller is about to change */
+    const char *why = r->why ? r->why : (r->reads ? "read ?" : "write ?");
+    int k = 0;
+    while (k < 15 && gRx.syncWait[k].why && strcmp(gRx.syncWait[k].why, why)) k++;
+    gRx.syncWait[k].why = why; gRx.syncWait[k].n++; gRx.syncWait[k].ticks += mach_absolute_time() - t0;
+    if (!hadDirty) gRx.syncWait[k].noWb++;
     if (r->drop)
         for (int i = 0; i < n; i++) { rx_free(hit[i]); gRx.drops++; }
 }
