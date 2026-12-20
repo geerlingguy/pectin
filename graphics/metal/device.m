@@ -10282,7 +10282,9 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
         lastSource = sid;
         if (fused) {
             converted = 1;
-        } else if (rv_flush_rw(source, stage), nrects >= 0) {
+        } else if (rv_flush_rw(source, nil), nrects >= 0) {
+            /* not (source, stage): only the conversion's own draws write the stage, and mfws syncs those itself;
+             * declaring it written threw away the RX 580's copy of the stage every frame (AIR-11: 700 MB) */
             converted = rv_gpu_copy_rects(source, stage, rects, nrects);
         } else {
             const float rect[4] = {0, 0, (float)(width - 1), (float)(height - 1)};
