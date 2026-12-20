@@ -10282,7 +10282,8 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
         void *base = IOSurfaceGetBaseAddress(source->_iosurface);
         const uint32_t off = base ? (uint32_t)((uint8_t *)source->_contents - (uint8_t *)base) : 0u;
         const struct mfws_rx_scanout sc = { source->_boHandle, source->_gpuVa + off, (uint32_t)source->_pitch, height,
-                                            width, height, rv_tex_gen(source) };
+                                            width, height, rv_tex_gen(source), sid,
+                                            strcmp(source->_rvSurfName, "CA Transient Framebuffer") == 0 };
         rxShown = source->_boHandle && source->_gpuVa && mfws_rx_scanout(&sc);
         rxScanout = 1;
     } else if (rxScanout) {

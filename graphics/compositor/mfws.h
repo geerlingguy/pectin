@@ -369,6 +369,8 @@ struct mfws_rx_scanout {
    uint32_t handle, va, pitch, rows; /* the surface: BO, V3D address, bytes per row, rows */
    uint32_t width, height;           /* pixels */
    uint64_t gen;                     /* its content generation (0 = unknown) */
+   uint32_t sid;                     /* its IOSurface ID (trace only) */
+   uint32_t transient;               /* "CA Transient Framebuffer" (trace only) */
 };
 int mfws_rx_scanout_on(void);
 /* For the hook, under mfws's lock: CPU writes to BO 'handle' reach RAM before the card reads it in place or copies
