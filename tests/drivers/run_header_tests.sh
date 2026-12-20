@@ -8,7 +8,7 @@ xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefin
   tests/drivers/header_test.cpp -o "$work/header"
 "$work/header"
 xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
-  -Idrivers/wifi -Iplatform/bcm2712 tests/drivers/header_tree_test.cpp -o "$work/tree"
+  -Idrivers/wifi -Iplatform/bcm2712 tests/drivers/header_tree_test.cpp kernel/shim/console.cpp -o "$work/tree"
 xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
   -Idrivers/gpio -Iplatform/bcm2712 tests/drivers/rp1_test.cpp -o "$work/rp1"
 "$work/rp1"
@@ -25,6 +25,11 @@ for source in "${firmware%/*}"/bcm2712*.dtb; do
     fdtput -t s "$work/conflict" "$root/serial@3c000" status okay
     cp "$work/on" "$work/miswired"
     fdtput -t x "$work/miswired" "$root/serial@30000" pinctrl-0 0
-    "$work/tree" "$source" "$work/on" "$work/debug" "$work/conflict" "$work/miswired"
+    cp "$work/on" "$work/disabled"
+    fdtput -t s "$work/disabled" /soc@107c000000/serial@7d001000 status disabled
+    for target in on debug disabled; do
+        fdtput -t s "$work/$target" /chosen bootargs "console=serial0,115200 quiet root=PARTUUID=11111111-2222-3333-4444-555555555555"
+    done
+    "$work/tree" "$source" "$work/on" "$work/debug" "$work/conflict" "$work/miswired" "$work/disabled"
     echo "PASS ${source##*/} header configuration"
 done

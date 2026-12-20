@@ -1,6 +1,7 @@
 // Host tests for display_hotplug.hpp (HDMI presence state machine, scanout mode choice and the
 // IOMobileFramebuffer notification table). Run via run_hotplug_tests.sh. Not part of the kext.
 #include <stdio.h>
+#include <vector>
 #include <string.h>
 
 #include "display_hotplug.hpp"
@@ -43,6 +44,42 @@ static void test_boot_display_id() {
     CHECK("firmware display ID 7 identifies HDMI1", hdmi_port_for_display_id(7u) == 1);
     CHECK("firmware display indices are not HDMI IDs", hdmi_port_for_display_id(0u) < 0 &&
           hdmi_port_for_display_id(1u) < 0);
+}
+
+static void test_boot_frame() {
+    using namespace pectin::display;
+    // A padded firmware frame with a marker on either side of the center.
+    constexpr unsigned pitch = 1936;
+    std::vector<uint32_t> pixels(pitch * 1080, 0xff000000);
+    for (unsigned y = 0; y < 1080; ++y) pixels[y * pitch + 1920] = 0xffffffff;
+    pixels[539 * pitch + 959] = 0xff123456;
+    pixels[540 * pitch + 960] = 0xffabcdef;
+    scanout::Image source{reinterpret_cast<const uint8_t *>(pixels.data()), 1920, 1080,
+                          pitch * 4, pixels.size() * 4};
+    const auto check = [&](unsigned w, unsigned h) {
+        const unsigned row = (w + 15) & ~15u;
+        std::vector<uint32_t> out(row * h);
+        scanout::Canvas target{reinterpret_cast<uint8_t *>(out.data()), w, h, row * 4};
+        if (!copy_boot_frame(source, target)) return false;
+        const unsigned center = (h / 2) * row + w / 2;
+        for (unsigned i = 0; i < out.size(); ++i) {
+            if (i == center && out[i] != 0xffabcdef) return false;
+            if (i == center - row - 1 && out[i] != 0xff123456) return false;
+            if (i != center && i != center - row - 1 && (out[i] & 0xffffff)) return false;
+        }
+        return true;
+    };
+    CHECK("same-mode KMS takeover retains the boot image", check(1920, 1080));
+    CHECK("720p crops the margins without scaling", check(1280, 720));
+    CHECK("ultrawide boot preserves the center and excludes row padding", check(2560, 1080));
+    CHECK("4K boot keeps the image at its original pixel size", check(3840, 2160));
+    CHECK("odd width, padded target and taller output", check(1365, 1200));
+
+    uint32_t sentinel = 0x12345678;
+    scanout::Canvas small{reinterpret_cast<uint8_t *>(&sentinel), 1, 1, 4};
+    --source.bytes;
+    CHECK("short firmware mapping rejected before writing",
+          !copy_boot_frame(source, small) && sentinel == 0x12345678);
 }
 
 static void test_firmware_scanouts() {
@@ -313,6 +350,7 @@ static void test_notify_table() {
 
 int main() {
     test_boot_display_id();
+    test_boot_frame();
     test_firmware_scanouts();
     test_native_display_swap();
     test_edid_id();

@@ -84,10 +84,37 @@ bool publish(const Endpoint &ep) {
 }
 } // namespace
 
+IOLock *configuration_lock() noexcept {
+    static IOLock *lock;
+    auto *current = __atomic_load_n(&lock, __ATOMIC_ACQUIRE);
+    if (current) return current;
+    auto *allocated = kpi_IOLockAlloc();
+    if (!allocated) return nullptr;
+    if (__atomic_compare_exchange_n(&lock, &current, allocated, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return allocated;
+    kpi_IOLockFree(allocated);
+    return current;
+}
+
+// Either AppleUSBXHCIPCI or BSD root discovery can arrive first. Configure
+// the shared PCIe2 DMA windows once, before publishing any RP1 clients.
+Endpoint acquire() noexcept {
+    static Endpoint endpoint;
+    auto *lock = configuration_lock();
+    if (!lock) return {};
+    platform::ScopedIoLock held(lock);
+    if (!endpoint.base) {
+        MmioRegion host;
+        if (!host.map(platform::kPcie2RcBase, 0x10000)) return {};
+        endpoint = discover(host);
+        if (endpoint.base) platform::configure_bcm2712_inbound_dma(host);
+    }
+    return endpoint;
+}
+
 void initialize() noexcept {
-    MmioRegion host;
-    if (state || !host.map(platform::kPcie2RcBase,0x10000)) return;
-    const auto ep=discover(host);
+    if (state) return;
+    const auto ep=acquire();
     if (!ep.base) {
         klog("[pectin:rp1] no active RP1 peripheral window on PCIe2\n");
         return;
@@ -96,7 +123,6 @@ void initialize() noexcept {
     if (!state) return;
     mem_zero(state,sizeof(State));
     state->endpoint=ep;
-    platform::configure_bcm2712_inbound_dma(host);
     if (!publish(ep)) klog("[pectin:rp1] PCI service unavailable\n");
 }
 

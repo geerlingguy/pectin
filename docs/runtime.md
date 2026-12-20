@@ -23,57 +23,38 @@ Run commands from the repository root. Place the inputs under `inputs/` or set `
 | `webkit/` | Unmodified [CMBaseObjectSPI.h](https://raw.githubusercontent.com/WebKit/WebKit/956f84cfdc69442db08021f699979c0f62757b34/Source/ThirdParty/libwebrtc/Source/webrtc/webkit_sdk/WebKit/CMBaseObjectSPI.h) and [VTVideoDecoderSPI.h](https://raw.githubusercontent.com/WebKit/WebKit/956f84cfdc69442db08021f699979c0f62757b34/Source/ThirdParty/libwebrtc/Source/webrtc/webkit_sdk/WebKit/VTVideoDecoderSPI.h) for HEVC. The build checks both [SHA-256 digests](../media/hevc/spi/HEADERS.sha). |
 | `tf-a-2.16.0.tar.gz` | Gzipped Git archive of TF-A commit `87cc230066271910096e025cf07376dba6c361d8` with the commit ID preserved and files at the archive root |
 | `reference.json` | Matching installation profile with kernel arguments, configuration, signature records and version 1 persistent storage metadata |
-| `cmdline.txt`, `pi500/cmdline.txt` or `cm5-nvme/cmdline.txt` | Root partition selection for the target installation, as shown below |
 | `tests/fisheye_coreimage.ci.metal` | Local shader fixture for the Metal host tests |
 
 Board discovery requires `pectin_pi5=1` in the `arguments` field of `reference.json`. The installation profile also controls dual HDMI (`pectin_dual_hdmi`), HDMI audio (`pectin_hdmi_audio`) and the [camera](../drivers/camera/cam_rp1_csi.hpp) (`pectin_cam`).
 
 ### Device trees
 
-All manual builds require these files in `firmware/`.
+Every build uses all five device trees. For a manual build, place them in `firmware/` under `PECTIN_INPUTS`.
 
 - `bcm2712-rpi-5-b.dtb`
 - `bcm2712d0-rpi-5-b.dtb`
+- `bcm2712-rpi-500.dtb`
 - `bcm2712-rpi-cm5-cm5io.dtb`
 - `bcm2712-rpi-cm5l-cm5io.dtb`
 
-The builder copies additional `bcm2712*.dtb` files from that directory. The [manifest generator](../tests/runtime.py) also requires `bcm2712-rpi-500.dtb` for the 500 series and the universal installer. See [tested configurations](status.md#tested-configurations) for the device trees used in hardware tests.
-
-## Choose a board
-
-| Board setting | Firmware configuration | Root selection under `PECTIN_INPUTS` | Output |
-| --- | --- | --- | --- |
-| `BOARD=pi5-usb` (default) | [Pi 5 with USB storage](../config/pi5-usb.txt) | `cmdline.txt` | `build/output/` |
-| `BOARD=pi500` | [Raspberry Pi 500 / 500+](../config/pi500.txt) | `pi500/cmdline.txt` | `build/pi500/output/` |
-| `BOARD=cm5-nvme` | [CM5 IO Board with PCIe NVMe](../config/cm5-nvme.txt) | `cm5-nvme/cmdline.txt` | `build/cm5-nvme/output/` |
-
-For an existing installation, copy its `BOOT/cmdline.txt` to the input path above. The line `root=PARTUUID=<UUID>` identifies the macOS partition by its GPT partition UUID. Keep this value when updating the same drive. Disk numbers can change.
-
-The CM5 profile enables PCIe and requires an NVMe controller that accepts 4 KiB memory pages.
-
 The external PCIe link runs at up to Gen 2 by default, as on Raspberry Pi OS. Add `dtparam=pciex1_gen=3` to `config.txt` to allow Gen 3. Raspberry Pi does not certify Gen 3, and some adapters and cables fail to train at that speed. When pectin brings up the link itself, it uses the `max-link-speed` that this setting writes into the firmware device tree. When the firmware leaves the link up at startup, pectin keeps the speed the firmware trained.
-
-All boards use `PectinMetal.bundle`. Build one board at a time because the builds share compiler intermediates.
 
 ## Build and verify
 
-For the default Pi 5 build, run each command after the previous one succeeds.
+Run these commands from the repository root.
 
 ```sh
 make
 make test
 ```
 
-Use the same `BOARD` setting for every command. This example builds and tests the CM5 NVMe runtime on the Mac.
+All boards share one kernel, [config.txt](../config/config.txt) and Metal plug-in in `build/output/`. The Pi firmware selects the device tree and applies the matching settings at startup. External PCIe is enabled on all supported boards. NVMe boot on the CM5 requires a controller that accepts 4 KiB memory pages.
 
-```sh
-make BOARD=cm5-nvme
-make BOARD=cm5-nvme test
-```
+The build is independent of the destination drive. The [installer](../tools/prepare/README.md#boot-settings) creates `cmdline.txt` when it prepares a new drive. **When updating an existing drive, keep its own `BOOT/cmdline.txt`.**
 
-Both `make` and `make test` compare the board configuration and `cmdline.txt` with the build inputs. They also check the Apple platform identity, bundle signature, kernel signature records for both architectures and [bundled notices](#runtime-distribution), then regenerate `SHA256SUMS`. Run `make verify` with the same settings to repeat these checks without rebuilding.
+Both `make` and `make test` verify the boot files, Apple platform identity, bundle signature, kernel signature records for both architectures and [bundled notices](#runtime-distribution), then regenerate `SHA256SUMS`. Run `make verify` to repeat these checks without rebuilding.
 
-To check the files against an **existing** manifest before regenerating it, run this from the repository root for the default Pi 5 output. Substitute the corresponding output directory for another configuration.
+To check the files against an **existing** manifest before regenerating it, run this from the repository root.
 
 ```sh
 (cd build/output && shasum -a 256 -c SHA256SUMS)
@@ -81,7 +62,7 @@ To check the files against an **existing** manifest before regenerating it, run 
 
 | Output | Destination |
 | --- | --- |
-| `BOOT/` | Raspberry Pi firmware volume on the target disk |
+| `BOOT/` | Copy the files into the existing BOOT volume. Keep the drive’s `cmdline.txt` and merge any local `config.txt` settings. |
 | `Library/GPUBundles/` | `/Library/GPUBundles/` on the macOS Data volume |
 | `SHA256SUMS` | Keep with the build for checking installed files |
 
@@ -101,13 +82,22 @@ Each signed Metal bundle includes `Contents/Resources/THIRD_PARTY_NOTICES.txt`. 
 
 ## Updating an existing installation
 
-Preserve the working kernel, matching plug-in, configuration and manifest until the replacement reaches the desktop. Keep the disk’s own root selection and persistent storage. Saved credentials are tied to the board and may be unavailable if you move a system disk to another Pi.
+Before updating, confirm that `BOOT/cmdline.txt` contains `root=PARTUUID=<UUID>` for the macOS partition on that drive. The universal kernel has no fixed disk number. If the file contains only the root option, add `console=serial0,115200 quiet` on the same line for the default [UART logging](uart.md).
+
+Preserve the working kernel, matching plug-in, configuration and manifest until the replacement reaches the desktop. Keep the disk’s persistent storage. Saved credentials are tied to the board and may be unavailable if you move a system disk to another Pi.
 
 ### Maintaining the boot volume
 
-On the tested Pi 5 and CM5 drives, `BOOT` is a FAT32 EFI System Partition. The Pi firmware reads it directly. macOS normally leaves it unmounted, so it can be absent from Finder.
+macOS normally leaves the Pi’s FAT32 `BOOT` partition unmounted. It may be hidden in Finder.
 
-On the board, use [pectin-boot](../tools/storage/boot/README.md) to identify the physical drive and partition. Use the same selector for each operation and copy files only to the reported mount point.
+**With [pectin-boot](../tools/storage/boot/README.md) installed on the Pi**, run `pectin-boot mount` for the current macOS drive. Open the reported path in Finder with **Go → Go to Folder**. When finished, close open files, run `cd ~`, then `pectin-boot unmount`.
+
+**Without the helper**, use Terminal on the Pi or connect the Pi drive to another Mac.
+
+1. Run `diskutil list physical` on the Pi or `diskutil list external physical` on the other Mac.
+2. Find the Pi drive by size and model. Replace `diskNsM` with its BOOT partition identifier. Confirm the volume name and parent disk with `diskutil info diskNsM`.
+3. Run `sudo diskutil mount diskNsM` and edit the files on BOOT.
+4. Close open files, run `cd ~`, then `sudo diskutil unmount diskNsM`. On another Mac, eject the whole Pi drive before disconnecting it.
 
 ### Restarting a test board
 
@@ -117,13 +107,21 @@ On the board, use [pectin-boot](../tools/storage/boot/README.md) to identify the
 
 After startup, check that Finder loads, the intended system disk is active and the expected graphics driver is in use.
 
+### Checking the boot display
+
+When upgrading an existing BOOT partition, keep `framebuffer_depth=32` and `framebuffer_ignore_alpha=1` from [config.txt](../config/config.txt). These [firmware settings](https://www.raspberrypi.com/documentation/computers/legacy_config_txt.html#framebuffer_depth) double the framebuffer size compared with 16-bit pixels. On a Pi 500+ at 1920×1080, the [mailbox](https://github.com/raspberrypi/firmware/wiki/Mailbox-property-interface) reported 32-bit pixels with only 3840 bytes per row. Stage 1 and the driver check the pitch and allocation before writing.
+
+The first native HDMI mode can change the framebuffer even at the same resolution. The driver copies the live Stage 1 frame once, centered at its original size, so the boot image survives until macOS draws. The [XNU console](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/console/video_console.c) receives a kernel mapping. [IOBootFramebuffer](https://github.com/apple-oss-distributions/IOGraphics/blob/main/IOGraphicsFamily/IOBootFramebuffer.cpp) uses the physical boot record.
+
+Compare `boot frame` and `Native KMS boot mode active` in the [UART log](uart.md) with the display. HDMI may briefly lose sync. On the Pi 500+ at 1080p60 (26B131), macOS took about 30 seconds to present its first frame after the switch. During that interval the monitor previously showed black. With `copied=1`, it showed the pectin logo until the Apple logo appeared.
+
 ## Common build problems
 
 | Symptom | Check |
 | --- | --- |
-| Missing root selection | Confirm `PECTIN_INPUTS`, the board setting and the corresponding nonempty `cmdline.txt`. |
+| Missing device tree | Check that `PECTIN_INPUTS/firmware/` contains [all five files](#device-trees). |
 | Kernel or archive rejected | Confirm the macOS build and original archive versions. The build checks their identities before proceeding. |
-| Signature or plug-in mismatch | Verify with the same `BOARD` setting you built. Rebuild the pair if either component changed. |
+| Signature or plug-in mismatch | Use the kernel and signed plug-in from the same build. Rebuild the pair if either component changed. |
 | Unexpected hardware name | `VirtualMac2,1` is the macOS model identifier. System Information also shows the Raspberry Pi product name. A model change can reset the [computer name](https://support.apple.com/guide/mac-help/mchlp2322/mac) and network preferences. |
 
 [Hardware results](status.md) · [40-pin header](header.md) · [Cooling and monitoring](cooling.md)

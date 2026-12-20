@@ -297,6 +297,7 @@ ref_input(int in, const struct rtex *t, float u, float v, float pu, float pv, fl
    float k;
    switch (in) {
    case MFWS_IN_TEX: memcpy(c, s, 16); return;
+   case MFWS_IN_SXR: c[0] = s[1]; c[1] = s[0]; c[2] = s[3]; c[3] = 1; return;
    case MFWS_IN_XRG: c[0] = s[0]; c[1] = s[1]; c[2] = s[2]; c[3] = 1; return;
    case MFWS_IN_AAAA: c[0] = c[1] = c[2] = c[3] = s[3]; return;
    case MFWS_IN_RRRR: c[0] = c[1] = c[2] = c[3] = s[0]; return;
@@ -1447,6 +1448,8 @@ main(int argc, char **argv)
    } cases[] = {
       { "XRG rgba8", { 20, 300, 84, 364, { { 0, 0, TW, TH }, { 0 } }, { .8f, .8f, .8f, .8f }, MFWS_OP_IMG,
                        { MFWS_IN_XRG, 0 }, { &rt_rgba, NULL }, 1 }, { s_rgba } },
+      { "SXR rgba8", { 340, 390, 404, 454, { { 0, 0, TW, TH }, { 0 } }, { 1, 1, 1, 1 }, MFWS_OP_IMG,
+                       { MFWS_IN_SXR, 0 }, { &rt_rgba, NULL }, 0 }, { s_rgba } },
       { "RRRG rg8 linear", { 100, 300, 164, 364, { { 0, 0, 1, 1 }, { 0 } }, { 1, 1, 1, 1 }, MFWS_OP_IMG,
                              { MFWS_IN_RRRG, 0 }, { &rt_rg, NULL }, 1 }, { s_rg } },
       { "RRRR r8 replace", { 180, 300, 244, 364, { { 0, 0, TW, TH }, { 0 } }, { 1, .5f, .25f, 1 }, MFWS_OP_IMG,

@@ -25,6 +25,20 @@ static inline int fragment_blend_token(const char *token) {
     return RV_BF_NONE;
 }
 
+/* Metal add with factors one and oneMinusSourceAlpha, for RGB and alpha. */
+static inline int fragment_source_over(unsigned src, unsigned dst, unsigned op,
+                                       unsigned src_a, unsigned dst_a, unsigned op_a) {
+    return src == 1 && dst == 5 && op == 0 && src_a == 1 && dst_a == 5 && op_a == 0;
+}
+
+/* An unmodulated distance field has alpha one. Source-over writes the
+ * signed distance and normal unchanged, even inside a stretched segment. */
+static inline int fragment_sdf_output(int blend_fn, int blending, int source_over,
+                                      int unbounded, int opaque_field) {
+    if (!blending) return blend_fn == RV_BF_NONE || blend_fn == RV_BF_SDFU;
+    return blend_fn == RV_BF_NONE && source_over && unbounded && opaque_field;
+}
+
 static inline void transform_rgba(const float columns[20], const float src[4], float out[4]) {
     for (int row = 0; row < 4; ++row) {
         float value = 0;

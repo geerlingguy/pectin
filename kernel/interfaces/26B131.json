@@ -1,10 +1,18 @@
 {
   "translated_sha256": "cd8f505a4ac420dd48c93c5275a7124281b02978aca02ec2460fc49923c64ed2",
   "private": {
+    "kpi_IODMACommand_setSpecification": ["__TEXT_EXEC", "0xfffffe000a73a688"],
     "kpi_clock_initialize_calendar": ["__TEXT_EXEC", "0xfffffe0009f1e070"],
     "kpi_OSKext_sKextLock": ["__DATA", "0xfffffe000ac7cb08"]
   },
   "tables": {
+    "__ZTV25IOGeneralMemoryDescriptor": {
+      "count": 77,
+      "methods": {
+        "kSlotMdGetLength": [62, "__ZNK18IOMemoryDescriptor9getLengthEv"],
+        "kSlotMdGetPhysicalSegment": [43, "__ZN25IOGeneralMemoryDescriptor18getPhysicalSegmentEyPyj"]
+      }
+    },
     "__ZTV8AppleSMC": {
       "count": 311,
       "constant": "kVtableSlotsAppleSMC"
@@ -162,20 +170,6 @@
     "__ZTV5IOGPU": {
       "count": 322,
       "constant": "kVtableSlotsIOGPU"
-    },
-    "__ZTV11IOHIDDevice": {
-      "count": 334,
-      "constant": "kVtableSlotsIOHIDDevice",
-      "methods": {
-        "kSlotHidNewTransportString": [275, "__ZNK11IOHIDDevice18newTransportStringEv"],
-        "kSlotHidNewManufacturerString": [276, "__ZNK11IOHIDDevice21newManufacturerStringEv"],
-        "kSlotHidNewProductString": [277, "__ZNK11IOHIDDevice16newProductStringEv"],
-        "kSlotHidNewVendorIDNumber": [278, "__ZNK11IOHIDDevice17newVendorIDNumberEv"],
-        "kSlotHidNewProductIDNumber": [279, "__ZNK11IOHIDDevice18newProductIDNumberEv"],
-        "kSlotHidNewPrimaryUsageNumber": [282, "__ZNK11IOHIDDevice21newPrimaryUsageNumberEv"],
-        "kSlotHidNewPrimaryUsagePageNumber": [283, "__ZNK11IOHIDDevice25newPrimaryUsagePageNumberEv"],
-        "kSlotHidNewReportDescriptor": [284, "___cxa_pure_virtual"]
-      }
     },
     "__ZTV19IOMobileFramebuffer": {
       "count": 379,

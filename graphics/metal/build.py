@@ -90,6 +90,9 @@ exports:
       - _objc_autoreleaseReturnValue
       - _objc_retainAutoreleasedReturnValue
       - _objc_storeStrong
+      - _objc_storeWeak
+      - _objc_loadWeak
+      - _objc_destroyWeak
       - _protocol_getName
       - _sel_getName
       - _object_getClassName
@@ -233,7 +236,7 @@ size_t strlen(const char *s);
         "-I", str(OUT.parent / "mesa/src"),
         "-O2", "-fno-stack-protector", "-fno-builtin",
         "-DPECTIN_GRAPHICS_DIAGNOSTICS=" + os.environ.get("PECTIN_GRAPHICS_DIAGNOSTICS", "0"),
-        "-fobjc-runtime=macosx-" + MACOS_MIN, "-fno-objc-arc",
+        "-fobjc-runtime=macosx-" + MACOS_MIN, "-fno-objc-arc", "-fobjc-weak",
         # LLVM 22+ emits objc_msgSend$sel / objc_msgSendClass$sel$cls stubs; lld can't
         # synthesize the class variant. Disable both to get plain objc_msgSend calls.
         "-fno-objc-msgsend-selector-stubs", "-fno-objc-msgsend-class-selector-stubs",

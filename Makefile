@@ -9,39 +9,18 @@ $(error PECTIN_GRAPHICS_DIAGNOSTICS must be 0 or 1)
 endif
 endif
 export PECTIN_INPUTS ?= $(CURDIR)/inputs
-ifeq ($(PECTIN_SETUP),1)
-# The installer assigns the actual disk UUID when it assembles each drive.
-export PECTIN_BOARD := universal
-OUTPUT_BASE := $(CURDIR)/build/prepare
-else
-BOARD ?= pi5-usb
-export PECTIN_BOARD := $(BOARD)
-ifeq ($(BOARD),pi5-usb)
-OUTPUT_BASE := $(CURDIR)/build
-export PECTIN_CMDLINE := $(PECTIN_INPUTS)/cmdline.txt
-else ifneq ($(filter cm5-nvme pi500,$(BOARD)),)
-OUTPUT_BASE := $(CURDIR)/build/$(BOARD)
-export PECTIN_CMDLINE := $(PECTIN_INPUTS)/$(BOARD)/cmdline.txt
-else
-$(error BOARD must be pi5-usb, pi500 or cm5-nvme)
-endif
-endif
-export PECTIN_OUTPUT := $(OUTPUT_BASE)/output
+export PECTIN_OUTPUT := $(CURDIR)/build/output
 
 BUNDLE := $(PECTIN_OUTPUT)/Library/GPUBundles/PectinMetal.bundle
 .PHONY: all runtime graphics mesa timebase verify test test-drivers test-metal test-wifi
 all: runtime
-runtime: check-board graphics timebase
+runtime: graphics timebase
 	python3 -B kernel/build.py
 	python3 -B tests/runtime.py
 
-.PHONY: check-board
-check-board:
-ifneq ($(PECTIN_SETUP),1)
-	@test -s "$(PECTIN_CMDLINE)" || { echo "Missing $(BOARD) root selection in $(PECTIN_CMDLINE)" >&2; exit 1; }
-endif
-
 graphics: mesa
+	# Only pectin-prepare can certify a matching installer build.
+	$(RM) "$(PECTIN_OUTPUT)/sources.sha256" "$(PECTIN_OUTPUT)/installer.json"
 	bash graphics/build.sh
 	python3 -B graphics/metal/build.py
 
@@ -69,6 +48,7 @@ test-fileset:
 	python3 -B -m unittest discover -s tests -p test_fileset.py
 	python3 -B -m unittest discover -s tests -p test_bindings.py
 	python3 -B -m unittest discover -s tests -p test_tree.py
+	python3 -B -m unittest discover -s tests -p test_apple_usb.py
 
 .PHONY: test-graphics test-hevc
 test-graphics:

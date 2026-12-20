@@ -110,12 +110,15 @@ format_cpp(enum mf_format fmt)
 {
    switch (fmt) {
    case MF_FORMAT_R8_UINT:
+   case MF_FORMAT_S8:
    case MF_FORMAT_R8_UNORM:  return 1;
    case MF_FORMAT_D16:
    case MF_FORMAT_R16F:
    case MF_FORMAT_RG8_UNORM: return 2;
    case MF_FORMAT_RGBA16F:
    case MF_FORMAT_RG32F:     return 8;
+   case MF_FORMAT_ASTC_8X8:
+   case MF_FORMAT_ASTC_8X8_SRGB:
    case MF_FORMAT_RGBA32F:   return 16;
    default:                  return 4;
    }
@@ -260,10 +263,28 @@ rt_clear_words(enum mf_format f, const float c[4], uint32_t w[4])
    }
 }
 
+/* The TMU addresses texels. The TFU and the tiled image layout address
+ * whole blocks, including the last partial block of each mip. */
+static uint32_t
+block_side(enum mf_format fmt)
+{
+   return fmt == MF_FORMAT_ASTC_8X8 || fmt == MF_FORMAT_ASTC_8X8_SRGB ? 8 : 1;
+}
+
+static uint32_t
+storage_extent(uint32_t n, enum mf_format fmt)
+{
+   const uint32_t side = block_side(fmt);
+   return (n + side - 1) / side;
+}
+
 static void
-uif_layout_cpp(uint32_t width, uint32_t height, uint32_t cpp, uint32_t *stride, uint32_t *padded_h,
+uif_layout(uint32_t width, uint32_t height, enum mf_format fmt, uint32_t *stride, uint32_t *padded_h,
                uint32_t *ub_pad, bool *xor_mode)
 {
+   const uint32_t cpp = format_cpp(fmt);
+   width = storage_extent(width, fmt);
+   height = storage_extent(height, fmt);
    const uint32_t uif_block_w = v3d_utile_width(cpp) * 2;
    const uint32_t uif_block_h = v3d_utile_height(cpp) * 2;
    uint32_t w = ALIGN_U(width, 4 * uif_block_w);
@@ -281,7 +302,7 @@ mf_surface_uif_size_fmt(uint32_t width, uint32_t height, enum mf_format fmt)
 {
    uint32_t stride, ph, pad;
    bool x;
-   uif_layout_cpp(width, height, format_cpp(fmt), &stride, &ph, &pad, &x);
+   uif_layout(width, height, fmt, &stride, &ph, &pad, &x);
    return stride * ph;
 }
 
@@ -298,7 +319,7 @@ mf_surface_init_uif(struct mf_surface *s, struct mf_bo *bo, uint32_t offset,
    uint32_t stride, ph, pad;
    bool x;
    const uint32_t cpp = format_cpp(fmt);
-   uif_layout_cpp(width, height, cpp, &stride, &ph, &pad, &x);
+   uif_layout(width, height, fmt, &stride, &ph, &pad, &x);
    memset(s, 0, sizeof(*s));
    s->bo = bo;
    s->offset = offset;
@@ -364,7 +385,7 @@ next_pot(uint32_t v)
 }
 
 /* v3dv_image.c: v3d_setup_plane_slices() for a 2D, single-sample, single-layer tiled
- * image with block size 1, then the 4096-byte alignment of level 0. */
+ * image, then the 4096-byte alignment of level 0. */
 bool
 mf_miptree_layout(struct mf_miptree *mt, uint32_t width, uint32_t height, enum mf_format fmt, uint32_t levels)
 {
@@ -374,9 +395,9 @@ mf_miptree_layout(struct mf_miptree *mt, uint32_t width, uint32_t height, enum m
    const uint32_t cpp = format_cpp(fmt);
    const uint32_t utile_w = v3d_utile_width(cpp), utile_h = v3d_utile_height(cpp);
    const uint32_t uif_block_w = utile_w * 2, uif_block_h = utile_h * 2;
-   /* v3d_get_dimension_mpad(dim, 1, 1) * 2 */
-   const uint32_t pot_width = 2 * next_pot(minify(width, 1));
-   const uint32_t pot_height = 2 * next_pot(minify(height, 1));
+   /* Round level 1 up to a power of two in blocks, then minify in texels. */
+   const uint32_t pot_width = 2 * block_side(fmt) * next_pot(storage_extent(minify(width, 1), fmt));
+   const uint32_t pot_height = 2 * block_side(fmt) * next_pot(storage_extent(minify(height, 1), fmt));
    uint32_t offset = 0;
    mt->levels = levels;
    for (int i = (int)levels - 1; i >= 0; i--) {
@@ -390,6 +411,8 @@ mf_miptree_layout(struct mf_miptree *mt, uint32_t width, uint32_t height, enum m
          lw = minify(pot_width, (uint32_t)i);
          lh = minify(pot_height, (uint32_t)i);
       }
+      lw = storage_extent(lw, fmt);
+      lh = storage_extent(lh, fmt);
       enum mf_tiling t;
       if (lw <= utile_w || lh <= utile_h) {
          t = MF_TILING_LINEARTILE;
@@ -450,7 +473,7 @@ surface_ub_pad(const struct mf_surface *s)
 {
    uint32_t stride, ph, pad;
    bool x;
-   uif_layout_cpp(s->width, s->height, format_cpp(s->format), &stride, &ph, &pad, &x);
+   uif_layout(s->width, s->height, s->format, &stride, &ph, &pad, &x);
    return pad;
 }
 
@@ -477,7 +500,7 @@ mf_tfu_raster_to_uif(struct mf_device *dev, const struct mf_surface *src,
       return false;
    memset(tfu, 0, sizeof(*tfu));
    /* v3dvx_meta_common.c: v3dX(meta_emit_tfu_job), V3D 7.1 branch */
-   tfu->ios = (dst->height << 16) | dst->width;
+   tfu->ios = (storage_extent(dst->height, dst->format) << 16) | storage_extent(dst->width, dst->format);
    tfu->bo_handles[0] = dst->bo->handle;
    tfu->bo_handles[1] = src->bo != dst->bo ? src->bo->handle : 0;
    if (dst->bo->no_sync) {
@@ -637,17 +660,27 @@ mf_job_set_zs(struct mf_job *job, const struct mf_surface *zs, enum mf_format zs
               enum mf_load_action zs_load, bool zs_store,
               float clear_depth, uint8_t clear_stencil)
 {
+   struct mf_zs_target targets[2] = {0};
+   if (zs) {
+      targets[0].surf = *zs;
+      targets[0].load = zs_load == MF_LOAD_LOAD;
+      targets[0].store = zs_store;
+   }
+   mf_job_set_zs_targets(job, targets, zs ? zs->format : zs_format, clear_depth, clear_stencil);
+}
+
+void
+mf_job_set_zs_targets(struct mf_job *job, const struct mf_zs_target targets[2],
+                      enum mf_format depth_format, float clear_depth, uint8_t clear_stencil)
+{
    job->has_zs = true;
-   job->zs_format = zs ? zs->format : zs_format;
-   job->zs_load = zs_load;
-   job->zs_store = zs_store;
+   job->zs_format = depth_format;
    job->clear_depth = clear_depth;
    job->clear_stencil = clear_stencil;
-   if (zs && zs->bo) {
-      job->zs = *zs;
-      mf_job_add_bo(job, zs->bo);
-   } else {
-      memset(&job->zs, 0, sizeof(job->zs));
+   for (unsigned i = 0; i < 2; ++i) {
+      job->zs[i] = targets[i];
+      if (targets[i].surf.bo)
+         mf_job_add_bo(job, targets[i].surf.bo);
    }
 }
 
@@ -1022,6 +1055,8 @@ emit_texture_state(struct draw_ctx *dc, uint32_t unit)
       case MF_FORMAT_RGBA16F:  tex.texture_type = TEXTURE_DATA_FORMAT_RGBA16F; break;
       case MF_FORMAT_RG16F:    tex.texture_type = TEXTURE_DATA_FORMAT_RG16F; break;
       case MF_FORMAT_R16F:     tex.texture_type = TEXTURE_DATA_FORMAT_R16F; break;
+      case MF_FORMAT_ASTC_8X8:
+      case MF_FORMAT_ASTC_8X8_SRGB: tex.texture_type = TEXTURE_DATA_FORMAT_ASTC_8X8; break;
       case MF_FORMAT_RGBA32F:  tex.texture_type = TEXTURE_DATA_FORMAT_RGBA32F; break;
       case MF_FORMAT_RG32F:    tex.texture_type = TEXTURE_DATA_FORMAT_RG32F; break;
       case MF_FORMAT_R32F:     tex.texture_type = TEXTURE_DATA_FORMAT_R32F; break;
@@ -1040,7 +1075,8 @@ emit_texture_state(struct draw_ctx *dc, uint32_t unit)
       tex.image_width = s->width;
       tex.image_height = s->height;
       tex.texture_base_pointer = mf_addr(s->bo, s->offset);
-      tex.transfer_func = (s->format == MF_FORMAT_RGBA8_SRGB || s->format == MF_FORMAT_BGRA8_SRGB)
+      tex.transfer_func = (s->format == MF_FORMAT_RGBA8_SRGB || s->format == MF_FORMAT_BGRA8_SRGB ||
+                           s->format == MF_FORMAT_ASTC_8X8_SRGB)
                              ? TRANSFER_FUNC_SRGB : TRANSFER_FUNC_NONE;
       tex.reverse = false;
       tex.r_b_swap = swap_rb(s->format);
@@ -1352,14 +1388,21 @@ mf_job_draw(struct mf_job *job, const struct mf_draw *draw)
          case MF_ATTR_HALF:
             attr.type = ATTRIBUTE_HALF_FLOAT;
             break;
+         case MF_ATTR_UBYTE:
+         case MF_ATTR_UBYTE_SCALED:
          case MF_ATTR_UBYTE_NORM:
             attr.type = ATTRIBUTE_BYTE;
-            attr.normalized_int_type = true;
+            attr.read_as_int_uint = draw->attr_type[i] == MF_ATTR_UBYTE;
+            attr.normalized_int_type = draw->attr_type[i] == MF_ATTR_UBYTE_NORM;
             break;
          case MF_ATTR_BYTE_NORM:
             attr.type = ATTRIBUTE_BYTE;
             attr.signed_int_type = true;
             attr.normalized_int_type = true;
+            break;
+         case MF_ATTR_USHORT:
+            attr.type = ATTRIBUTE_SHORT;
+            attr.read_as_int_uint = true;
             break;
          case MF_ATTR_USHORT_NORM:
             attr.type = ATTRIBUTE_SHORT;
@@ -1712,6 +1755,7 @@ rt_img_format(enum mf_format f)
    case MF_FORMAT_R32_UINT: return V3D_OUTPUT_IMAGE_FORMAT_R32UI;
    case MF_FORMAT_R8_UINT:  return V3D_OUTPUT_IMAGE_FORMAT_R8UI;
    case MF_FORMAT_RGBA16F:  return V3D_OUTPUT_IMAGE_FORMAT_RGBA16F;
+   case MF_FORMAT_S8:       return V3D_OUTPUT_IMAGE_FORMAT_S8;
    case MF_FORMAT_D32F:     return V3D_OUTPUT_IMAGE_FORMAT_D32F;
    case MF_FORMAT_D24S8:    return V3D_OUTPUT_IMAGE_FORMAT_D24S8;
    case MF_FORMAT_D16:      return V3D_OUTPUT_IMAGE_FORMAT_D16;
@@ -1732,7 +1776,56 @@ internal_depth_type(enum mf_format f)
 static uint32_t
 zs_buffer_id(enum mf_format f)
 {
-   return f == MF_FORMAT_D24S8 ? ZSTENCIL : Z;
+   return f == MF_FORMAT_S8 ? STENCIL : f == MF_FORMAT_D24S8 ? ZSTENCIL : Z;
+}
+
+static void
+emit_zs_loads(struct mf_job *job, struct mf_cl *cl, uint32_t layer)
+{
+   for (unsigned i = 0; i < 2; ++i) {
+      const struct mf_zs_target *t = &job->zs[i];
+      const struct mf_surface *zs = &t->surf;
+      if (!zs->bo || !t->load) continue;
+      mf_cl_emit(cl, LOAD_TILE_BUFFER_GENERAL, load) {
+         load.buffer_to_load = zs_buffer_id(zs->format);
+         load.address = mf_addr(zs->bo, zs->offset + layer * t->layer_stride);
+         load.memory_format = mem_format(zs->tiling);
+         load.input_image_format = rt_img_format(zs->format);
+         load.height_in_ub_or_stride = zs->tiling == MF_TILING_RASTER ? zs->stride : zs->padded_height_ub;
+         load.decimate_mode = job->msaa ? V3D_DECIMATE_MODE_ALL_SAMPLES : V3D_DECIMATE_MODE_SAMPLE_0;
+      }
+   }
+}
+
+static bool
+emit_zs_stores(struct mf_job *job, struct mf_cl *cl, uint32_t layer)
+{
+   bool has_store = false;
+   for (unsigned i = 0; i < 2; ++i) {
+      const struct mf_zs_target *t = &job->zs[i];
+      const struct mf_surface *zs = &t->surf;
+      if (!zs->bo || !t->store) continue;
+      mf_cl_emit(cl, STORE_TILE_BUFFER_GENERAL, store) {
+         store.buffer_to_store = zs_buffer_id(zs->format);
+         store.address = mf_addr(zs->bo, zs->offset + layer * t->layer_stride);
+         store.clear_buffer_being_stored = false;
+         store.output_image_format = rt_img_format(zs->format);
+         store.memory_format = mem_format(zs->tiling);
+         store.height_in_ub_or_stride = zs->tiling == MF_TILING_RASTER ? zs->stride : zs->padded_height_ub;
+         store.decimate_mode = job->msaa ? V3D_DECIMATE_MODE_ALL_SAMPLES : V3D_DECIMATE_MODE_SAMPLE_0;
+      }
+      has_store = true;
+   }
+   return has_store;
+}
+
+/* Early clear is shared by depth and stencil. When disabled, explicitly
+ * reset any aspect that will not be reloaded for the next tile. */
+static bool
+zs_needs_tile_clear(const struct mf_job *job)
+{
+   const struct mf_zs_target *z = &job->zs[0], *s = &job->zs[1];
+   return (z->load != s->load) || (!z->load && (z->store || s->store));
 }
 
 /* Generic tile list of a general pass: per target load / store; of layer 'layer' of a layered
@@ -1765,17 +1858,7 @@ emit_general_tile_list(struct mf_job *job, uint32_t layer)
          load.decimate_mode = job->msaa ? V3D_DECIMATE_MODE_ALL_SAMPLES : V3D_DECIMATE_MODE_SAMPLE_0;
       }
    }
-   if (job->has_zs && job->zs.bo && job->zs_load == MF_LOAD_LOAD) {
-      const struct mf_surface *zs = &job->zs;
-      mf_cl_emit(cl, LOAD_TILE_BUFFER_GENERAL, load) {
-         load.buffer_to_load = zs_buffer_id(job->zs_format);
-         load.address = mf_addr(zs->bo, zs->offset + layer * job->zs_layer_stride);
-         load.memory_format = mem_format(zs->tiling);
-         load.input_image_format = rt_img_format(job->zs_format);
-         load.height_in_ub_or_stride = zs->tiling == MF_TILING_RASTER ? zs->stride : zs->padded_height_ub;
-         load.decimate_mode = job->msaa ? V3D_DECIMATE_MODE_ALL_SAMPLES : V3D_DECIMATE_MODE_SAMPLE_0;
-      }
-   }
+   emit_zs_loads(job, cl, layer);
    mf_cl_emit(cl, END_OF_LOADS, end);
    if (job->draw_count > 0) {
       mf_cl_emit(cl, PRIM_LIST_FORMAT, fmt) {
@@ -1786,20 +1869,7 @@ emit_general_tile_list(struct mf_job *job, uint32_t layer)
       }
       mf_cl_emit(cl, BRANCH_TO_IMPLICIT_TILE_LIST, branch);
    }
-   bool has_store = false;
-   if (job->has_zs && job->zs.bo && job->zs_store) {
-      const struct mf_surface *zs = &job->zs;
-      mf_cl_emit(cl, STORE_TILE_BUFFER_GENERAL, store) {
-         store.buffer_to_store = zs_buffer_id(job->zs_format);
-         store.address = mf_addr(zs->bo, zs->offset + layer * job->zs_layer_stride);
-         store.clear_buffer_being_stored = false;
-         store.output_image_format = rt_img_format(job->zs_format);
-         store.memory_format = mem_format(zs->tiling);
-         store.height_in_ub_or_stride = zs->tiling == MF_TILING_RASTER ? zs->stride : zs->padded_height_ub;
-         store.decimate_mode = job->msaa ? V3D_DECIMATE_MODE_ALL_SAMPLES : V3D_DECIMATE_MODE_SAMPLE_0;
-      }
-      has_store = true;
-   }
+   bool has_store = emit_zs_stores(job, cl, layer);
    for (uint32_t i = 0; i < job->nrt; i++) {
       const struct mf_rt_target *rt = &job->rt[i];
       if (!rt->surf.bo)
@@ -1830,13 +1900,8 @@ emit_general_tile_list(struct mf_job *job, uint32_t layer)
          store.buffer_to_store = NONE;
       }
    }
-   /* Z/S cleared at the start of the pass but kept in memory (stored): no
-    * early clear (TILE_RENDERING_MODE_CFG_COMMON), so it is cleared per tile
-    * like the colour targets, as v3dv does */
-   if (job->has_zs && job->zs.bo && job->zs_load != MF_LOAD_LOAD && job->zs_store)
-      any_unloaded = true;
    /* reset the tile buffer to the clear colours for the next tile */
-   if (any_unloaded)
+   if (any_unloaded || zs_needs_tile_clear(job))
       mf_cl_emit(cl, CLEAR_RENDER_TARGETS, clear);
    mf_cl_emit(cl, END_OF_TILE_MARKER, end);
    mf_cl_emit(cl, RETURN_FROM_SUB_LIST, ret);
@@ -1890,17 +1955,7 @@ emit_generic_tile_list(struct mf_job *job, bool covered)
          }
       }
    }
-   if (job->has_zs && job->zs.bo && job->zs_load == MF_LOAD_LOAD) {
-      const struct mf_surface *zs = &job->zs;
-      mf_cl_emit(cl, LOAD_TILE_BUFFER_GENERAL, load) {
-         load.buffer_to_load = zs_buffer_id(job->zs_format);
-         load.address = mf_addr(zs->bo, zs->offset);
-         load.memory_format = mem_format(zs->tiling);
-         load.input_image_format = rt_img_format(job->zs_format);
-         load.height_in_ub_or_stride = zs->tiling == MF_TILING_RASTER ? zs->stride : zs->padded_height_ub;
-         load.decimate_mode = V3D_DECIMATE_MODE_SAMPLE_0;
-      }
-   }
+   emit_zs_loads(job, cl, 0);
    mf_cl_emit(cl, END_OF_LOADS, end);
 
    if (job->draw_count > 0) {
@@ -1915,20 +1970,7 @@ emit_generic_tile_list(struct mf_job *job, bool covered)
       mf_cl_emit(cl, BRANCH_TO_IMPLICIT_TILE_LIST, branch);
    }
 
-   bool has_store = false;
-   if (job->has_zs && job->zs.bo && job->zs_store) {
-      const struct mf_surface *zs = &job->zs;
-      mf_cl_emit(cl, STORE_TILE_BUFFER_GENERAL, store) {
-         store.buffer_to_store = zs_buffer_id(job->zs_format);
-         store.address = mf_addr(zs->bo, zs->offset);
-         store.clear_buffer_being_stored = false; /* never set for Z/S on V3D 7.x */
-         store.output_image_format = rt_img_format(job->zs_format);
-         store.memory_format = mem_format(zs->tiling);
-         store.height_in_ub_or_stride = zs->tiling == MF_TILING_RASTER ? zs->stride : zs->padded_height_ub;
-         store.decimate_mode = V3D_DECIMATE_MODE_SAMPLE_0;
-      }
-      has_store = true;
-   }
+   bool has_store = emit_zs_stores(job, cl, 0);
    if (job->has_color) {
       mf_cl_emit(cl, STORE_TILE_BUFFER_GENERAL, store) {
          store.buffer_to_store = RENDER_TARGET_0;
@@ -1960,7 +2002,7 @@ emit_generic_tile_list(struct mf_job *job, bool covered)
          store.buffer_to_store = NONE;
       }
    }
-   if (job->has_color && job->load != MF_LOAD_LOAD)
+   if ((job->has_color && job->load != MF_LOAD_LOAD) || zs_needs_tile_clear(job))
       mf_cl_emit(cl, CLEAR_RENDER_TARGETS, clear);
    mf_cl_emit(cl, END_OF_TILE_MARKER, end);
    mf_cl_emit(cl, RETURN_FROM_SUB_LIST, ret);
@@ -2088,8 +2130,8 @@ mf_job_end(struct mf_job *job, struct mf_submit_cl *submit)
    struct mf_cl *rcl = &job->rcl;
    /* Common config must be the first TILE_RENDERING_MODE_CFG and
     * ZS_CLEAR_VALUES the last. */
-   const bool zs_needs_load = job->has_zs && job->zs.bo && job->zs_load == MF_LOAD_LOAD;
-   const bool zs_needs_store = job->has_zs && job->zs.bo && job->zs_store;
+   const bool zs_needs_load = job->zs[0].load || job->zs[1].load;
+   const bool zs_needs_store = job->zs[0].store || job->zs[1].store;
    mf_cl_emit(rcl, TILE_RENDERING_MODE_CFG_COMMON, config) {
       config.early_z_disable = true;
       config.depth_buffer_disable = false;
@@ -2249,7 +2291,7 @@ mf_job_end(struct mf_job *job, struct mf_submit_cl *submit)
    }
    /* Depth/stencil allows bbox clipping when absent, transient (not stored to memory),
     * or loaded from memory (MF_LOAD_LOAD). */
-   const bool zs_ok = !job->has_zs || !job->zs_store || job->zs_load == MF_LOAD_LOAD;
+   const bool zs_ok = (!job->zs[0].store || job->zs[0].load) && (!job->zs[1].store || job->zs[1].load);
    if (job->render_bbox_only && all_load && zs_ok) {
       if (job->bb_x1 > job->bb_x0 && job->bb_y1 > job->bb_y0) {
          const uint32_t spw = st_w * job->tile_w, sph = st_h * job->tile_h;
@@ -2564,6 +2606,8 @@ mf_compute_run(struct mf_device *dev, const struct mf_compute_dispatch *disp)
          case MF_FORMAT_RGBA16F:  tex.texture_type = TEXTURE_DATA_FORMAT_RGBA16F; break;
          case MF_FORMAT_RG16F:    tex.texture_type = TEXTURE_DATA_FORMAT_RG16F; break;
          case MF_FORMAT_R16F:     tex.texture_type = TEXTURE_DATA_FORMAT_R16F; break;
+         case MF_FORMAT_ASTC_8X8:
+         case MF_FORMAT_ASTC_8X8_SRGB: tex.texture_type = TEXTURE_DATA_FORMAT_ASTC_8X8; break;
          case MF_FORMAT_RGBA32F:  tex.texture_type = TEXTURE_DATA_FORMAT_RGBA32F; break;
          case MF_FORMAT_RG32F:    tex.texture_type = TEXTURE_DATA_FORMAT_RG32F; break;
          case MF_FORMAT_R32F:     tex.texture_type = TEXTURE_DATA_FORMAT_R32F; break;
@@ -2582,7 +2626,8 @@ mf_compute_run(struct mf_device *dev, const struct mf_compute_dispatch *disp)
          tex.image_width = s->width;
          tex.image_height = s->height;
          tex.texture_base_pointer = mf_addr(s->bo, s->offset);
-         tex.transfer_func = (s->format == MF_FORMAT_RGBA8_SRGB || s->format == MF_FORMAT_BGRA8_SRGB)
+         tex.transfer_func = (s->format == MF_FORMAT_RGBA8_SRGB || s->format == MF_FORMAT_BGRA8_SRGB ||
+                           s->format == MF_FORMAT_ASTC_8X8_SRGB)
                                 ? TRANSFER_FUNC_SRGB : TRANSFER_FUNC_NONE;
          tex.reverse = false;
          tex.r_b_swap = swap_rb(s->format);

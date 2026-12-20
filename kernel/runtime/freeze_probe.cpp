@@ -13,10 +13,7 @@
  *  - HB: a summary every 60 s.
  * Once every kernel thread stops, this thread stops too; the last lines are the evidence.
  *
- * boot-speed-2: every line goes through IOLog to the console, i.e. to the 115200 baud UART in
- * developer builds. The probe is a diagnostic only (it never changes GIC or timer state), so it
- * runs by default only in the developer build (PECTIN_VERBOSE_UART=1); pi5_hb=1 starts it in a
- * normal build, pi5_hb=0 stops it in a developer build.
+ * The probe is opt-in via pi5_hb=1, independent of console verbosity.
  *
  * GIC-400 on BCM2712: GICD 0x107fff9000, GICC 0x107fffa000 (same addresses as el2.c).
  * Register offsets from the ARM GICv2 architecture specification (IHI 0048B): GICC_CTLR 0x00,
@@ -26,10 +23,6 @@
 
 #include "freeze_probe.hpp"
 #include "vma2_kpi.hpp"
-
-#ifndef PECTIN_VERBOSE_UART
-#define PECTIN_VERBOSE_UART 0
-#endif
 
 namespace pectin::freeze_probe {
 
@@ -180,12 +173,9 @@ void probe_thread(void *) {
 }  // namespace
 
 bool start() noexcept {
-    uint32_t mode = PECTIN_VERBOSE_UART ? 1u : 0u;
+    uint32_t mode = 0;
     kpi_PE_parse_boot_argn("pi5_hb", &mode, sizeof(mode));
-    if (mode == 0u) {
-        if (PECTIN_VERBOSE_UART) klog("[pectin:heartbeat] freeze probe off (pi5_hb=0)\n");
-        return false;
-    }
+    if (mode == 0u) return false;
     if (!g_gicd.map(kGicdPhys, 0x400u) || !g_gicc.map(kGiccPhys, 0x100u)) {
         klog("[pectin:heartbeat] GIC map failed -> freeze probe not started\n");
         return false;

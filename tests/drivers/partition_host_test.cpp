@@ -34,28 +34,6 @@ static void header(uint8_t *p, uint64_t location, uint64_t other, uint64_t table
     put(p + 84, 128u);
 }
 
-static void usb(unsigned sector, unsigned batch, unsigned fail) {
-    uint8_t image[40 * 4096]{}, scratch[32 * 4096];
-    header(image + sector, 1, 127, 2);
-    partition(image + 2 * sector, false);
-    partition(image + 2 * sector + 127 * 128, true);
-    unsigned calls = 0;
-    auto read = [&](uint64_t lba, unsigned blocks) -> uint8_t * {
-        assert(lba + blocks <= 40 && blocks && blocks <= batch);
-        if (++calls == fail) return nullptr;
-        memcpy(scratch, image + lba * sector, blocks * sector);
-        return scratch;
-    };
-    auto result = gpt::probe(128, sector, batch, read, recorded);
-    assert(result.hasApfs == (!fail || fail > 2));
-    assert(result.hasRoot == !fail);
-    put(image + sector + 72, UINT64_MAX);
-    calls = 0;
-    assert(!gpt::probe(128, sector, batch, read, recorded).hasApfs && calls == 1);
-    calls = 0;
-    assert(!gpt::probe(128, sector, 0, read, recorded).hasApfs && !calls);
-}
-
 static void snapshot() {
     uint8_t storage[34 * 512 + 1]{};
     auto *disk = storage + 1;
@@ -133,11 +111,6 @@ int main() {
     auto *sample = reinterpret_cast<const uint8_t *>("123456789");
     assert(card::checksum(sample, 9) == 0xcbf43926);
     snapshot();
-    usb(512, 1, 0);
-    usb(4096, 3, 0);
-    usb(512, 1, 1);
-    usb(512, 1, 2);
-    usb(512, 1, 3);
     repair(Fault::None, false);
     for (unsigned i = 0; i <= unsigned(Fault::Readback); ++i) repair(Fault(i), true);
     const card::Capacity capacities[] = {{card::dmaBytes}, {card::programmedBytes}};
@@ -150,5 +123,5 @@ int main() {
         });
         assert(r.complete && next == 16384 && r.bytes == 8 * 1024 * 1024);
     }
-    puts("PASS SD and USB partition discovery, header repair in memory and transfer capacities");
+    puts("PASS SD partition discovery, header repair in memory and transfer capacities");
 }

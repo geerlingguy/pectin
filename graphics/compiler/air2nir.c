@@ -42,6 +42,7 @@ struct aval {
    enum aval_kind kind;
    nir_def *def;          /* AV_VALUE */
 #define MAX_AGG 24
+#define MAX_CLIP_DISTANCES 8   /* V3D ucp_enables, two varying slots */
    nir_def *m[MAX_AGG];   /* AV_AGG members */
    unsigned nm;
    unsigned res;          /* buffer / texture / sampler slot */
@@ -763,6 +764,13 @@ io_store(struct ctx *c, nir_variable *var, nir_def *d)
       d = glsl_get_base_type(var->type) == GLSL_TYPE_FLOAT ? nir_f2f32(&c->b, d) : nir_i2i32(&c->b, d);
    else if (d->bit_size == 1)
       d = nir_b2i32(&c->b, d);
+   if (var->data.compact) {
+      nir_deref_instr *array = nir_build_deref_var(&c->b, var);
+      /* The SSA vector can have padding lanes for six or seven distances. */
+      for (unsigned i = 0; i < glsl_get_length(var->type); ++i)
+         nir_store_deref(&c->b, nir_build_deref_array_imm(&c->b, array, i), nir_channel(&c->b, d, i), 1);
+      return;
+   }
    nir_store_var(&c->b, var, d, nir_component_mask(d->num_components));
 }
 
@@ -1232,6 +1240,22 @@ make_outputs(struct ctx *c, LLVMTypeRef ret, LLVMValueRef outs_md, struct output
       }
       const char *kind = md_str(ops[0]);
       LLVMTypeRef ty = is_struct ? LLVMStructGetTypeAtIndex(ret, e) : ret;
+      if (kind && !strcmp(kind, "air.clip_distance") && b->shader->info.stage == MESA_SHADER_VERTEX) {
+         const int idx = md_find(ops, nops, "air.clip_distance_array_size");
+         const int64_t count = idx >= 0 && idx + 1 < nops ? md_int(ops[idx + 1], 0) : 0;
+         if (count < 1 || count > MAX_CLIP_DISTANCES || LLVMGetTypeKind(ty) != LLVMArrayTypeKind ||
+             LLVMGetArrayLength(ty) != count || LLVMGetTypeKind(LLVMGetElementType(ty)) != LLVMFloatTypeKind) {
+            fail(c, "unsupported clip distance array");
+            return;
+         }
+         const struct glsl_type *array = glsl_array_type(glsl_float_type(), count, 0);
+         nir_variable *clip = nir_variable_create(b->shader, nir_var_shader_out, array, kind);
+         clip->data.location = VARYING_SLOT_CLIP_DIST0;
+         clip->data.compact = true;
+         b->shader->info.clip_distance_array_size = count;
+         o->var[o->n++] = clip;
+         continue;
+      }
       const struct glsl_type *gt = glsl_io_for(ty);
       if (!kind || !gt) {
          fail(c, "unsupported output");
@@ -1254,6 +1278,15 @@ make_outputs(struct ctx *c, LLVMTypeRef ret, LLVMValueRef outs_md, struct output
          const unsigned rt = (unsigned)rti;
          var->data.location = FRAG_RESULT_DATA0 + rt;
          c->info->render_target_mask |= 1u << rt;
+      } else if (!strcmp(kind, "air.depth") && b->shader->info.stage == MESA_SHADER_FRAGMENT) {
+         const int idx = md_find(ops, nops, "air.depth_qualifier");
+         const char *qualifier = idx >= 0 && idx + 1 < nops ? md_str(ops[idx + 1]) : NULL;
+         if (LLVMGetTypeKind(ty) != LLVMFloatTypeKind || !qualifier || strcmp(qualifier, "air.any")) {
+            fail(c, "unsupported fragment depth type or qualifier");
+            return;
+         }
+         var->data.location = FRAG_RESULT_DEPTH;
+         b->shader->info.fs.depth_layout = FRAG_DEPTH_LAYOUT_ANY;
       } else if (!strcmp(kind, "air.sample_mask") && c->b.shader->info.stage == MESA_SHADER_FRAGMENT) {
          /* [[sample_mask]]: ANDed with the coverage (nir_to_vir.c emit_frag_end: SETMSF) */
          var->data.location = FRAG_RESULT_SAMPLE_MASK;
@@ -4580,6 +4613,8 @@ emit_call(struct ctx *c, LLVMValueRef inst)
       d = nir_unpack_snorm_4x8(b, nir_u2u32(b, a[0]));
       if (result_bits(LLVMTypeOf(inst)) == 16)
          d = nir_f2f16(b, d);
+   } else if (!strcmp(name, "air.extract_bits.u.i32")) {
+      d = nir_ubitfield_extract(b, a[0], a[1], a[2]);
    } else if (starts(name, "air.reverse_bits.")) {
       if (a[0]->bit_size == 32) {
          d = nir_bitfield_reverse(b, a[0]);
@@ -5287,8 +5322,19 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
    }
    case LLVMInsertValue: {
       LLVMValueRef base = LLVMGetOperand(inst, 0);
-      struct aval *r = new_val(c, inst, AV_AGG);
       LLVMTypeRef st = LLVMTypeOf(inst);
+      /* AIR assembles a clip-distance array before inserting it as a single
+       * member of the vertex result. Keep its scalar lanes together until I/O. */
+      if (LLVMGetTypeKind(st) == LLVMArrayTypeKind && LLVMGetNumIndices(inst) == 1 &&
+          LLVMGetTypeKind(LLVMGetElementType(st)) == LLVMFloatTypeKind && LLVMGetArrayLength(st) <= MAX_CLIP_DISTANCES) {
+         unsigned n = LLVMGetArrayLength(st), i = LLVMGetIndices(inst)[0];
+         nir_def *v = LLVMIsAUndefValue(base) || LLVMIsAPoisonValue(base) ? nir_undef(b, nir_round_up_components(n), 32) : OPD(0);
+         nir_def *x = OPD(1);
+         if (v && x)
+            new_val(c, inst, AV_VALUE)->def = n == 1 ? x : nir_vector_insert_imm(b, v, x, i);
+         break;
+      }
+      struct aval *r = new_val(c, inst, AV_AGG);
       if (LLVMGetTypeKind(st) != LLVMStructTypeKind || LLVMGetNumIndices(inst) < 1) {
          fail(c, "unsupported insertvalue");
          break;

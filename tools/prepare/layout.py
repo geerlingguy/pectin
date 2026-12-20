@@ -3,6 +3,7 @@ import getpass
 import hashlib
 import json
 import os
+from pathlib import Path
 import plistlib
 import re
 import shutil
@@ -97,12 +98,22 @@ def volume(source, image, name, filesystem, size):
         raise ValueError(f"Unexpected {name} volume size")
 
 
+def boot_command(template, root):
+    """Bind the installer command line to the new system partition."""
+    roots = [word for word in template.split() if word.startswith("root=")]
+    if (len(template.splitlines()) != 1 or "\0" in template or
+            roots != ["root=PARTUUID={root_uuid}"] or template.count("{root_uuid}") != 1):
+        raise ValueError("Expected one line with a single root=PARTUUID={root_uuid} in config/cmdline.txt")
+    return template.replace("{root_uuid}", str(root).upper())
+
+
 def assemble(work, release, runtime, size, user, *, auto_login=False, ssh=False):
     root = uuid4()
     primary, secondary, parts = partition_map(size, root)
     boot = work / "boot"
     shutil.copytree(runtime / "BOOT", boot)
-    (boot / "cmdline.txt").write_text(f"root=PARTUUID={str(root).upper()}\n")
+    template = Path(__file__).resolve().parents[2] / "config/cmdline.txt"
+    (boot / "cmdline.txt").write_text(boot_command(template.read_text(), root))
     fat = work / "boot.cdr"
     volume(boot, fat, "BOOT", "MS-DOS FAT32", BOOT)
     isc = work / "isc.raw"

@@ -19,6 +19,7 @@ import sources
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from graphics.metal.notices import verify_notices
+from kernel.image import verify_boot_files
 
 
 def product_files(runtime):
@@ -31,24 +32,18 @@ def product_files(runtime):
 
 
 def receipt(runtime, build):
-    return {"format": 4, "build": build,
+    return {"format": 5, "build": build,
             "sha256": {str(p.relative_to(runtime)): sources.digest(p) for p in product_files(runtime)}}
 
 
 def verify(runtime, build):
     with progress.activity("Checking runtime files"):
         result = receipt(runtime, build)
-    if json.loads((runtime / "installer.json").read_bytes()) != result:
+    manifest = runtime / "installer.json"
+    if not manifest.is_file() or json.loads(manifest.read_bytes()) != result:
         raise ValueError("Expected an intact universal installer runtime for this macOS build. Rebuild with ./pectin-prepare build")
     boot = runtime / "BOOT"
-    if (boot / "config.txt").read_bytes() != (ROOT / "config" / "universal.txt").read_bytes():
-        raise ValueError("Unexpected universal boot configuration")
-    if (boot / "cmdline.txt").exists():
-        raise ValueError("An installer runtime must not select a particular disk")
-    for name in ["armstub8-2712.bin", "bcm2712-rpi-500.dtb", "bcm2712-rpi-5-b.dtb", "bcm2712d0-rpi-5-b.dtb",
-                 "bcm2712-rpi-cm5-cm5io.dtb", "bcm2712-rpi-cm5l-cm5io.dtb"]:
-        if not (boot / name).stat().st_size:
-            raise ValueError(f"Missing boot component {name}")
+    verify_boot_files(boot)
 
     bundle = runtime / "Library/GPUBundles/PectinMetal.bundle"
     verify_notices(bundle)
@@ -74,7 +69,9 @@ def source_key(build):
     h = hashlib.sha256(build.encode())
     for recipe in [build + ".json", "prepare.py", "sources.py", "restore.py"]:
         h.update(Path(__file__).with_name(recipe).read_bytes())
-    for directory in ["config", "third_party", "graphics", "media", "drivers", "platform", "kernel"]:
+    # cmdline.txt is rendered separately for each drive, even on a cache hit.
+    h.update((ROOT / "config/config.txt").read_bytes())
+    for directory in ["third_party", "graphics", "media", "drivers", "platform", "kernel"]:
         for path in sorted(Path(directory).rglob("*")):
             if any(p in ("__pycache__", ".DS_Store") for p in path.parts):
                 continue
@@ -87,10 +84,10 @@ def source_key(build):
 
 def compile_runtime(directory, build):
     inputs = directory / "inputs"
-    runtime = directory / "output"
+    runtime = ROOT / "build/output"
     with progress.activity("Checking runtime sources"):
         key = source_key(build)
-    stamp = directory / "sources.sha256"
+    stamp = runtime / "sources.sha256"
     if stamp.is_file() and stamp.read_text() == key:
         verify(runtime, build)
         print("Reusing verified installation runtime")
@@ -100,7 +97,7 @@ def compile_runtime(directory, build):
     log = directory / "build.log"
     with log.open("w") as stream, progress.activity("Compiling pectin"):
         result = subprocess.run(["/usr/bin/make", "runtime",
-                                 "OUTPUT_BASE=" + str(directory), "PECTIN_INPUTS=" + str(inputs), "PECTIN_SETUP=1"],
+                                 "PECTIN_INPUTS=" + str(inputs), "PECTIN_SETUP=1"],
                                 stdout=stream, stderr=subprocess.STDOUT)
     if result.returncode:
         raise ValueError(f"Compilation failed. See {log}")

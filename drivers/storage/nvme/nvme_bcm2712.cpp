@@ -609,7 +609,7 @@ storage::Media describe_nvme(void *) noexcept {
         "NVMe", disk && disk->info.model[0] ? disk->info.model : "BCM2712 NVMe",
         disk && disk->info.firmware[0] ? disk->info.firmware : "1.4", "BCM2712 PCIe1 NVMe",
         disk ? disk->info.total_blocks : 0, disk ? disk->info.sector_bytes : 0,
-        disk != nullptr, disk && disk->online, false, disk && disk->info.supports_vwc
+        disk != nullptr, disk && disk->online, disk && disk->info.supports_vwc
     };
 }
 
@@ -710,7 +710,7 @@ bool trim_range(uint64_t start_lba, uint32_t block_count) noexcept {
     return ok;
 }
 
-bool raw_disk_for_provider(const IORegistryEntry *provider, usb_stor::RawDiskRef &ref) noexcept {
+bool raw_disk_for_provider(const IORegistryEntry *provider, storage::RawDiskRef &ref) noexcept {
     if (!provider || !g_nvme || !g_nvme->online || !g_blk_inst) return false;
     if (provider != reinterpret_cast<const IORegistryEntry *>(g_blk_inst)) return false;
     ref.index = kNvmeRawDiskMagic;
@@ -722,7 +722,7 @@ bool raw_disk_for_provider(const IORegistryEntry *provider, usb_stor::RawDiskRef
     return true;
 }
 
-static bool raw_io_nvme(const usb_stor::RawDiskRef &ref, bool is_write, uint64_t lba, uint32_t nblks,
+static bool raw_io_nvme(const storage::RawDiskRef &ref, bool is_write, uint64_t lba, uint32_t nblks,
                         uint8_t *buf) noexcept {
     if (!buf || nblks == 0u || !g_nvme || !g_nvme->online) return false;
     if (ref.index != kNvmeRawDiskMagic || ref.attach_gen != kNvmeRawAttachGen) return false;
@@ -759,15 +759,15 @@ static bool raw_io_nvme(const usb_stor::RawDiskRef &ref, bool is_write, uint64_t
     return true;
 }
 
-bool raw_read(const usb_stor::RawDiskRef &ref, uint64_t lba, uint32_t nblks, void *buf) noexcept {
+bool raw_read(const storage::RawDiskRef &ref, uint64_t lba, uint32_t nblks, void *buf) noexcept {
     return raw_io_nvme(ref, false, lba, nblks, static_cast<uint8_t *>(buf));
 }
 
-bool raw_write(const usb_stor::RawDiskRef &ref, uint64_t lba, uint32_t nblks, const void *buf) noexcept {
+bool raw_write(const storage::RawDiskRef &ref, uint64_t lba, uint32_t nblks, const void *buf) noexcept {
     return raw_io_nvme(ref, true, lba, nblks, const_cast<uint8_t *>(static_cast<const uint8_t *>(buf)));
 }
 
-bool raw_sync_cache(const usb_stor::RawDiskRef &ref) noexcept {
+bool raw_sync_cache(const storage::RawDiskRef &ref) noexcept {
     if (ref.index != kNvmeRawDiskMagic || ref.attach_gen != kNvmeRawAttachGen) return false;
     return blk_doSynchronizeCache(nullptr) == kIOReturnSuccess;
 }
@@ -1138,7 +1138,7 @@ bool register_nvme() noexcept {
     set_vslot(g_blk_vptr, kpi::kSlotDtorD1, dtor_noop);
     set_vslot(g_blk_vptr, kpi::kSlotDtorD0, dtor_noop);
     set_vslot(g_blk_vptr, kpi::kSlotGetMetaClass, blk_getMetaClass);
-    storage::BlockService<describe_nvme, blk_doSynchronizeCache, kIOReturnUnsupported>::install(g_blk_vptr);
+    storage::BlockService<describe_nvme, blk_doSynchronizeCache>::install(g_blk_vptr);
     set_vslot(g_blk_vptr, kpi::kSlotBlkDoAsyncReadWrite, blk_doAsyncReadWrite);
     set_vslot(g_blk_vptr, kpi::kSlotBlkDoDiscard, blk_doDiscard);
     set_vslot(g_blk_vptr, kpi::kSlotBlkDoUnmap, blk_doUnmap);
@@ -1147,7 +1147,7 @@ bool register_nvme() noexcept {
     kpi_IOBlockStorageDevice_ctor(blk, g_blk_meta.as_meta());
     install_vptr(blk, g_blk_vptr);
     kpi_OSMetaClass_instanceConstructed(g_blk_meta.as_meta());
-    if (!kpi_IOBlockStorageDevice_init(blk, nullptr)) return false; /* see usb_storage_rp1.cpp */
+    if (!kpi_IOBlockStorageDevice_init(blk, nullptr)) return false;
     kpi_IORegistryEntry_setName(blk, "NS_01@1", nullptr);
     kpi_IORegistryEntry_setPropStr(blk, "IOClass", "IONVMeBlockStorageDevice");
     kpi_IORegistryEntry_setPropU64(blk, "NamespaceID", 1ULL, 32u);

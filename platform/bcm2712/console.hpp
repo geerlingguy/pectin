@@ -2,7 +2,8 @@
 #include "firmware_tree.hpp"
 
 namespace pectin::console {
-enum class Route : unsigned { silent, debug, header };
+enum class Route : uint64_t { silent, debug, header };
+struct Boot { Route route; uint64_t verbose; };
 constexpr char debugNode[] = "/soc@107c000000/serial@7d001000";
 constexpr char headerNode[] = "/axi/pcie@1000120000/rp1/serial@30000";
 
@@ -33,3 +34,5 @@ inline Route select(firmware::Tree t) {
     return Route::silent;
 }
 }
+
+extern "C" pectin::console::Boot boot_console(const uint8_t *tree, uintptr_t limit);

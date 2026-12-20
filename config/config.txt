@@ -1,0 +1,60 @@
+# pectin | UART logging (115200 baud, 8N1)
+[all]
+# Firmware logs (0 = off, 1 = on)
+uart_2ndstage=0
+
+# For verbose macOS logs, remove only "quiet" from cmdline.txt.
+# Unmount BOOT before restarting. See docs/uart.md.
+
+# Raspberry Pi 5 only (excludes Compute Module 5, 500 and 500+)
+[board-type=0x17]
+# Logs use the dedicated UART. UART0 is available to apps on GPIO14/15.
+dtparam=uart0=on
+
+# For GPIO logs, comment out dtparam=uart0=on and uncomment both lines below.
+#enable_rp1_uart=1
+#dtparam=uart0_console=on
+
+# Header buses for peripherals (on or off)
+dtparam=i2c_arm=on
+dtparam=spi=on
+
+# Raspberry Pi 500 / 500+
+[pi500]
+# Logs use the dedicated UART. Uncomment both lines for GPIO logs.
+#enable_rp1_uart=1
+#dtparam=uart0_console=on
+
+# Optional header buses
+#dtparam=i2c_arm=on
+#dtparam=spi=on
+
+# Compute Module 5
+[cm5]
+# Uncomment both lines for logs on GPIO14/15 (pins 8 and 10).
+#enable_rp1_uart=1
+#dtparam=uart0_console=on
+
+# Optional header buses
+#dtparam=i2c_arm=on
+#dtparam=spi=on
+
+# All boards | Startup
+[all]
+# Load the macOS kernel
+kernel=kernel_2712.img
+kernel_address=0x80000
+
+# Stage 1 and the macOS console use opaque 32-bit pixels.
+framebuffer_depth=32
+framebuffer_ignore_alpha=1
+
+# Internal PCIe x4 | Keep RP1 active for USB, Ethernet and GPIO.
+pciex4_reset=0
+
+# External PCIe x1 | Enable NVMe and request no reset at startup.
+dtparam=pciex1
+pciex1_reset=0
+
+# Optional PCIe Gen 3 (may be unstable)
+#dtparam=pciex1_gen=3

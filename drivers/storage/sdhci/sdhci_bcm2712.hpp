@@ -1,15 +1,15 @@
 #pragma once
 /* BCM2712 SDHCI v3.0 (microSD) IOBlockStorageDevice driver for macOS 27.2.1. */
 
-#include "usb_storage_rp1.hpp"
+#include "raw_disk.hpp"
 
 namespace pectin::sdhci {
 
 // Raw I/O is restricted to the active startup card.
-bool raw_disk_for_provider(const IORegistryEntry *, usb_stor::RawDiskRef &) noexcept;
-bool raw_read(const usb_stor::RawDiskRef &, uint64_t, uint32_t, void *) noexcept;
-bool raw_write(const usb_stor::RawDiskRef &, uint64_t, uint32_t, const void *) noexcept;
-bool raw_sync_cache(const usb_stor::RawDiskRef &) noexcept;
+bool raw_disk_for_provider(const IORegistryEntry *, storage::RawDiskRef &) noexcept;
+bool raw_read(const storage::RawDiskRef &, uint64_t, uint32_t, void *) noexcept;
+bool raw_write(const storage::RawDiskRef &, uint64_t, uint32_t, const void *) noexcept;
+bool raw_sync_cache(const storage::RawDiskRef &) noexcept;
 
 bool register_service() noexcept;
 bool is_online() noexcept;

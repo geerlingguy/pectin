@@ -12,10 +12,20 @@ static int fails = 0;
 #define CHECK(c, ...) do { if (c) printf("ok   " __VA_ARGS__); else { printf("FAIL " __VA_ARGS__); ++fails; } printf("\n"); } while (0)
 
 @interface NSObject (SPI)
+- (id)_deviceWrapper;
+- (void)_setDeviceWrapper:(id)wrapper;
 - (id)newSharedEventWithMachPort:(mach_port_t)p;
 - (id)newBufferWithIOSurface:(IOSurfaceRef)s;
 - (id)newTextureWithDescriptor:(id)d iosurface:(IOSurfaceRef)s plane:(NSUInteger)p slice:(NSUInteger)sl options:(NSUInteger)o;
 @end
+
+@interface TestDeviceWrapper : NSObject
+@property(nonatomic, strong) id outer;
+@end
+@implementation TestDeviceWrapper
+- (id)_deviceWrapper { return self.outer; }
+@end
+
 @interface FakeDrawable : NSObject { @public int presents, atTimes, afterMins; double lastT; } @end
 @implementation FakeDrawable
 - (void)present { ++presents; }
@@ -29,6 +39,18 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
   if (!DevC || !CbC) { printf("classes missing\n"); return 2; }
   /* alloc only (no V3D to open); kept alive: -[_MTLDevice dealloc] expects an initialised device */
   id dev = (__bridge id)CFBridgingRetain(class_createInstance(DevC, 0));
+
+  CHECK([dev _deviceWrapper] == dev, "Metal registry lookup resolves the unwrapped device");
+  @autoreleasepool {
+    TestDeviceWrapper *wrapper = [TestDeviceWrapper new];
+    wrapper.outer = [NSObject new];
+    [dev _setDeviceWrapper:wrapper];
+    CHECK([dev _deviceWrapper] == wrapper.outer, "Metal registry lookup follows the wrapper chain");
+    [dev _setDeviceWrapper:nil];
+    CHECK([dev _deviceWrapper] == dev, "clearing the wrapper restores the device");
+    [dev _setDeviceWrapper:wrapper];
+  }
+  CHECK([dev _deviceWrapper] == dev, "the device does not keep its wrapper alive");
 
   // --- C7 shared events
   id<MTLSharedEvent> e = [dev newSharedEvent];

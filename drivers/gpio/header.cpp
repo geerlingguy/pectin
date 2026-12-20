@@ -14,6 +14,32 @@ extern "C" void kpi_IOService_detach(IOService *, IOService *);
 extern "C" uint32_t kpi_OSMetaClass_getClassSize(const OSMetaClass *);
 Controller *board;
 
+bool Interrupts::prepare(uint64_t base) {
+    if (!rp1::msi::prepare(base)) return false;
+    auto *entry = kpi_IOBSDRegistryEntryForDeviceTree("/arm-io/rp1-msi");
+    if (!entry) return false;
+    nub = static_cast<IOService *>(kpi_OSMetaClassBase_metaCast(entry, "IOService"));
+    if (!nub) kpi_OSObject_release(reinterpret_cast<OSObject *>(entry));
+    return nub != nullptr;
+}
+
+bool Interrupts::route(unsigned vector, IOInterruptHandlerFn handler, void *argument) {
+    if (vector > 5 || !nub || (enabled & bit(vector))) return false;
+    auto *owner = reinterpret_cast<OSObject *>(nub);
+    if (kpi_IOService_registerInterrupt(nub, vector, owner, handler, argument)) return false;
+    if (kpi_IOService_enableInterrupt(nub, vector)) {
+        kpi_IOService_unregisterInterrupt(nub, vector);
+        return false;
+    }
+    if (!rp1::msi::route(source(vector), vector, rp1::msi::Trigger::level)) {
+        kpi_IOService_disableInterrupt(nub, vector);
+        kpi_IOService_unregisterInterrupt(nub, vector);
+        return false;
+    }
+    enabled |= bit(vector);
+    return true;
+}
+
 void prepare() noexcept { uartlog::init(); }
 namespace {
 struct Connection { Interface port; bool closed; };

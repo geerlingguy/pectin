@@ -5,6 +5,15 @@
 #include <stdint.h>
 #include <string.h>
 
+// MTLPixelFormatASTC_8x8_sRGB and MTLPixelFormatASTC_8x8_LDR.
+static inline size_t pectin_block_side(size_t format) {
+    return format == 194 || format == 212 ? 8 : 1;
+}
+
+static inline size_t pectin_blocks(size_t extent, size_t side) {
+    return extent / side + (extent % side != 0);
+}
+
 // CPU row access for the Metal plug-in. The format is the numeric
 // MTLPixelFormat. The YCbCr widths describe plane zero only.
 static inline size_t pectin_bpp(size_t format) {
@@ -15,6 +24,7 @@ static inline size_t pectin_bpp(size_t format) {
         format == 240 || format == 241 || format == 501 || format == 505 || format == 562) return 2;
     if ((format >= 103 && format <= 105) || format == 110 || (format >= 112 && format <= 115) ||
         format == 260 || format == 552 || format == 553) return 8;
+    if (pectin_block_side(format) > 1) return 16; // bytes per compressed block
     if (format >= 123 && format <= 125) return 16;
     return 4;
 }

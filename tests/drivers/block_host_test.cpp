@@ -55,5 +55,5 @@ static void failure(bool write, bool copy_error, unsigned fail) {
 int main() {
     commands();
     for (unsigned i = 0; i < 16; ++i) failure(i & 1, i & 2, i / 4);
-    puts("PASS SD, USB and NVMe chunk limits, copy order, 64-bit offsets and partial completion");
+    puts("PASS SD and NVMe chunk limits, copy order, 64-bit offsets and partial completion");
 }

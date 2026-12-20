@@ -1,6 +1,4 @@
-// Host-side test harness for nvstore_ean.cpp (run via run_nvstore_tests.sh): one process == one
-// boot of the Pi. Not part of the kext build (kernel/interfaces/build.py only compiles SOURCES).
-// The "USB disk" is a raw disk image file; KPIs are stubbed.
+// Each process simulates one boot with file-backed storage providers.
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -13,7 +11,8 @@
 
 #include "boot_device.hpp"
 #include "nvstore_ean.hpp"
-#include "usb_storage_rp1.hpp"
+#include "nvme_bcm2712.hpp"
+#include "sdhci_bcm2712.hpp"
 #include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
 
@@ -24,8 +23,8 @@ struct RegistryFixture {
     RegistryFixture *parent;
 };
 
-static RegistryFixture g_usb{"PectinUSBStorage", nullptr};
-static RegistryFixture g_driver{"IOBlockStorageDriver", &g_usb};
+static RegistryFixture g_provider{"IOBlockStorageDevice", nullptr};
+static RegistryFixture g_driver{"IOBlockStorageDriver", &g_provider};
 static RegistryFixture g_whole{"IOMedia", &g_driver};
 static RegistryFixture g_scheme{"IOGUIDPartitionScheme", &g_whole};
 static RegistryFixture g_media{"IOMedia", &g_scheme};
@@ -193,25 +192,19 @@ void query_telemetry(Telemetry &t) noexcept { t.board_rev = 0xd04170; }
 }  // namespace pectin::mbox
 
 static int g_fd = -1;
-static int g_other_fd = -1;
 static int g_writes = 0;
-static usb_stor::AttachListener g_listener = nullptr;
+using storage::RawDiskRef;
 
-static bool match_disk(const char *bus, const IORegistryEntry *provider, usb_stor::RawDiskRef &ref) {
+static bool match_disk(const char *bus, const IORegistryEntry *provider, RawDiskRef &ref) {
     const char *selected = getenv("STARTUP_BUS");
-    if (strcmp(selected ? selected : "USB", bus)) return false;
-    if (reinterpret_cast<const RegistryFixture *>(provider) != &g_usb || getenv("DETACHED_PROVIDER") ||
+    if (strcmp(selected ? selected : "NVMe", bus)) return false;
+    if (reinterpret_cast<const RegistryFixture *>(provider) != &g_provider || getenv("DETACHED_PROVIDER") ||
         getenv("LATE_PROVIDER")) return false;
     ref = {1, 21, 512, static_cast<uint64_t>(lseek(g_fd, 0, SEEK_END)) / 512u, 0x0781, 0x55e8};
     return true;
 }
-namespace pectin::usb_stor {
-void set_attach_listener(AttachListener fn) noexcept { g_listener = fn; }
-bool raw_disk_for_provider(const IORegistryEntry *p, RawDiskRef &ref) noexcept {
-    return match_disk("USB", p, ref);
-}
+namespace fixture {
 static int attached_fd(const RawDiskRef &ref) noexcept {
-    if (ref.index == 2 && ref.attach_gen == 20) return g_other_fd;
     return ref.index == 1 && ref.attach_gen == 21 ? g_fd : -1;
 }
 bool raw_read(const RawDiskRef &ref, uint64_t lba, uint32_t n, void *buf) noexcept {
@@ -237,34 +230,32 @@ bool raw_write(const RawDiskRef &ref, uint64_t lba, uint32_t n, const void *buf)
     return pwrite(fd, buf, n * 512ull, lba * 512ull) == (ssize_t)(n * 512ull);
 }
 bool raw_sync_cache(const RawDiskRef &ref) noexcept { return fsync(attached_fd(ref)) == 0; }
-}  // namespace pectin::usb_stor
+}  // namespace fixture
 
 namespace pectin::nvme {
-using usb_stor::RawDiskRef;
 bool raw_disk_for_provider(const IORegistryEntry *p, RawDiskRef &ref) noexcept {
     return match_disk("NVMe", p, ref);
 }
 bool raw_read(const RawDiskRef &r, uint64_t lba, uint32_t n, void *b) noexcept {
-    return usb_stor::raw_read(r, lba, n, b);
+    return fixture::raw_read(r, lba, n, b);
 }
 bool raw_write(const RawDiskRef &r, uint64_t lba, uint32_t n, const void *b) noexcept {
-    return usb_stor::raw_write(r, lba, n, b);
+    return fixture::raw_write(r, lba, n, b);
 }
-bool raw_sync_cache(const RawDiskRef &r) noexcept { return usb_stor::raw_sync_cache(r); }
+bool raw_sync_cache(const RawDiskRef &r) noexcept { return fixture::raw_sync_cache(r); }
 }  // namespace pectin::nvme
 
 namespace pectin::sdhci {
-using usb_stor::RawDiskRef;
 bool raw_disk_for_provider(const IORegistryEntry *p, RawDiskRef &ref) noexcept {
     return match_disk("SD", p, ref);
 }
 bool raw_read(const RawDiskRef &r, uint64_t lba, uint32_t n, void *b) noexcept {
-    return usb_stor::raw_read(r, lba, n, b);
+    return fixture::raw_read(r, lba, n, b);
 }
 bool raw_write(const RawDiskRef &r, uint64_t lba, uint32_t n, const void *b) noexcept {
-    return usb_stor::raw_write(r, lba, n, b);
+    return fixture::raw_write(r, lba, n, b);
 }
-bool raw_sync_cache(const RawDiskRef &r) noexcept { return usb_stor::raw_sync_cache(r); }
+bool raw_sync_cache(const RawDiskRef &r) noexcept { return fixture::raw_sync_cache(r); }
 }  // namespace pectin::sdhci
 
 namespace pectin::eth {
@@ -304,28 +295,9 @@ int main(int argc, char **argv) {
     if (argc < 2) return 2;
     g_fd = open(argv[1], O_RDWR);
     if (g_fd < 0) { perror("open"); return 2; }
-    if (const char *other = getenv("OTHER_DISK")) {
-        g_other_fd = open(other, O_RDWR);
-        if (g_other_fd < 0) { perror("open other disk"); return 2; }
-    }
     memset(kpi_nv_xart_entropy, 0xff, 32);
     nvstore::init();
-    if (g_listener && !getenv("NO_DISK")) {
-        usb_stor::RawDiskRef ref{};
-        ref.index = 1;
-        ref.attach_gen = 21;
-        ref.block_size = 512;
-        ref.total_blocks = (uint64_t)lseek(g_fd, 0, SEEK_END) / 512u;
-        ref.vid = 0x0781;
-        ref.pid = 0x55e8;
-        usb_stor::RawDiskRef other = ref;
-        other.index = 2;
-        other.attach_gen = 20;
-        if (g_other_fd >= 0 && getenv("OTHER_FIRST")) g_listener(other);
-        if (getenv("STARTUP_BUS")) nvstore::on_startup_disk_attached();
-        else g_listener(ref);
-        if (g_other_fd >= 0 && !getenv("OTHER_FIRST")) g_listener(other);
-    }
+    if (!getenv("NO_DISK")) nvstore::on_startup_disk_attached();
     pectin_nv_xart_initialize_key(nullptr);
     if (const char *root = getenv("ROOT_RESOLVED")) {
         // IOFindBSDRoot returned: ROOT_RESOLVED=<bsd name>:<registry id of that IOMedia>

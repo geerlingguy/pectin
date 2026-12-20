@@ -11,11 +11,11 @@ pectin is experimental. The hardware results below cover **macOS 27.2.1 (26B131)
 
 | Board | Tested memory | Boot drive |
 | --- | --- | --- |
-| **Raspberry Pi 5** | 8 GB | USB SSD |
+| **Raspberry Pi 5** | 8 GB | USB SSD¹ |
 | **Compute Module 5** on the CM5 IO Board | 4 GB | PCIe NVMe SSD or USB SSD¹ |
-| **Raspberry Pi 500+** | 16 GB | USB SSD or internal NVMe SSD¹ · Experimental |
+| **Raspberry Pi 500+** | 16 GB | Internal NVMe SSD, SD card in a USB reader or USB SSD¹ |
 
-The 500+ reached the desktop with the standard installer kernel. [First startup and setup](tools/prepare/README.md#first-startup) took about 13 minutes in one test.
+See [first startup and setup](tools/prepare/README.md#first-startup) and [USB startup limitations](docs/apple-usb.md#usb-startup).
 
 ## What works?
 
@@ -43,7 +43,7 @@ These results apply to the Pi 5 unless a row names another board.
 | Gigabit Ethernet and SSH | Works | Connect over Ethernet and log in remotely on all three boards. |
 | Wi-Fi | Works¹ | Find and join WPA2-Personal and WPA3-Personal networks from the macOS Wi-Fi menu. |
 | Bluetooth | Partial | Pair a Bluetooth mouse.¹ Turning Bluetooth on can take several attempts. |
-| USB peripherals | Works | Use keyboards, mice and external drives alongside a USB startup disk. |
+| USB peripherals | Works | Use keyboards, mice and external drives. |
 | NVMe on CM5 | Works | Boot directly from an SSD and check its health and temperature in Stats. The controller must support 4 KiB memory pages. |
 | Built-in microSD reader | Partial | Read files from a card.¹ By default, the driver allows writes only to a recognized startup card when the Pi boots from SD. |
 
@@ -61,11 +61,11 @@ These results apply to the Pi 5 unless a row names another board.
 
 ## Getting started
 
-For a fresh installation, run `./pectin-prepare` on an Apple silicon Mac with a spare external drive or SD card. Read the [guided installer instructions](tools/prepare/README.md) first. The direct-boot layout is experimental. The Mac prepares the volumes before writing the drive.
+For a fresh installation, run `./pectin-prepare` on an Apple silicon Mac with a spare external drive or SD card. Read the [guided installer instructions](tools/prepare/README.md) first. The Mac prepares the volumes before writing the drive.
 
 For an existing installation, follow the [runtime build guide](docs/runtime.md).
 
-[40-pin header and pinout](docs/header.md) · [Cooling and fan control](docs/cooling.md) · [Developer tools](tools/README.md) · [Acknowledgments](ACKNOWLEDGMENTS.md)
+[40-pin header and pinout](docs/header.md) · [UART debugging](docs/uart.md) · [Cooling and fan control](docs/cooling.md) · [Developer tools](tools/README.md) · [Acknowledgments](ACKNOWLEDGMENTS.md)
 
 ## License
 

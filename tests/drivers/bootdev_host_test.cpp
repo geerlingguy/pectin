@@ -1,8 +1,4 @@
-// Host-side test harness for boot_device.cpp (run via run_bootdev_tests.sh). Not part of the kext
-// build. One process == one boot: argv[1] is the firmware FDT the Pi firmware would hand to
-// Stage-1 in x0 ("-" = none), the remaining arguments are disks seen by the storage drivers:
-//   usb:<apfs 0|1>:<GPT unique GUID of its APFS partition or ->   (also sd:, nvme:)
-// Output: the module's log lines plus "[harness]" lines for what XNU would see.
+// One firmware FDT per boot, followed by SD probes in the form sd:<apfs 0|1>:<GUID or ->.
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -138,9 +134,9 @@ int main(int argc, char **argv) {
         printf("[harness] keystore matching label %s\n", label);
     }
     for (int i = 2; i < argc; ++i) {
-        char kind[8] = {}, guid[40] = {};
+        char guid[40] = {};
         int apfs = 0;
-        if (sscanf(argv[i], "%7[^:]:%d:%39s", kind, &apfs, guid) != 3) return 2;
+        if (sscanf(argv[i], "sd:%d:%39s", &apfs, guid) != 2) return 2;
         // One 128-byte GPT entry: APFS type (or a FAT type) and the unique partition GUID.
         uint8_t entry[128] = {};
         uuid_t type, uniq;
@@ -149,9 +145,7 @@ int main(int argc, char **argv) {
         static const int order[16] = {3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15};
         for (int k = 0; k < 16; ++k) { entry[k] = type[order[k]]; entry[16 + k] = uniq[order[k]]; }
         const bool holds = bootdev::entry_is_recorded_root(entry);
-        bootdev::Transport t = !strcmp(kind, "usb") ? bootdev::Transport::Usb
-                             : !strcmp(kind, "sd") ? bootdev::Transport::Sd : bootdev::Transport::Nvme;
-        const bool early = bootdev::publish_before_root(t, apfs != 0, holds, argv[i]);
+        const bool early = bootdev::publish_sd_before_root(apfs != 0, holds);
         printf("[harness] %s -> %s\n", argv[i], early ? "EARLY" : "DEFERRED");
     }
     free(fdt);

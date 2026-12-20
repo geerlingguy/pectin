@@ -2730,6 +2730,27 @@ struct cs_shadow_ref {
    enum mf_format format;
 };
 
+static uint32_t
+tex_byte_span(const struct mfcs_texture *bt)
+{
+   const struct fmt_desc *fmt = fmt_lookup(bt->pixel_format);
+   const uint32_t side = fmt && fmt->id == F_ASTC_8X8 ? 8 : 1;
+   const uint32_t ly0 = bt->layers > 1 ? bt->layers : 1;
+   /* a 4x multisample texture has twice as many rows as pixels (V3D's sample layout) */
+   uint32_t span = bt->pitch * ((bt->height + side - 1) / side) * ly0 * (bt->kind == MFCS_TEX_2D_MS ? 2 : 1);
+   const uint32_t lvls = bt->levels > 1 ? (bt->levels < MFCS_MAX_LEVELS ? bt->levels : MFCS_MAX_LEVELS) : 1;
+   for (uint32_t l = 1; l < lvls; l++) {
+      const uint32_t lh = bt->height >> l ? bt->height >> l : 1;
+      const uint32_t ly = bt->kind == MFCS_TEX_3D ? (ly0 >> l ? ly0 >> l : 1) : ly0;
+      if (bt->level_offset[l] >= bt->offset) {
+         uint32_t end = (bt->level_offset[l] - bt->offset) + bt->level_pitch[l] * ((lh + side - 1) / side) * ly;
+         if (end > span)
+            span = end;
+      }
+   }
+   return span;
+}
+
 static int shadow_acquire_and_copy_locked(const struct mfcs_texture *bt, enum mf_format mf,
                                           struct cs_shadow_ref *out, char *err, size_t err_size);
 static void shadow_ref_release_locked(struct cs_shadow_ref *ref);
@@ -2932,6 +2953,10 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
          snprintf(err, err_size, "%s: texture %u pixel format %u is not supported", p->name, t, bt->pixel_format);
          return 0;
       }
+      if (f && f->id == F_ASTC_8X8 && (p->tex_write_mask & (1u << t))) {
+         snprintf(err, err_size, "%s: texture %u (ASTC) cannot be written", p->name, t);
+         return 0;
+      }
       if (fmt_is_422(f) && (p->tex_write_mask & (1u << t))) {
          /* as on Metal: the 4:2:2 formats can only be read and sampled */
          snprintf(err, err_size, "%s: texture %u pixel format %u (4:2:2) cannot be written", p->name, t,
@@ -3117,19 +3142,7 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
       if (!((p->tex_read_mask | p->tex_write_mask) & (1u << t)))
          continue;
       const struct mfcs_texture *bt = &bind->textures[t];
-      const uint32_t ly0 = bt->layers > 1 ? bt->layers : 1;
-      /* a 4x multisample texture has twice as many rows as pixels (V3D's sample layout) */
-      uint32_t span = bt->pitch * bt->height * ly0 * (bt->kind == MFCS_TEX_2D_MS ? 2 : 1);
-      const uint32_t lvls = bt->levels > 1 ? (bt->levels < MFCS_MAX_LEVELS ? bt->levels : MFCS_MAX_LEVELS) : 1;
-      for (uint32_t l = 1; l < lvls; l++) {
-         const uint32_t lh = bt->height >> l ? bt->height >> l : 1;
-         const uint32_t ly = bt->kind == MFCS_TEX_3D ? (ly0 >> l ? ly0 >> l : 1) : ly0;
-         if (bt->level_offset[l] >= bt->offset) {
-            uint32_t end = (bt->level_offset[l] - bt->offset) + bt->level_pitch[l] * lh * ly;
-            if (end > span)
-               span = end;
-         }
-      }
+      uint32_t span = tex_byte_span(bt);
       d.ssbo_bo[MFCS_TEX_SSBO_BASE + t] = wrap_bo_ex(&bos[MFCS_MAX_BUFFERS + t], bt->handle, bt->va, span,
                                                      bt->gpu_clean != 0, bt->no_post_sync != 0);
       d.ssbo_offset[MFCS_TEX_SSBO_BASE + t] = bt->offset;
@@ -3336,6 +3349,7 @@ rp_vertex_format(uint8_t f, uint8_t *type)
    case 25: *type = MF_ATTR_HALF; return 2;
    case 26: *type = MF_ATTR_HALF; return 3;
    case 27: *type = MF_ATTR_HALF; return 4;
+   case 1:  *type = MF_ATTR_UBYTE; return 2;
    case 47: *type = MF_ATTR_UBYTE_NORM; return 1;
    case 7:  *type = MF_ATTR_UBYTE_NORM; return 2;
    case 8:  *type = MF_ATTR_UBYTE_NORM; return 3;
@@ -3344,6 +3358,7 @@ rp_vertex_format(uint8_t f, uint8_t *type)
    case 10: *type = MF_ATTR_BYTE_NORM; return 2;
    case 11: *type = MF_ATTR_BYTE_NORM; return 3;
    case 12: *type = MF_ATTR_BYTE_NORM; return 4;
+   case 13: *type = MF_ATTR_USHORT; return 2;
    case 51: *type = MF_ATTR_USHORT_NORM; return 1;
    case 19: *type = MF_ATTR_USHORT_NORM; return 2;
    case 20: *type = MF_ATTR_USHORT_NORM; return 3;
@@ -3833,6 +3848,14 @@ rp_translate(struct mfrp_pipeline *p, const struct mfrp_pipeline_desc *d, char *
          }
          const unsigned n = p->nattrs++;
          p->attr_loc[n] = (uint8_t)loc;
+         /* UChar2 can feed either integer or floating-point shader inputs.
+          * The latter need numeric conversion without normalization. */
+         if (type == MF_ATTR_UBYTE) {
+            nir_variable *input = nir_find_variable_with_location(p->vs.tmpl, nir_var_shader_in,
+                                                                   VERT_ATTRIB_GENERIC0 + loc);
+            if (input && glsl_get_base_type(input->type) == GLSL_TYPE_FLOAT)
+               type = MF_ATTR_UBYTE_SCALED;
+         }
          p->attr_type[n] = type;
          p->attr_comps[n] = (uint8_t)comps;
          p->attr_buf[n] = a->buffer;
@@ -4281,6 +4304,7 @@ rp_compile_variant(struct mfrp_pipeline *p, struct rp_variant *v)
    mf_vs_prepare(vs);
    struct mf_fs_ms ms = p->ms;
    ms.points = key->points;
+   ms.clip_distances = vs->info.clip_distance_array_size;
 
    if (key->layer_prim) {
       /* layered (2r2): the coordinate and vertex shaders are compiled for the layer geometry
@@ -5080,20 +5104,18 @@ struct mfrp_pass {
    bool failed;
    /* A pass whose draws do not fit one V3D job (MF_MAX_JOB_BOS buffers, control
     * list space) runs as several jobs in order: each one after the first loads
-    * the colour targets the previous one stored, and depth/stencil goes through
-    * 'zs_scratch' (the tile buffer alone would lose it between jobs). */
+    * the previous job's attachments. Transient aspects need scratch only on split. */
    struct mf_rt_target rts[MFRP_MAX_RTS];
    uint32_t nrt;
    uint32_t samples;               /* 1, or 4: 4x tile buffer (mf_job.msaa), attachments in V3D's sample layout */
    uint32_t layers;                /* layered pass (2r2): 1, or renderTargetArrayLength */
-   uint32_t zs_layer_stride;       /* zs_scratch: bytes per layer */
    struct mf_surface resolve_surf[MFRP_MAX_RTS];   /* resolve textures (bo NULL: none) */
    bool zs_on;
    enum mf_format zs_fmt;
    float zs_clear_depth;
    uint8_t zs_clear_stencil;
-   struct mf_bo *zs_scratch;
-   struct mf_surface zs_surf;
+   struct mf_zs_target zs[2];   /* depth and stencil, independently loaded and stored */
+   struct mf_bo *zs_scratch[2];
    uint32_t njobs, draws_done;
    uint32_t barriers;              /* jobs ended by mfrp_pass_barrier (2y) */
    void (*prepare_split)(void *);
@@ -5121,7 +5143,7 @@ static bool g_rp_pool_busy[RP_MAX_POOLS];
 
 /* A capacity break stores the current attachment and reloads it. Keep
  * layered, MSAA, depth/stencil and multiple-target apps on the large
- * lists, including Depth32Float_Stencil8 which cannot cross a split. */
+ * lists to minimize intermediate stores. */
 static bool
 rp_compact(const struct mfrp_pass_desc *d, uint32_t nrt)
 {
@@ -5439,22 +5461,6 @@ shadow_cache_unpin_locked(struct shadow_cache_ent *ent)
       rp_bo_give_locked(ent->dst.bo);
       free(ent);
    }
-}
-
-static uint32_t
-tex_byte_span(const struct mfcs_texture *bt)
-{
-   uint32_t span = bt->pitch * bt->height * (bt->kind == MFCS_TEX_2D_MS ? 2 : 1);
-   const uint32_t lvls = bt->levels > 1 ? (bt->levels < MFCS_MAX_LEVELS ? bt->levels : MFCS_MAX_LEVELS) : 1;
-   for (uint32_t l = 1; l < lvls; l++) {
-      const uint32_t lh = bt->height >> l ? bt->height >> l : 1;
-      if (bt->level_offset[l] >= bt->offset) {
-         uint32_t end = (bt->level_offset[l] - bt->offset) + bt->level_pitch[l] * lh;
-         if (end > span)
-            span = end;
-      }
-   }
-   return span;
 }
 
 static int
@@ -5888,8 +5894,9 @@ static void
 rp_pass_free_locked(struct mfrp_pass *ps)
 {
    mf_job_destroy(&ps->job);
-   if (ps->zs_scratch)
-      rp_bo_give_locked(ps->zs_scratch);
+   for (unsigned i = 0; i < 2; ++i)
+      if (ps->zs_scratch[i])
+         rp_bo_give_locked(ps->zs_scratch[i]);
    rp_release_shadows_locked(ps);
    if (ps->pool)
       rp_pool_put(ps->pool);
@@ -6028,6 +6035,85 @@ rp_zs_format(uint32_t depth_fmt, uint32_t stencil_fmt)
    return MF_FORMAT_D24S8;   /* Depth24Unorm_Stencil8, Stencil8 */
 }
 
+/* Depth32Float_Stencil8 has no packed V3D load/store format. Within
+ * each driver-owned image the first half holds D32F rows and the second
+ * holds UIF S8. Raster S8 loads can stall on a narrow final tile. Keep
+ * both halves 64-byte aligned and fit a full UIF block row even at 1x1. */
+uint32_t
+mfrp_zs_pitch(uint32_t width, uint32_t height)
+{
+   if (!width || !height)
+      return 0;
+   const uint32_t size = mf_surface_uif_size_fmt(width, height, MF_FORMAT_S8);
+   const uint32_t row = (size + height - 1) / height;
+   return 2 * (((row > width * 4 ? row : width * 4) + 63) & ~63u);
+}
+
+void
+mfcs_bind_depth_plane(struct mfcs_texture *tex)
+{
+   /* Each mip starts with D32F. Preserve its offset past all preceding
+    * planes. Array slices need a separate image stride to skip stencil. */
+   if (tex->pixel_format != 260 || !tex->owned_bo || tex->kind != MFCS_TEX_2D || tex->layers > 1 ||
+       tex->levels > MFCS_MAX_LEVELS)
+      return;
+   tex->pixel_format = 252;
+   tex->pitch /= 2;
+   for (unsigned l = 0; l < tex->levels; ++l)
+      tex->level_pitch[l] /= 2;
+}
+
+static bool
+rp_zs_attachment(struct mfrp_pass *ps, const struct mfrp_attachment *a, bool stencil,
+                 char *err, size_t err_size)
+{
+   if (!a->pixel_format || (a->load != 1 && !a->store))
+      return true;
+   const char *name = stencil ? "stencil" : "depth";
+   const bool combined = a->pixel_format == 260;
+   if (!combined && a->pixel_format != (stencil ? 253 : 252)) {
+      snprintf(err, err_size, "%s attachment format %u does not support load/store", name, a->pixel_format);
+      return false;
+   }
+   const unsigned f = ps->samples == 4 ? 2 : 1;
+   const uint32_t pitch = combined ? a->pitch / 2 : a->pitch;
+   const uint64_t image = (uint64_t)a->pitch * a->height * f;
+   const uint64_t end = a->offset + image + (uint64_t)(ps->layers - 1) * a->layer_stride;
+   if (!a->handle || !a->va || a->width < ps->width || a->height < ps->height ||
+       a->offset % 16 || pitch % 16 ||
+       (combined && (a->pitch % 128 || a->offset % 64 || a->layer_stride % 64 ||
+                     a->pitch < mfrp_zs_pitch(a->width * f, a->height * f))) ||
+       pitch < (uint64_t)f * a->width * (combined || !stencil ? 4 : 1) ||
+       end > UINT32_MAX || end > (uint64_t)UINT32_MAX + 1 - a->va ||
+       (ps->layers > 1 && (a->layer_stride % 16 || a->layer_stride < image))) {
+      snprintf(err, err_size, "%s attachment has invalid GPU memory or layout", name);
+      return false;
+   }
+   struct mf_bo *bo = rp_wrap_ex(ps, a->handle, a->va, (uint32_t)end, a->gpu_clean, a->no_post_sync, false);
+   if (!bo) {
+      snprintf(err, err_size, "out of memory");
+      return false;
+   }
+   struct mf_zs_target *t = &ps->zs[stencil];
+   if (combined && stencil)
+      mf_surface_init_uif(&t->surf, bo, a->offset + image / 2, a->width * f, a->height * f, MF_FORMAT_S8);
+   else
+      mf_surface_init_raster(&t->surf, bo, a->offset, a->width, a->height, pitch, stencil ? MF_FORMAT_S8 : MF_FORMAT_D32F);
+   t->load = a->load == 1;
+   t->store = a->store != 0;
+   t->layer_stride = a->layer_stride;
+   return true;
+}
+
+static void
+rp_zs_invalidate(const struct mfrp_pass *ps)
+{
+   for (unsigned i = 0; i < 2; ++i)
+      if (ps->job.zs[i].store && !ps->zs_scratch[i] &&
+          (!i || !ps->job.zs[0].store || ps->job.zs[0].surf.bo != ps->job.zs[i].surf.bo))
+         shadow_cache_invalidate_locked(ps->job.zs[i].surf.bo->handle, 0);
+}
+
 /* indirect-list space a draw needs left over: its records, and at the job's end the generic
  * tile list of every layer (a layered pass: one per layer, under 256 bytes each) */
 static uint32_t
@@ -6050,19 +6136,13 @@ rp_job_begin(struct mfrp_pass *ps)
    if (!mf_job_begin_targets_layers(&g_dev, &ps->job, ps->pool, rts, ps->nrt, ps->width, ps->height, ps->samples,
                                     ps->layers))
       return false;
-   ps->job.zs_layer_stride = ps->zs_layer_stride;
    bool all_load = true;
    for (uint32_t i = 0; i < ps->nrt; i++)
       if (rts[i].surf.bo && rts[i].load != MF_LOAD_LOAD)
          all_load = false;
    ps->job.render_bbox_only = all_load;
-   if (ps->zs_on) {
-      if (ps->zs_scratch)
-         mf_job_set_zs(&ps->job, &ps->zs_surf, ps->zs_fmt, MF_LOAD_LOAD, false, ps->zs_clear_depth,
-                       ps->zs_clear_stencil);
-      else   /* transient: lives in the tile buffer only (contents are not kept) */
-         mf_job_set_zs(&ps->job, NULL, ps->zs_fmt, MF_LOAD_CLEAR, false, ps->zs_clear_depth, ps->zs_clear_stencil);
-   }
+   if (ps->zs_on)
+      mf_job_set_zs_targets(&ps->job, ps->zs, ps->zs_fmt, ps->zs_clear_depth, ps->zs_clear_stencil);
    ps->njobs++;
    return !ps->job.failed;
 }
@@ -6162,39 +6242,37 @@ mfrp_pass_set_prepare_split(struct mfrp_pass *ps, void (*prepare)(void *), void 
    ps->prepare_ctx = ctx;
 }
 
-/* Run the pass's current job and start the next one: every colour target is
- * stored (and loaded by the next job), depth/stencil is stored to the pass's
- * scratch surface. Called with g_lock held, before the draw that does not
- * fit makes its texture copies. */
+/* Preserve colour, depth and stencil across jobs in the same pass.
+ * Called with g_lock held, before the next draw makes its texture copies. */
 static int
 rp_split(struct mfrp_pass *ps, enum mf_rp_end reason, char *err, size_t err_size)
 {
    if (ps->zs_on) {
-      if (ps->zs_fmt == MF_FORMAT_D32F && ps->has_stencil) {
-         snprintf(err, err_size, "render pass needs more than one GPU job, and Depth32Float_Stencil8 contents "
-                                 "cannot be carried between jobs yet");
-         return 0;
-      }
-      if (!ps->zs_scratch) {
-         /* 4x: every sample - an image twice as wide and tall (loaded / stored ALL_SAMPLES) */
-         const uint32_t f = ps->samples == 4 ? 2 : 1;
-         /* a layered pass: every layer's (mf_job.zs_layer_stride apart) */
-         const uint32_t lsz = (mf_surface_uif_size_fmt(f * ps->width, f * ps->height, ps->zs_fmt) + 4095u) & ~4095u;
-         ps->zs_scratch = rp_bo_take_locked(lsz * ps->layers, false, "mfrp_zs");
-         ps->zs_layer_stride = ps->layers > 1 ? lsz : 0;
-         ps->job.zs_layer_stride = ps->zs_layer_stride;
-         if (!ps->zs_scratch) {
-            snprintf(err, err_size, "out of GPU memory for depth/stencil between jobs (%ux%u)", ps->width, ps->height);
-            return 0;
+      struct mf_zs_target intermediate[2] = {0};
+      for (unsigned i = 0; i < 2; ++i) {
+         if (!(i ? ps->has_stencil : ps->has_depth))
+            continue;
+         /* Packed D24S8 scratch already carries both aspects. */
+         if (i && ps->has_depth && ps->zs_fmt == MF_FORMAT_D24S8)
+            continue;
+         struct mf_zs_target *t = &ps->zs[i];
+         if (!t->surf.bo) {
+            const unsigned f = ps->samples == 4 ? 2 : 1;
+            const enum mf_format fmt = i ? MF_FORMAT_S8 : ps->zs_fmt;
+            const uint32_t size = (mf_surface_uif_size_fmt(f * ps->width, f * ps->height, fmt) + 4095u) & ~4095u;
+            if (!size || ps->layers > UINT32_MAX / size ||
+                !(ps->zs_scratch[i] = rp_bo_take_locked(size * ps->layers, false, "mfrp_zs"))) {
+               snprintf(err, err_size, "out of GPU memory for depth/stencil between jobs (%ux%u)", ps->width, ps->height);
+               return 0;
+            }
+            t->layer_stride = ps->layers > 1 ? size : 0;
+            mf_surface_init_uif(&t->surf, ps->zs_scratch[i], 0, f * ps->width, f * ps->height, fmt);
          }
-         mf_surface_init_uif(&ps->zs_surf, ps->zs_scratch, 0, f * ps->width, f * ps->height, ps->zs_fmt);
-         /* this job: clear at the start as before, store at the end */
-         mf_job_set_zs(&ps->job, &ps->zs_surf, ps->zs_fmt, MF_LOAD_CLEAR, true, ps->zs_clear_depth,
-                       ps->zs_clear_stencil);
-      } else {
-         mf_job_set_zs(&ps->job, &ps->zs_surf, ps->zs_fmt, MF_LOAD_LOAD, true, ps->zs_clear_depth,
-                       ps->zs_clear_stencil);
+         intermediate[i] = *t;
+         intermediate[i].store = true;
+         t->load = true;
       }
+      mf_job_set_zs_targets(&ps->job, intermediate, ps->zs_fmt, ps->zs_clear_depth, ps->zs_clear_stencil);
    }
    /* the samples go on to the next job; the resolve is the last job's */
    for (uint32_t i = 0; i < ps->job.nrt; i++) {
@@ -6232,6 +6310,7 @@ rp_split(struct mfrp_pass *ps, enum mf_rp_end reason, char *err, size_t err_size
    for (uint32_t i = 0; i < ps->nrt; i++)
       if (ps->rts[i].surf.bo)
          shadow_cache_invalidate_locked(ps->rts[i].surf.bo->handle, ps->output.sid);
+   rp_zs_invalidate(ps);
    /* the job has finished (submissions are synchronous): release shadow pins / uncached BOs */
    rp_release_shadows_locked(ps);
    logf_("mfrp: pass %ux%u split: job %u ran %u draws, %u BOs", ps->width, ps->height, ps->njobs, draws, bos);
@@ -6250,14 +6329,6 @@ mfrp_pass_begin(const struct mfrp_pass_desc *d, char *err, size_t err_size)
    if (!g_ok) {
       snprintf(err, err_size, "GPU back end not initialised");
       return NULL;
-   }
-   const struct mfrp_attachment *zs[2] = { &d->depth, &d->stencil };
-   for (int i = 0; i < 2; i++) {
-      if (zs[i]->pixel_format && (zs[i]->load == 1 || zs[i]->store)) {
-         snprintf(err, err_size, "%s attachment (format %u) with load/store of its contents is not supported yet",
-                  i ? "stencil" : "depth", zs[i]->pixel_format);
-         return NULL;
-      }
    }
    if (d->samples > 1 && d->samples != 4) {
       snprintf(err, err_size, "attachments with %u samples: V3D's tile buffer holds 1 or 4", d->samples);
@@ -6367,12 +6438,15 @@ mfrp_pass_begin(const struct mfrp_pass_desc *d, char *err, size_t err_size)
    memcpy(ps->rts, rts, sizeof(rts));
    ps->nrt = nrt;
    ps->has_depth = d->depth.pixel_format && d->depth.pixel_format != 253;
-   ps->has_stencil = d->stencil.pixel_format || d->depth.pixel_format == 255 || d->depth.pixel_format == 260;
+   ps->has_stencil = d->stencil.pixel_format != 0;
    if (d->depth.pixel_format || d->stencil.pixel_format) {
       ps->zs_on = true;
       ps->zs_fmt = rp_zs_format(d->depth.pixel_format, d->stencil.pixel_format);
       ps->zs_clear_depth = d->depth.pixel_format ? (float)d->depth.clear[0] : 1.0f;
       ps->zs_clear_stencil = d->stencil.pixel_format ? (uint8_t)d->stencil.clear[1] : 0;
+      if (!rp_zs_attachment(ps, &d->depth, false, err, err_size) ||
+          !rp_zs_attachment(ps, &d->stencil, true, err, err_size))
+         goto fail;
    }
    if (!rp_job_begin(ps)) {
       snprintf(err, err_size, "render job set-up failed (%ux%u, %u targets)", d->width, d->height, nrt);
@@ -7077,12 +7151,13 @@ mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct m
       }
    }
    /* A draw that would not fit the current job (buffer list, control list
-    * space, sampled-texture copies) goes to the pass's next job. One scratch
-    * BO is kept free for depth/stencil, which the split stores. The draw's
+    * space, sampled-texture copies) goes to the next job. Reserve one BO
+    * per transient aspect for storage across a split. The draw's
     * texture copies are counted before they are made: a split frees the
     * finished job's copies. */
    {
-      const uint32_t budget = MF_MAX_JOB_BOS - (ps->zs_on && !ps->zs_scratch ? 1u : 0u);
+      const uint32_t budget = MF_MAX_JOB_BOS - (ps->has_depth && !ps->zs[0].surf.bo)
+                                            - (ps->has_stencil && !ps->zs[1].surf.bo);
       if (ps->job.draw_count) {
          const bool resources = ps->job.bo_count + mf_job_draw_new_bos(&ps->job, &d) +
                                    rp_new_shadow_bos(ps, st, v) > budget ||
@@ -7304,6 +7379,15 @@ mfrp_pass_barrier(struct mfrp_pass *ps, char *err, size_t err_size)
 }
 
 int
+mfrp_pass_set_zs_store(struct mfrp_pass *ps, uint8_t stencil, uint8_t store)
+{
+   if (!ps || stencil > 1 || (store && (!ps->zs[stencil].surf.bo || ps->zs_scratch[stencil])))
+      return 0;
+   ps->zs[stencil].store = ps->job.zs[stencil].store = store != 0;
+   return 1;
+}
+
+int
 mfrp_pass_set_color_store(struct mfrp_pass *ps, unsigned index, uint8_t store, uint8_t resolve, char *err,
                           size_t err_size)
 {
@@ -7361,6 +7445,7 @@ mfrp_pass_end_mip(struct mfrp_pass *ps, const struct mfcs_texture *root, uint64_
          snprintf(err, err_size, "render job submit failed (kr 0x%x)", rp_last_kr());
          ok = 0;
       } else {
+         rp_zs_invalidate(ps);
          if (!ps->receipt) ps->gpu_us += rp_last_job_us();
          if (gpu_us)
             *gpu_us = ps->gpu_us;

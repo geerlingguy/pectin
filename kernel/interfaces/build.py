@@ -14,15 +14,18 @@ Single-instruction hook in bsd_init:
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import os
 import re
 import shutil
 import struct
 import subprocess
+import sys
 from pathlib import Path
 
-VIRT_BASE = 0xfffffe0007004000
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from kernel.interfaces import apple_usb, bindings, gen_pwrbtn_kpi
+from kernel.translation.el1 import VIRT_BASE, branch
+
 KEXT_RO_VA = 0xfffffe0008d00000
 KEXT_RO_MAX = 0x7f000
 KEXT_RX_VA = 0xfffffe0008d88000
@@ -70,8 +73,8 @@ SOURCES = [
     "pl011.cpp",
     "nvstore_ean.cpp",
     "freeze_probe.cpp",
-    "usb_storage_rp1.cpp",
-    "xhci_rp1.cpp",
+    "apple_usb.cpp",
+    "apple_usb_dma.cpp",
     "bluetooth_cyw43455.cpp",
     "sdio_bcm2712.cpp",
     "sdio_bcm2712_dat1.cpp",
@@ -120,13 +123,6 @@ BTI_C = 0xd503245f
 PACIBSP = 0xd503237f
 
 
-def nv_enc_b(pc: int, target: int) -> int:
-    delta = (target - pc) >> 2
-    if not (-(1 << 25) <= delta < (1 << 25)):
-        raise ValueError(f"B target out of range: {pc:#x} -> {target:#x}")
-    return 0x14000000 | (delta & 0x3ffffff)
-
-
 def resolve_nvstore_symbols(kc_ref: Path, synthetic: bool) -> dict[str, int]:
     names = [n for n, _ in NVSTORE_REDIRECTS] + [n for _, n in NVSTORE_DATA]
     if synthetic:
@@ -172,20 +168,6 @@ AES_S8000_START = "__ZN24AppleS8000AESAccelerator5startEP9IOService"
 AES_UID_RE = re.compile(r'uid_key:\s*\n\s*\.ascii\s+"([^"\\]{32})"')
 
 
-def _load_module(here: Path, name: str):
-    spec = importlib.util.spec_from_file_location(name, here / f"{name}.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def _load_gen_kpi(here: Path):
-    spec = importlib.util.spec_from_file_location("bindings", here / "bindings.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
 def _decode_adrp(insn: int, pc: int) -> int:
     imm = (((insn >> 5) & 0x7FFFF) << 2) | ((insn >> 29) & 3)
     if imm & (1 << 20):
@@ -208,16 +190,15 @@ def gen_aes_kpi(here: Path, build: Path, kc_ref: Path, synthetic: bool) -> None:
                  "kSlotAesDisableHardwareKey": 280}
         nslots, seeds = 285, 13
     else:
-        gk = _load_gen_kpi(here)
-        syms, addr2sym = gk.load_symbols(kc_ref)
+        syms, addr2sym = bindings.load_symbols(kc_ref)
         raw = kc_ref.read_bytes()
-        vb = gk.VIRT_BASE
+        vb = bindings.VIRT_BASE
         need = [n for _, n in AES_SYMS] + [n for _, n, _ in AES_SLOTS] + [AES_LAST_SLOT, AES_S8000_START]
         missing = [n for n in need if n not in syms]
         if missing:
             raise SystemExit(f"ERROR: AES symbols missing from {kc_ref}: {missing}")
         addrs = {k: syms[n] for k, n in AES_SYMS}
-        vt = gk.vtable_slots(raw, syms["__ZTV16IOAESAccelerator"])
+        vt = bindings.vtable_slots(raw, syms["__ZTV16IOAESAccelerator"])
         slots = {}
         for const, name, expect in AES_SLOTS:
             idx = [i for i, v in enumerate(vt) if v == syms[name]]
@@ -263,20 +244,6 @@ def gen_aes_kpi(here: Path, build: Path, kc_ref: Path, synthetic: bool) -> None:
         "/* Pectin's device UID key: the AES-256 key of patch_boot26's AppleVPKeyStore _hw_crypt. */\n"
         "inline constexpr uint8_t kAesUidKey[32] = {" + ", ".join(f"0x{b:02x}" for b in uid) + "};\n"
         "}  // namespace pectin::kpi\n")
-
-
-def enc_bl(pc: int, target: int) -> int:
-    delta = (target - pc) >> 2
-    if not (-(1 << 25) <= delta < (1 << 25)):
-        raise ValueError(f"BL target out of range: {pc:#x} -> {target:#x}")
-    return 0x94000000 | (delta & 0x3ffffff)
-
-
-def enc_b(pc: int, target: int) -> int:
-    delta = (target - pc) >> 2
-    if not (-(1 << 25) <= delta < (1 << 25)):
-        raise ValueError(f"B target out of range: {pc:#x} -> {target:#x}")
-    return 0x14000000 | (delta & 0x3ffffff)
 
 
 def main() -> None:
@@ -326,7 +293,7 @@ def main() -> None:
     )
 
     gen_aes_kpi(here, build, args.kc_ref, args.synthetic_kpi)
-    _load_module(here, "gen_pwrbtn_kpi").generate(here, build, args.kc_ref, args.synthetic_kpi)
+    gen_pwrbtn_kpi.generate(here, build, args.kc_ref, args.synthetic_kpi)
     if native_wifi:
         subprocess.run(["python3", str(here / "gen_wifi_native_boot.py"),
                         "--kc", str(args.kc_ref), "--out-dir", str(build),
@@ -358,13 +325,8 @@ def main() -> None:
         "-ffunction-sections", "-fdata-sections",
         "-mcpu=cortex-a76",
         "-mgeneral-regs-only",
-        # boot-speed-2: developer build (PECTIN_VERBOSE_UART=1)
-        # compiles in the chatty diagnostics (freeze-probe heartbeat, per-frame ETH lines).
-        f"-DPECTIN_VERBOSE_UART={1 if os.environ.get('PECTIN_VERBOSE_UART', '0') == '1' else 0}",
         f"-DPECTIN_WIFI_NATIVE_RUNTIME={int(native_wifi)}",
-        # x18 is the Darwin platform register: XNU does not preserve it across
-        # exceptions, so kext code must never use it (boot 11 panicked with
-        # x18 = 0 inside xhci_bulk_xfer once IRQs could arrive mid-function).
+        # XNU reserves x18 and does not preserve it across exceptions.
         "-ffixed-x18",
         "-fno-pic",
         "-fno-pie",
@@ -414,16 +376,19 @@ def main() -> None:
     native_link = "".join(
         f'INCLUDE "{build / f"wifi_native_{name}_addrs.ld"}"\n' for name in ("boot", "wcl")
     ) if native_wifi else ""
+    usb_hooks = {p.hook for p in apple_usb.BRANCH_PATCHES} | {p.wrapper for p in apple_usb.GOT_PATCHES}
     ld_path.write_text(f"""
 INCLUDE "{build / 'vma2_kpi_addrs.ld'}"
 INCLUDE "{build / 'nvstore_kpi_addrs.ld'}"
 INCLUDE "{build / 'aes_kpi_addrs.ld'}"
 INCLUDE "{build / 'pwrbtn_kpi_addrs.ld'}"
 {native_link}
+EXTERN({" ".join(sorted(usb_hooks))})
 ENTRY(pectin_find_bsd_root)
 SECTIONS {{
   . = {KEXT_RO_VA:#x};
   .rodata : ALIGN(16) {{
+    KEEP(*(.rodata.apple_usb_msi_frame))
     *(.rodata*)
   }}
   _ro_end = .;
@@ -537,7 +502,7 @@ SECTIONS {{
         target = syms[kext_fn]
         off = fn_va - VIRT_BASE
         insn0, insn1 = struct.unpack_from("<II", kc, off)
-        new_b = nv_enc_b(fn_va + 4, target)
+        new_b = branch(fn_va + 4, target)
         already = False  # a `b` into the kext region from an earlier injection is fine to replace
         if (insn1 & 0xfc000000) == 0x14000000:
             imm26 = insn1 & 0x3ffffff
@@ -551,7 +516,7 @@ SECTIONS {{
 
     hook_off = HOOK_BL_VA - VIRT_BASE
     cur_insn = struct.unpack_from("<I", kc, hook_off)[0]
-    new_insn = enc_bl(HOOK_BL_VA, entry_va)
+    new_insn = branch(HOOK_BL_VA, entry_va, link=True)
     cur_is_kext_bl = False
     if (cur_insn & 0xfc000000) == 0x94000000:
         imm26 = cur_insn & 0x3ffffff
@@ -565,7 +530,7 @@ SECTIONS {{
 
     vmm_off = VMM_HOOK_VA - VIRT_BASE
     cur_vmm = struct.unpack_from("<I", kc, vmm_off)[0]
-    new_vmm = enc_b(VMM_HOOK_VA, vmm_hook_va)
+    new_vmm = branch(VMM_HOOK_VA, vmm_hook_va)
     cur_is_kext_b = False
     if (cur_vmm & 0xfc000000) == 0x14000000:
         imm26 = cur_vmm & 0x3ffffff
@@ -577,6 +542,12 @@ SECTIONS {{
         raise RuntimeError(f"Unexpected instruction at {VMM_HOOK_VA:#x}: {cur_vmm:#010x}")
     struct.pack_into("<I", kc, vmm_off, new_vmm)
 
+    usb_symbols, _ = bindings.load_symbols(args.kc_ref)
+    apple_usb.apply(kc, usb_symbols, syms)
+    frame = syms["pectin_apple_usb_msi_frame"]
+    if frame != KEXT_RO_VA:
+        raise ValueError("Apple USB MSI frame is not at the start of driver data")
+    (build / "apple_usb_frame").write_text(f"{frame:#x}\n")
     args.kc_out.write_bytes(kc)
     print(
         f"[pectin:kext] Injected into {args.kc_out} | hook {HOOK_BL_VA:#x} -> {entry_va:#x} | "

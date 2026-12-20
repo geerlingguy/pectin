@@ -69,7 +69,7 @@ count_in(const char *path, const char *needle)
 static struct mf_offline off;
 static const char *g_outdir;
 static unsigned g_jobs, g_errors[64], g_draws[64], g_bos[64], g_zs_load[64], g_zs_store[64], g_rt_load[64];
-static const char *g_zs_load_s = "Buffer to Load: 11", *g_zs_store_s = "Buffer to Store: 11";
+static const char *g_zs_load_s = "Buffer to Load: 10", *g_zs_store_s = "Buffer to Store: 10";
 
 static bool
 checked_submit_cl(void *ctx, const struct mf_submit_cl *s)
@@ -161,7 +161,7 @@ layered(const char *dir, const char *outdir)
       drawn++;
    }
    const unsigned jobs = ps->njobs;
-   const uint32_t zs_stride = ps->zs_layer_stride;
+   const uint32_t zs_stride = ps->zs[0].layer_stride;
    uint64_t us;
    CHECK(mfrp_pass_end(ps, &us, err, sizeof(err)), "pass end: %s", err);
    printf("layered: %u draws in %u jobs, depth carried %u bytes per layer; %u CL submissions\n", drawn, jobs,

@@ -1,6 +1,5 @@
 #!/bin/sh
-# Host tests for nvstore_ean.cpp (persistent-keystore.patch). One nvtest process == one Pi boot;
-# the USB drive is a sparse GPT image with an APFS root and a keystore type GUID.
+# Each process boots against a sparse GPT image with an APFS root and keystore.
 #   sh tests/drivers/run_nvstore_tests.sh <kext build dir with vma2_kpi_slots header>
 # Needs Apple clang++ (host) and python3. Writes only to a temporary directory.
 set -u
@@ -8,7 +7,7 @@ H=$(cd "$(dirname "$0")" && pwd); SRC=$(dirname "$H")
 OBJ=${1:?usage: run_nvstore_tests.sh <kext build dir, e.g. build/output/work/objects>}
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 /usr/bin/clang++ -std=c++20 -O1 -g -fsanitize=address,undefined -w -I "$SRC/../kernel/runtime" -I "$SRC/../platform/bcm2712" \
-    -I "$SRC/../drivers/storage/sdhci" -I "$SRC/../drivers/storage" -I "$SRC/../drivers/storage/nvme" -I "$SRC/../drivers/usb" \
+    -I "$SRC/../drivers/storage/sdhci" -I "$SRC/../drivers/storage" -I "$SRC/../drivers/storage/nvme" \
     -I "$SRC/../drivers/ethernet" -I "$OBJ" \
     "$H/nvstore_host_test.cpp" "$SRC/../kernel/runtime/nvstore_ean.cpp" -o "$W/nvtest" || exit 1
 python3 -B - "$H" "$W" <<'PYEOF' || exit 1
@@ -91,6 +90,7 @@ reject "DT boot UUID overrides rd" disk.img "device tree overrides" DT_BOOT_UUID
 reject "ambiguous BSD match rejected" disk.img "ambiguous startup media" DUPLICATE_MEDIA=1
 reject "ambiguous topology rejected" disk.img "ambiguous provider chain" AMBIGUOUS_PARENT=1
 reject "non-GPT provider rejected" disk.img "unexpected or ambiguous provider" BAD_PROVIDER_CHAIN=1
+reject "Apple USB storage cannot claim the keystore" disk.img "no live startup storage provider" STARTUP_BUS=USB
 reject "detached provider rejected" disk.img "no live startup storage provider" DETACHED_PROVIDER=1
 reject "late provider rejected" disk.img "no live startup storage provider" LATE_PROVIDER=1
 reject "invalid IOMedia UUID rejected" disk.img "valid GPT UUID" MEDIA_UUID=invalid
@@ -98,47 +98,27 @@ reject "different IOMedia UUID rejected" disk.img "UUID is missing" MEDIA_UUID=F
 reject "duplicate GPT UUID rejected" duplicate-root.img "unique APFS GPT entry"
 reject "duplicate keystore type rejected" duplicate-store.img "unique valid keystore partition"
 reject "overlapping store rejected" overlap.img "overlaps another partition"
-cp disk.img other.img
-reject "secondary store cannot replace missing root store" no-store.img "startup disk has no keystore" OTHER_DISK=other.img OTHER_FIRST=1
-unchanged "secondary store cannot replace missing root store" disk.img other.img
-for attach_first in yes no; do
-  cp disk.img c.img
-  cp disk.img other.img
-  if [ "$attach_first" = yes ]; then
-    o=$(OTHER_DISK=other.img OTHER_FIRST=1 "$T" c.img save:1:55 2>&1)
-  else
-    o=$(OTHER_DISK=other.img "$T" c.img save:1:55 2>&1)
-  fi
-  chk "matching USB provider persists with secondary first=$attach_first" "$o" "PERSISTENT"
-  o=$($T c.img read:xrtC 2>&1); chk "selected provider retains write with secondary first=$attach_first" "$o" "fill=0x55"
-  unchanged "secondary first=$attach_first" disk.img other.img
-done
-# Startup partition recorded on the boot partition (cmdline.txt root=PARTUUID=, boot_device.cpp):
-# the store follows the same IOMedia UUID match that /chosen root-matching gives IOFindBSDRoot,
-# whatever rd= says and in whatever order the disks attach.
+reject "startup disk has no store" no-store.img "startup disk has no keystore"
+# A recorded startup partition selects the same IOMedia as XNU, even with a stale rd=.
 P=01234567-89ab-cdef-0123-456789abcdef
 cp disk.img moved.img
-o=$(ROOT_PARTUUID=$P BA_rd= "$T" moved.img save:1:57 2>&1)
-chk "initialize from USB enclosure" "$o" "store mode: PERSISTENT"
+o=$(STARTUP_BUS=SD ROOT_PARTUUID=$P BA_rd= "$T" moved.img save:1:57 2>&1)
+chk "initialize from SD" "$o" "store mode: PERSISTENT"
 o=$(STARTUP_BUS=NVMe ROOT_PARTUUID=$P BA_rd= "$T" moved.img read:xrtC 2>&1)
 chk "same partition now on NVMe" "$o" "to NVMe attachment"
-chk "NVMe retains USB installation" "$o" "fill=0x57"
+chk "NVMe retains SD installation" "$o" "fill=0x57"
 cp disk.img sd.img
 o=$(STARTUP_BUS=SD ROOT_PARTUUID=$P BA_rd= "$T" sd.img save:1:58 2>&1)
 chk "SD selected" "$o" "to SD attachment"
 o=$(STARTUP_BUS=SD ROOT_PARTUUID=$P BA_rd= "$T" sd.img read:xrtC 2>&1)
 chk "SD persistent after reboot" "$o" "fill=0x58"
-for attach_first in yes no; do
-  cp disk.img c.img; cp disk.img other.img
-  if [ "$attach_first" = yes ]; then
-    o=$(ROOT_PARTUUID=$P BA_rd=disk0s3 MATCH_BSD=disk9s9 DT_ROOT_MATCHING=1 OTHER_DISK=other.img OTHER_FIRST=1 "$T" c.img save:1:56 2>&1)
-  else
-    o=$(ROOT_PARTUUID=$P BA_rd=disk0s3 MATCH_BSD=disk9s9 DT_ROOT_MATCHING=1 OTHER_DISK=other.img "$T" c.img save:1:56 2>&1)
-  fi
-  chk "recorded PARTUUID persists despite stale rd, secondary first=$attach_first" "$o" "matched startup IOMedia PARTUUID=$P.*|PERSISTENT"
-  chk "recorded PARTUUID store mode, secondary first=$attach_first" "$o" "store mode: PERSISTENT"
-  o=$($T c.img read:xrtC 2>&1); chk "recorded PARTUUID wrote the selected disk, first=$attach_first" "$o" "fill=0x56"
-  unchanged "recorded PARTUUID secondary first=$attach_first" disk.img other.img
+for bus in NVMe SD; do
+  cp disk.img c.img
+  o=$(STARTUP_BUS=$bus ROOT_PARTUUID=$P BA_rd=disk0s3 MATCH_BSD=disk9s9 DT_ROOT_MATCHING=1 "$T" c.img save:1:56 2>&1)
+  chk "$bus PARTUUID overrides stale rd" "$o" "to $bus attachment"
+  chk "$bus PARTUUID store mode" "$o" "store mode: PERSISTENT"
+  o=$(STARTUP_BUS=$bus "$T" c.img read:xrtC 2>&1)
+  chk "$bus retained the write" "$o" "fill=0x56"
 done
 cp disk.img c.img; o=$(ROOT_PARTUUID=$P BA_rd= "$T" c.img 2>&1); chk "recorded PARTUUID needs no rd" "$o" "store mode: PERSISTENT"
 reject "recorded PARTUUID not on any disk" disk.img "in time" ROOT_PARTUUID=FFFFFFFF-0123-4567-89AB-CDEF01234567 BA_pectin_nv_wait=5

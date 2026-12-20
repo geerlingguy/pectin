@@ -32,17 +32,29 @@ done
 xcrun clang $CFLAGS -I"$root/tests/graphics" -c "$root/tests/graphics/command_decoder.c" -o validation.o
 xcrun ar rcs libdiagnostics.a validation.o decoder.o clif.o dump42.o dump71.o
 
-# The mip test exercises file-local cache operations with an offline GPU.
-xcrun clang $CFLAGS -Wl,-dead_strip -fsanitize=address,undefined -fno-sanitize-recover=all \
-    "$root/tests/graphics/test_mip_cache.c" -o mip_cache "$out/lib/libair2nir.a" \
-    "$out/lib/libmfv3d.a" libdiagnostics.a "$out/lib/libpectin_mesa.a" "${libs[@]}" -framework IOKit
-./mip_cache
+# Exercise internal pass and cache operations with an offline GPU.
+for name in mip_cache depth_stencil; do
+    xcrun clang $CFLAGS -Wl,-dead_strip -fsanitize=address,undefined -fno-sanitize-recover=all \
+        "$root/tests/graphics/test_$name.c" -o "$name" "$out/lib/libair2nir.a" \
+        "$out/lib/libmfv3d.a" libdiagnostics.a "$out/lib/libpectin_mesa.a" "${libs[@]}" -framework IOKit
+    "./$name"
+done
 
 # Test the translator's private comparison builder against the V3D optimizer.
-llvm_inc="$("${LLVM_CONFIG:-/opt/homebrew/opt/llvm/bin/llvm-config}" --includedir)"
+llvm_config="${LLVM_CONFIG:-/opt/homebrew/opt/llvm/bin/llvm-config}"
+llvm_inc="$("$llvm_config" --includedir)"
 xcrun clang $CFLAGS -I"$llvm_inc" -Wl,-dead_strip "$root/tests/graphics/test_unordered.c" \
     -o unordered "$out/lib/libpectin_mesa.a" "${libs[@]}" -framework IOKit
 ./unordered
+
+# Assemble a synthetic AIR module with the same LLVM used by the driver.
+"$("$llvm_config" --bindir)/llvm-as" "$root/tests/graphics/air-unit/clip.ll" -o clip.bc
+read -ra llvm_libs < "$out/llvm-static.libs"
+# This host-only executable links the local LLVM archives.
+xcrun clang $CFLAGS -mmacosx-version-min="$(sw_vers -productVersion)" -Wl,-dead_strip "$root/tests/graphics/test_clip.c" -o clip \
+    "$out/lib/libair2nir.a" "$out/lib/libmfv3d.a" libdiagnostics.a "$out/lib/libpectin_mesa.a" \
+    "$out/obj/mfcs_zstd_stubs.o" -L"$("$llvm_config" --libdir)" "${llvm_libs[@]}" "${libs[@]}" -framework IOKit
+./clip
 
 for name in register_intervals byte_dot v3d71_cl mfws; do
     xcrun clang $CFLAGS -fsanitize=address,undefined -fno-sanitize-recover=all "$root/tests/graphics/test_$name.c" -o "$name" \

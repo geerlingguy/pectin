@@ -23,10 +23,6 @@
 #include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
 
-#ifndef PECTIN_VERBOSE_UART
-#define PECTIN_VERBOSE_UART 0   /* kext-quiet-uart: diagnostics only in the developer build */
-#endif
-
 namespace pectin::sysinfo {
 
 namespace {
@@ -297,6 +293,8 @@ void publish() noexcept {
     }
 
     /* SDRAM: MR5 manufacturer, MR6/MR7 revision IDs, MR8 type/density/width (logged). */
+    uint32_t serial = 0;
+    const bool verbose = kpi_PE_parse_boot_argn("serial", &serial, sizeof(serial)) && serial == 3;
     uint32_t mr5 = 0, mr6 = 0, mr7 = 0, mr8 = 0;
     const char *dram_vendor = nullptr;
     const bool have_mr5 = read_mr(5u, &mr5);
@@ -308,7 +306,7 @@ void publish() noexcept {
         const uint32_t vendor_id = mr5;
         set_data(chosen, "dram-vendor-id", &vendor_id, sizeof(vendor_id));
         if (vendor) set_cstr(chosen, "dram-vendor", vendor, 16u);
-        if (PECTIN_VERBOSE_UART) {
+        if (verbose) {
             /* MR6/MR7 revision IDs, MR8: OP[1:0] type, OP[5:2] density per die/channel (0=4Gb
              * 1=6Gb 2=8Gb 3=12Gb 4=16Gb 5=24Gb 6=32Gb), OP[7:6] I/O width (0=x16, 1=x8). */
             const bool have_rev = read_mr(6u, &mr6) && read_mr(7u, &mr7);
@@ -327,10 +325,10 @@ void publish() noexcept {
     } else {
         ver[0] = '\0';
     }
-    /* One line in the quiet build (the vendor/firmware a System Information check expects). */
+    /* One line even on a quiet boot (the vendor/firmware a System Information check expects). */
     klog("[pectin:sysinfo] dram-vendor-id=%u (%s) system-firmware-version=\"%s\"\n", mr5,
          dram_vendor ? dram_vendor : (have_mr5 ? "unlisted JEDEC ID" : "readmr unavailable"), ver);
-    if (PECTIN_VERBOSE_UART && gencmd_line("version", 3u, ver, sizeof(ver)))
+    if (verbose && gencmd_line("version", 3u, ver, sizeof(ver)))
         klog("[pectin:sysinfo] VideoCore firmware: %s\n", ver);
 
     kpi_OSObject_release(reinterpret_cast<const OSObject *>(chosen));

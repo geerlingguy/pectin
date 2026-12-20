@@ -11,9 +11,8 @@ static IOReturn flush(void *self) noexcept {
     return describe(self).present ? kIOReturnSuccess : kIOReturnNotReady;
 }
 
-template<IOReturn Eject>
 static void check(Media media) {
-    using Service = BlockService<describe, flush, Eject>;
+    using Service = BlockService<describe, flush>;
     uint64_t table[kpi::kVtableSlotsIOBlockStorageDevice]{};
     Service::install(table);
     unsigned count = 0;
@@ -23,12 +22,11 @@ static void check(Media media) {
     using Text = const char *(*)(void *) noexcept;
     const auto vendor = reinterpret_cast<Text>(table[kpi::kSlotBlkGetVendorString]);
     assert(!strcmp(vendor(&media), media.vendor));
-    for (unsigned i = 0; i < 32; ++i) {
+    for (unsigned i = 0; i < 16; ++i) {
         media.attached = i & 1;
         media.present = media.attached && (i & 2);
-        media.removable = i & 4;
-        media.cache = i & 8;
-        media.blocks = (i & 16) ? 0x100000001ull : 0;
+        media.cache = i & 4;
+        media.blocks = (i & 8) ? 0x100000001ull : 0;
         uint64_t number = 42;
         assert(Service::capacities(&media, nullptr, 1) == 0);
         assert(Service::capacities(&media, &number, 0) == 0 && number == 42);
@@ -43,12 +41,12 @@ static void check(Media media) {
         bool present = true, changed = true;
         assert(!Service::state(&media, &present, &changed) && present == media.present && !changed);
         assert(!Service::state(&media, nullptr, nullptr));
-        assert(Service::eject(&media) == Eject);
+        assert(Service::eject(&media) == kIOReturnUnsupported);
         assert(Service::format(&media, 1) == kIOReturnUnsupported);
         assert(Service::sync(&media, 0, 0, 0) == flush(&media));
         const struct { unsigned key; bool value; } flags[] = {
-            {kpi::kSlotBlkReportEjectability, media.removable},
-            {kpi::kSlotBlkReportRemovability, media.removable},
+            {kpi::kSlotBlkReportEjectability, false},
+            {kpi::kSlotBlkReportRemovability, false},
             {kpi::kSlotBlkGetWriteCacheState, media.cache},
             {kpi::kSlotBlkReportLockability, false},
             {kpi::kSlotBlkReportWriteProtection, false},
@@ -63,7 +61,6 @@ static void check(Media media) {
 }
 
 int main() {
-    check<kIOReturnSuccess>({"USB", "Disk", "1.0", "External", 0, 512});
-    check<kIOReturnUnsupported>({"NVMe", "SSD", "1.4", "Internal", 0, 4096});
+    check({"NVMe", "SSD", "1.4", "Internal", 0, 4096});
     puts("PASS block service capacity, detach, flags, cache and geometry through the kernel interface");
 }

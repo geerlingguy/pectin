@@ -3,6 +3,16 @@
 #include <stdio.h>
 
 int main(void) {
+    PectinLevel compressed = {192, 0, 64, 16, 17, 19, 1};
+    PectinBox edge = {8, 16, 0, 9, 3, 1};
+    PectinTransfer blocks;
+    assert(!pectin_block_range(1, 16, 17, 8));
+    assert(!pectin_block_range(8, 7, 17, 8));
+    assert(!pectin_block_range(8, 10, 17, 8));
+    assert(pectin_block_region(&compressed, &edge, 8));
+    assert(pectin_transfer_plan(compressed, edge, (PectinStrides){32, 0}, &blocks));
+    assert(blocks.offset == 144 && blocks.rows == 1 && blocks.bytes == 32);
+
     // All nonempty boxes in a three-plane view starting partway into a BO.
     // Derive expectations per pixel, independently of the copy loop.
     const PectinLevel level = {199, 9, 16, 2, 7, 4, 3};

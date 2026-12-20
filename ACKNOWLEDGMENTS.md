@@ -1,6 +1,6 @@
 # Acknowledgments
 
-Special thanks to **Cam396** for showing how to adapt an Apple kernelcache for Raspberry Pi in [Project Malum](https://github.com/Cam396/ProjectMalum/tree/a927bb6c66b5605c71ae692988f9a9db268d65f0). Parts of pectin’s kernel translator, drivers and graphics stack build on that work, including the fixed shader recipes and GPU programs. [Cam396’s license notice](third_party/licenses/cam396.txt) describes the scope of the MIT license for that work.
+Special thanks to **Cam396** for showing how to adapt an Apple kernelcache for Raspberry Pi in [Project Malum](https://github.com/Cam396/ProjectMalum/tree/a927bb6c66b5605c71ae692988f9a9db268d65f0). Parts of pectin’s kernel translator, drivers and graphics stack build on that work, including the [USB bridge](docs/apple-usb.md#source-and-credit), fixed shader recipes and GPU programs. [Cam396’s license notice](third_party/licenses/cam396.txt) describes the scope of the MIT license for that work.
 
 Thank you to the ravynOS community and the developers of the open-source projects below.
 
@@ -20,6 +20,8 @@ The [AtomBIOS interpreter](drivers/pci/atom_bios.cpp) that initializes AMD graph
 ## Raspberry Pi hardware
 
 The [Raspberry Pi Linux drivers](https://github.com/raspberrypi/linux) served as hardware references for the RP1 camera interface, Ethernet, cooling fan, SD card reader and [PCIe controller setup](drivers/storage/nvme/nvme_bcm2712.cpp). The [CPU frequency policy](drivers/power/cpu_dvfs_governor.hpp) draws on Linux’s ondemand governor and Raspberry Pi OS settings.
+
+The [VC4 plane driver](https://github.com/raspberrypi/linux/blob/rpi-6.18.y/drivers/gpu/drm/vc4/vc4_plane.c) and [register definitions](https://github.com/raspberrypi/linux/blob/rpi-6.18.y/drivers/gpu/drm/vc4/vc4_regs.h) served as references for the [Hardware Video Scaler](drivers/display/hvs_plane.hpp) sampling phases and line buffer allocation.
 
 ## Camera
 

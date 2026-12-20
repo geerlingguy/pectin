@@ -13,6 +13,7 @@ enum fmt_id {
    F_D16,       /* MTLPixelFormatDepth16Unorm (250) */
    F_RG16UI,    /* RG16Uint jump-flood coordinates */
    F_INT,       /* every other integer format: fmt_desc.nc channels of .bits bits, .sgn signed */
+   F_ASTC_8X8,  /* 16 bytes per block, TMU only */
    F_COUNT
 };
 
@@ -27,6 +28,7 @@ static const struct fmt_desc k_formats[] = {
    { 20, F_R16UN, 2, 0, 0 },   { 25, F_R16F, 2, 0, 0 },   { 30, F_RG8, 2, 0, 0 },
    { 31, F_RG8, 2, 1, 0 },     { 55, F_R32F, 4, 0, 0 },   { 60, F_RG16UN, 4, 0, 0 },
    { 63, F_RG16UI, 4, 0, 0 },
+   { 194, F_ASTC_8X8, 16, 1, 1 }, { 212, F_ASTC_8X8, 16, 0, 1 },
    { 65, F_RG16F, 4, 0, 0 },   { 70, F_RGBA8, 4, 0, 1 },  { 71, F_RGBA8, 4, 1, 1 },
    { 80, F_BGRA8, 4, 0, 1 },   { 81, F_BGRA8, 4, 1, 1 },  { 90, F_RGB10A2, 4, 0, 1 },
    { 105, F_RG32F, 8, 0, 0 },  { 110, F_RGBA16UN, 8, 0, 1 }, { 115, F_RGBA16F, 8, 0, 1 },

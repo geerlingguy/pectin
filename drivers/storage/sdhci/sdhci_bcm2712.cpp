@@ -1749,7 +1749,7 @@ bool register_service() noexcept {
      * firmware booted from the SD card. Any other card (including one with macOS on it while the
      * Pi booted from USB) is a data card published after root, so it never takes the startup
      * disk's BSD unit. */
-    if (!bootdev::publish_before_root(bootdev::Transport::Sd, disk.hasApfs, disk.hasRoot, "microSD")) {
+    if (!bootdev::publish_sd_before_root(disk.hasApfs, disk.hasRoot)) {
         g_ctl.is_root_card = false;
         g_ctl.publish_deferred = true;
         klog("[pectin:sd] card is not the startup disk -> publishing it after the root device is "
@@ -1901,7 +1901,7 @@ void root_device_resolved() noexcept {
 
 bool is_online() noexcept { return __atomic_load_n(&g_ctl.online, __ATOMIC_ACQUIRE); }
 
-using usb_stor::RawDiskRef;
+using storage::RawDiskRef;
 
 static bool live_card(uint32_t generation) noexcept {
     return generation && generation == __atomic_load_n(&g_ctl.active_gen, __ATOMIC_ACQUIRE) &&

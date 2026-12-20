@@ -12,20 +12,12 @@ project = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(project))
 sys.path.insert(0, str(project / "platform/device-tree"))
 from appledt import DeviceTree
-from kernel.image import BootArguments
+from kernel.image import BootArguments, DEVICE_TREES, verify_boot_files
 from graphics.metal.notices import verify_notices
 
 root = Path(os.environ["PECTIN_OUTPUT"])
 boot = root / "BOOT"
-board = os.environ["PECTIN_BOARD"]
-if (boot / "config.txt").read_bytes() != Path(f"config/{board}.txt").read_bytes():
-    raise SystemExit(f"Incorrect firmware settings for {board}")
-installer = os.environ.get("PECTIN_SETUP") == "1"
-if installer:
-    if board != "universal" or (boot / "cmdline.txt").exists():
-        raise SystemExit("Installer runtime must be independent of the destination")
-elif (boot / "cmdline.txt").read_bytes() != Path(os.environ["PECTIN_CMDLINE"]).read_bytes():
-    raise SystemExit(f"Incorrect root partition selection for {board}")
+verify_boot_files(boot)
 plugin = "PectinMetal"
 identifier = "io.github.cosmo.pectin.driver.Metal"
 principal = "PectinV3DDevice"
@@ -68,6 +60,8 @@ command, terminator, _ = image[start:start+1024].partition(b"\0")
 if not terminator:
     raise SystemExit("Unterminated kernel command line")
 BootArguments.check_integrity_options(command)
+if any(arg.startswith(b"rd=") for arg in command.split()):
+    raise SystemExit("The universal kernel must not select a fixed root device")
 for key in (b"PectinEL2Classes", b"PectinEL2Families", b"PectinEL2Latency"):
     if (key + b"\0" in image) != (os.environ.get("PECTIN_EL2_DIAGNOSTICS", "0") == "1"):
         raise SystemExit("EL2 diagnostic profile mismatch for " + key.decode())
@@ -106,13 +100,7 @@ for arch in ("arm64", "arm64e"):
     if not match or bytes.fromhex(match[1]) not in records:
         raise SystemExit(f"Kernel and {arch} driver differ")
 print(f"Verified both {plugin} slices in {len(records):,} signature records")
-files = [boot / name for name in ("config.txt", "kernel_2712.img", "armstub8-2712.bin",
-                                  "bcm2712-rpi-5-b.dtb", "bcm2712d0-rpi-5-b.dtb",
-                                  "bcm2712-rpi-cm5-cm5io.dtb", "bcm2712-rpi-cm5l-cm5io.dtb")]
-if not installer:
-    files.append(boot / "cmdline.txt")
-if board == "pi500" or installer:
-    files.append(boot / "bcm2712-rpi-500.dtb")
+files = [boot / name for name in ("config.txt", "kernel_2712.img", "armstub8-2712.bin", *DEVICE_TREES)]
 files += sorted(p for p in bundle.rglob("*") if p.is_file())
 checksums = []
 for path in files:

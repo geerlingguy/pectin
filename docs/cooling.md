@@ -15,7 +15,7 @@ The stock curve has four steps. The fan slows down at a lower temperature than t
 | 67.5 °C | 62.5 °C | 175 | 69% |
 | 75 °C | 70 °C | 250 | 98% |
 
-The supplied board profiles leave the firmware curve unchanged. For custom curves, the [firmware settings](https://github.com/raspberrypi/firmware/blob/master/boot/overlays/README) use millidegrees Celsius for `fan_tempN` and `fan_tempN_hyst` and levels from 0 to 255 for `fan_tempN_speed`. Steps are numbered 0–3. Keep temperatures and levels in ascending order.
+The shared boot configuration leaves the firmware curve unchanged. For custom curves, the [firmware settings](https://github.com/raspberrypi/firmware/blob/master/boot/overlays/README) use millidegrees Celsius for `fan_tempN` and `fan_tempN_hyst` and levels from 0 to 255 for `fan_tempN_speed`. Steps are numbered 0–3. Keep temperatures and levels in ascending order.
 
 ## Monitoring and manual boosts
 

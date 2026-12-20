@@ -1,7 +1,26 @@
 #include <assert.h>
 #include "../../graphics/compositor/fragment_blend.h"
 
+static void test_sdf_output(void) {
+    /* QuartzCore uses source-over for the middle of a segmented control
+     * and also writes fields with blending disabled. Both feed a glass pass. */
+    int over = fragment_source_over(1, 5, 0, 1, 5, 0);
+    assert(over);
+    assert(fragment_sdf_output(RV_BF_NONE, 1, over, 1, 1));
+    assert(fragment_sdf_output(RV_BF_NONE, 0, 0, 1, 1));
+    assert(fragment_sdf_output(RV_BF_SDFU, 0, 0, 1, 1));
+    assert(!fragment_sdf_output(RV_BF_SDFU, 1, over, 1, 1));
+    assert(!fragment_sdf_output(RV_BF_NONE, 1, over, 0, 1));
+    assert(!fragment_sdf_output(RV_BF_NONE, 1, over, 1, 0));
+    assert(!fragment_sdf_output(RV_BF_NONE, 1, 0, 1, 1));
+    assert(!fragment_source_over(1, 1, 0, 1, 5, 0));
+    assert(!fragment_source_over(1, 5, 0, 1, 1, 0));
+    assert(!fragment_source_over(1, 5, 1, 1, 5, 0));
+    assert(!fragment_source_over(1, 5, 0, 1, 5, 1));
+}
+
 int main(void) {
+    test_sdf_output();
     assert(fragment_blend_code(61) == RV_BF_ADC);
     assert(fragment_blend_token("BadcXhfcu") == RV_BF_ADC);
     assert(fragment_blend_code(63) == RV_BF_NONE);

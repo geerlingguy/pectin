@@ -14,7 +14,7 @@ On an Apple silicon Mac, install Xcode and [Homebrew](https://brew.sh/). Use a c
 2. Select a macOS release. Choose a local IPSW or a download directory. The default is Downloads. The command checks the entire archive against Apple's SHA-256 digest. It preserves the IPSW and resumes interrupted downloads using a separate partial file.
 3. Choose the external drive or SD card to erase. It needs 512-byte logical sectors and at least 32 GB. The Mac’s built-in SD reader is supported. Internal SSDs, the Mac’s startup drive and drives holding the source files are excluded.
 4. Choose Apple's Setup Assistant or create an administrator now. For a pre-created account, choose whether to sign in automatically. You can also enable Remote Login (SSH) on the Pi. Both options start off.
-5. Enter the new account password if requested. Approve the Mac administrator prompt to install system-owned files into temporary disk images. The Mac creates a macOS volume group and a separate iBoot container, installs the graphics bundle on Data and copies the system libraries into Preboot. It verifies both containers before offering to erase the destination.
+5. Enter the new account password if requested. Approve the Mac administrator prompt to install system-owned files into temporary disk images. The Mac creates a macOS volume group and a separate iBoot container, installs the graphics bundle on Data and copies the system libraries, Safari and related services into Preboot. It verifies both containers before offering to erase the destination.
 6. Check the drive name, size and partitions. **The entire selected drive will be erased.** Type `ERASE` and press Return, then approve the disk writer. You can retry a typo or press Return on an empty line to cancel. Wait for the ejection message before unplugging the drive.
 7. Connect the drive to the Pi and power it on. The firmware loads `kernel_2712.img` directly. New drives have four partitions in order — Pectin Store, BOOT, Pectin System and iBootSystemContainer. There is no installer reboot or setup partition.
 
@@ -62,11 +62,14 @@ By default, the installer reads the written ranges back and compares them with t
 
 Insert the SD card into the Pi, connect the USB drive, or move an NVMe SSD from its USB enclosure into the Pi before powering on. You can also try the SSD over USB first, shut down and then move it to the same Pi’s NVMe slot. The enclosure must expose the same 512-byte logical sectors and disk capacity as the bare SSD.
 
-The [shared configuration](../../config/universal.txt) uses [Raspberry Pi firmware model filters](https://www.raspberrypi.com/documentation/computers/config_txt.html#model-filters). BOOT contains one kernel and all five device trees. The Pi 5 enables the header interfaces. The Pi 500/500+ and CM5 enable the external PCIe link and request that the firmware keep it active at handoff. All boards use the [dedicated UART10 console](../../docs/header.md#serial) initialized by Trusted Firmware-A.
+### Boot settings
 
-To customize the installed Pi, edit `BOOT/config.txt` and unmount BOOT before rebooting.
+- [config.txt](../../config/config.txt) is copied to BOOT unchanged. [Firmware model filters](https://www.raspberrypi.com/documentation/computers/config_txt.html#model-filters) select the board settings. External PCIe is enabled on every board. The standard Pi 5 also enables UART0, I²C1 and SPI0 for apps.
+- [cmdline.txt](../../config/cmdline.txt) is a template for new drives. The installer replaces `{root_uuid}` with the GPT partition UUID of the new macOS partition. Keep the installed `root=PARTUUID=…` on the same line when editing this file.
 
-The installer records the macOS partition’s unique ID when it prepares each drive. It never needs a storage type. With multiple bootable drives connected, the [Pi’s firmware boot order](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html#BOOT_ORDER) determines which one starts. Preparation leaves that order alone.
+New drives use brief startup messages on UART10 with firmware logging off. For a full boot log or a connection through the 40-pin header, see [UART debugging](../../docs/uart.md).
+
+With multiple bootable drives connected, the [Pi’s firmware boot order](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html#BOOT_ORDER) determines which one starts. Preparation leaves that order alone.
 
 ## Other commands
 
@@ -77,11 +80,13 @@ The installer records the macOS partition’s unique ID when it prepares each dr
 ./pectin-prepare build --ipsw ~/Downloads/UniversalMac_27.2.1_26B131_Restore.ipsw
 ```
 
-The `build` command verifies the IPSW and builds the runtime without writing a destination drive. To reuse it, pass `--runtime build/prepare/26B131/output` during preparation.
+The `build` command verifies the IPSW and creates the universal runtime in `build/output/` without writing a drive. To reuse it, pass `--runtime build/output` during preparation.
 
-Use a runtime from a trusted source. The installer checks the format 4 receipt, the startup kernel, the signed graphics bundle and its license notices. These checks detect missing or changed files. They cannot identify who produced the build. If the receipt or notices are outdated, rebuild with `./pectin-prepare build`.
+Manual builds share this output directory. Running `make` replaces the installer build and clears its receipt. Run `./pectin-prepare build` again before using that directory with `--runtime`.
 
-The installer preserves the original IPSW and extracts files from it on the preparation Mac. It mounts the System and system library volumes read-only while populating Data and Preboot. To create xART, it sets the APFS volume role in a new, detached iBoot image, checks the resulting volume roles and runs filesystem verification. The separate boot kernel includes pectin’s runtime changes. The [project license](../../LICENSE) grants no rights to Apple software or vendor firmware.
+Use a runtime from a trusted source. The installer checks the format 5 receipt, the startup kernel, the signed graphics bundle and its license notices. These checks detect missing or changed files. They cannot identify who produced the build. If the receipt or notices are outdated, rebuild with `./pectin-prepare build`.
+
+The installer preserves the original IPSW and extracts files from it on the preparation Mac. It mounts System and both cryptex images read-only while populating Data and Preboot. To create xART, it sets the APFS volume role in a new, detached iBoot image, checks the resulting volume roles and runs filesystem verification. The separate boot kernel includes pectin’s runtime changes. The [project license](../../LICENSE) grants no rights to Apple software or vendor firmware.
 
 ## Reclaim installation space on older five-partition drives
 

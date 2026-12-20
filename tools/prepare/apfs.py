@@ -178,10 +178,19 @@ def check_group(item, size, expected=None):
     return [by_id[ids[k]] for k in ("System", "Data", "Preboot")], identity
 
 
-def populate(work, volumes, cryptex):
+@contextmanager
+def cryptex(image, name):
+    with attached(image, readonly=True) as dev:
+        volume, = container(dev)["Volumes"]
+        if volume["Name"] != name:
+            raise ValueError(f"Expected {name} in {image}")
+        yield volume
+
+
+def populate(work, volumes):
     # Recheck the volume UUIDs after the administrator prompt, before mounting.
     args = []
-    for vol in volumes + [cryptex]:
+    for vol in volumes:
         args.extend([vol["DeviceIdentifier"], str(UUID(vol["APFSVolumeUUID"])).upper()])
     print("Administrator access is needed to preserve macOS file ownership in the temporary image.", flush=True)
     subprocess.run(["/usr/bin/sudo", "/bin/sh", Path(__file__).with_name("install.sh").resolve(),
@@ -213,11 +222,11 @@ def system(work, release, size):
             if result.returncode:
                 raise ValueError(f"Unable to pair System and Data: {result.stdout.decode(errors='replace')}")
             volumes, identity = check_group(container(dev), size)
-        with attached(release / "cryptex.raw", readonly=True) as libraries:
-            cryptex, = container(libraries)["Volumes"]
-            if cryptex["Name"] != "FizzB26B131.arm64eSystemCryptex":
-                raise ValueError("Unexpected system libraries")
-            populate(work, volumes, cryptex)
+        with (
+            cryptex(release / "cryptex.raw", "FizzB26B131.arm64eSystemCryptex") as libraries,
+            cryptex(release / "app.raw", "AppCryptex") as apps,
+        ):
+            populate(work, volumes + [libraries, apps])
     with progress.activity("Verifying macOS volumes"), attached(image, readonly=True) as dev:
         item = container(dev)
         check_group(item, size, identity)

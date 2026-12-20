@@ -1,4 +1,5 @@
 #pragma once
+#include "pixels.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -22,6 +23,25 @@ typedef struct {
     PectinStrides texture, host;
     size_t offset, bytes, rows, planes;
 } PectinTransfer;
+
+// A partial block is valid only at the end of the mip. Validate texel
+// bounds before rounding the copy up to full blocks.
+static inline int pectin_block_range(size_t origin, size_t extent, size_t limit, size_t side) {
+    return origin < limit && extent && extent <= limit - origin && origin % side == 0 &&
+           (extent % side == 0 || extent == limit - origin);
+}
+
+static inline int pectin_block_region(PectinLevel *l, PectinBox *b, size_t side) {
+    if (!pectin_block_range(b->x, b->width, l->width, side) ||
+        !pectin_block_range(b->y, b->height, l->height, side)) return 0;
+    l->width = pectin_blocks(l->width, side);
+    l->height = pectin_blocks(l->height, side);
+    b->x /= side;
+    b->y /= side;
+    b->width = pectin_blocks(b->width, side);
+    b->height = pectin_blocks(b->height, side);
+    return 1;
+}
 
 static inline int pectin_advance(size_t *offset, size_t count, size_t step) {
     size_t span;

@@ -1,6 +1,7 @@
 #pragma once
 #include "firmware_tree.hpp"
 #include "rp1_targets.hpp"
+#include "rp1_interrupts.hpp"
 
 namespace pectin::header {
 constexpr char gpio[] = "/axi/pcie@1000120000/rp1/gpio@d0000";
@@ -58,22 +59,6 @@ constexpr unsigned source(unsigned vector) {
     return vector==0 ? 0 : vector==1 ? 25 : 40+vector;
 }
 
-inline bool supportsInterrupts(firmware::Tree t) {
-    using namespace firmware;
-    constexpr auto m="/axi/msi-controller@1000130000";
-    constexpr auto rc="/axi/pcie@1000120000";
-    const auto gic=t.ph("/soc@107c000000/interrupt-controller@7fff9000");
-    const auto ranges=t.get(rc,"dma-ranges");
-    if (!gic || !t.ph(m) || !t.enabled(m) || !text(t.get(m,"compatible"),"brcm,bcm2712-mip") ||
-        !cells(t.get(rc,"msi-parent"),{t.ph(m)}) ||
-        !cells(t.get(m,"reg"),{16u,0x130000u,0u,0xc0u,255u,0xfffff000u,0u,0x1000u}) ||
-        !cells(t.get(m,"msi-ranges"),{gic,0u,128u,1u,64u}) ||
-        !cells(t.get(m,"brcm,msi-offset"),{0u}) ||
-        !cells(t.get(gpio,"interrupts"),{0u,4u,1u,4u,2u,4u})) return false;
-    for (unsigned i=0;i+28<=ranges.size;i+=28)
-        if (cells({ranges.bytes+i,28},{0x3000000u,255u,0xfffff000u,16u,0x130000u,0u,0x1000u})) return true;
-    return false;
-}
 inline Config discover(firmware::Tree t, bool headerConsole,Target *targets=nullptr) {
     using namespace firmware;
     Config c{};
@@ -84,7 +69,7 @@ inline Config discover(firmware::Tree t, bool headerConsole,Target *targets=null
                                  0xc0u,0x400f0000u,0u,0xc000u})) return c;
     c.valid=true;
     c.targets=targets;
-    c.interruptMap=supportsInterrupts(t);
+    c.interruptMap=rp1::supportsMsi(t) && cells(t.get(gpio,"interrupts"),{0u,4u,1u,4u,2u,4u});
     const auto oscillator=t.ph("/clocks/clk_xosc");
     const bool uartClock=oscillator && cells(t.get(clockPath,"clocks"),{oscillator}) &&
         cells(t.get("/clocks/clk_xosc","clock-frequency"),{50000000u});

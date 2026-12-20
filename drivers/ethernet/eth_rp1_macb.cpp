@@ -135,11 +135,8 @@ inline constexpr uint16_t kShdGtxClkEn   = 0x0200u; /* internal TX clock delay (
 /* Log budgets so a flapping link or a stuck counter cannot flood the serial console */
 inline constexpr uint32_t kLinkLogMax    = 32u;
 inline constexpr uint32_t kStatsLogMax   = 60u;
-#ifndef PECTIN_VERBOSE_UART
-#define PECTIN_VERBOSE_UART 0
-#endif
-/* Per-frame RX#/TX# lines (header dump of the first frames): developer build only. */
-inline constexpr uint32_t kFrameLogMax   = PECTIN_VERBOSE_UART ? 8u : 0u;
+/* Keep packet headers out of the system console, even during verbose boots. */
+inline constexpr uint32_t kFrameLogMax   = 0u;
 inline constexpr uint64_t kStatsPeriodUs = 5000000ULL;
 
 /* NCR bits */

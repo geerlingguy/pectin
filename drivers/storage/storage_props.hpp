@@ -18,7 +18,7 @@ struct Characteristics {
     const char *revision;      /* "Product Revision Level" */
     const char *serial;        /* "Serial Number" */
     const char *medium_type;   /* "Medium Type": "Solid State" only when known */
-    const char *interconnect;  /* "Physical Interconnect": "USB", "Secure Digital", "PCI-Express" */
+    const char *interconnect;  /* "Physical Interconnect": "Secure Digital", "PCI-Express" */
     const char *location;      /* "Physical Interconnect Location": "Internal" / "External" */
 };
 

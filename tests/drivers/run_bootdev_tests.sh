@@ -10,7 +10,7 @@ OBJ=${1:?usage: run_bootdev_tests.sh <kext build dir> <bcm2712-rpi-5-b.dtb>}
 DTB=${2:?usage: run_bootdev_tests.sh <kext build dir> <bcm2712-rpi-5-b.dtb>}
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 /usr/bin/clang++ -std=c++20 -O1 -g -fsanitize=address,undefined -w -I "$SRC/../kernel/runtime" -I "$SRC/../platform/bcm2712" \
-    -I "$SRC/../drivers/storage" -I "$SRC/../drivers/storage/nvme" -I "$SRC/../drivers/usb" \
+    -I "$SRC/../drivers/storage" -I "$SRC/../drivers/storage/nvme" \
     -I "$SRC/../drivers/wifi" -I "$SRC/../drivers/video" -I "$SRC/../drivers/ethernet" -I "$OBJ" \
     "$H/bootdev_host_test.cpp" "$SRC/../drivers/storage/boot_device.cpp" -o "$W/bdtest" || exit 1
 dtc -q -I dtb -O dts -o "$W/base.dts" "$DTB" || exit 1
@@ -25,7 +25,7 @@ fw() {  # fw <name> <boot-mode> <bootargs>: firmware FDT as handed to the kernel
   dtc -q -I dts -O dtb -o "$W/$1.dtb" "$W/$1.dts" || exit 1
 }
 FWARGS="reboot=w coherent_pool=1M 8250.nr_uarts=1 pci=pcie_bus_safe cgroup_disable=memory numa_policy=interleave nvme.max_host_mem_size_mb=0"
-fw usb-rec 4 "$FWARGS  root=PARTUUID=$ROOT"
+fw usb-rec 4 "$FWARGS  console=ttyAMA10,115200 quiet root=PARTUUID=$ROOT"
 fw sd-rec 1 "$FWARGS root=PARTUUID=$ROOT"
 fw nvme-rec 6 "$FWARGS root=PARTUUID=$ROOT"
 fw usb-norec 4 "$FWARGS "
@@ -38,54 +38,40 @@ T=./bdtest; fails=0
 chk() { if echo "$2" | grep -qE "$3"; then echo "PASS $1"; else echo "FAIL $1"; echo "$2" | sed 's/^/    /'; fails=$((fails+1)); fi; }
 nchk() { if echo "$2" | grep -qE "$3"; then echo "FAIL $1"; echo "$2" | sed 's/^/    /'; fails=$((fails+1)); else echo "PASS $1"; fi; }
 
-# The failing boot of Dec 10 18:29: USB boot drive, APFS microSD inserted (Stage 2 sees it first).
-o=$($T usb-rec.dtb sd:1:- usb:1:$ROOT 2>&1)
+o=$($T usb-rec.dtb sd:1:- sd:1:$ROOT 2>&1)
 chk "firmware boot-mode read" "$o" "booted from USB mass storage \(boot-mode 4\), boot partition 1"
 chk "firmware USB boot device read" "$o" "usb-version 3, root-hub-port 2, route 0x0, lun 0"
 chk "recorded partition read from bootargs" "$o" "recorded on the boot partition: PARTUUID=$ROOTU -> root-matching installed"
 chk "root-matching dictionary for XNU" "$o" "/chosen root-matching = <dict><key>IOProviderClass</key><string>IOMedia</string><key>IOPropertyMatch</key><dict><key>UUID</key><string>$ROOTU</string></dict></dict>"
 chk "keystore uses the same match" "$o" "match UUID = $ROOTU"
 chk "APFS microSD deferred" "$o" "sd:1:- -> DEFERRED"
-chk "USB startup disk early" "$o" "usb:1:$ROOT -> EARLY"
-o=$($T sd-rec.dtb usb:1:$OTHER sd:1:$ROOT 2>&1)
-chk "recorded SD with USB connected" "$o" "sd:1:$ROOT -> EARLY"
-o=$($T nvme-rec.dtb usb:1:$OTHER nvme:1:$ROOT 2>&1)
-chk "recorded drive moved from USB to NVMe" "$o" "nvme:1:$ROOT -> EARLY"
-chk "other USB disk deferred after move" "$o" "usb:1:$OTHER -> DEFERRED"
-# Second macOS / Time Machine USB disk, in either attach order.
-o=$($T usb-rec.dtb usb:1:$OTHER usb:1:$ROOT 2>&1)
-chk "second APFS USB disk deferred" "$o" "usb:1:$OTHER -> DEFERRED"
-chk "startup USB disk early after a second disk" "$o" "usb:1:$ROOT -> EARLY"
-# A microSD card carrying a clone of the startup partition while the firmware booted from USB.
-o=$($T usb-rec.dtb sd:1:$ROOT usb:1:$ROOT 2>&1)
-chk "cloned startup partition on SD deferred" "$o" "sd:1:$ROOT -> DEFERRED"
-chk "USB original early" "$o" "usb:1:$ROOT -> EARLY"
-o=$($T usb-rec.dtb usb:1:$ROOT usb:1:$ROOT 2>&1)
-chk "duplicate GUID on two USB disks is reported" "$o" "WARNING: PARTUUID=$ROOTU is on more than one USB disk"
-# No record (older install): firmware boot transport decides.
-o=$($T usb-norec.dtb sd:1:- usb:1:$ROOT usb:0:- 2>&1)
-chk "no record: legacy rd= kept" "$o" "no startup partition recorded .* using rd= with USB disks published first"
+chk "cloned startup partition on SD deferred during USB boot" "$o" "sd:1:$ROOT -> DEFERRED"
+o=$($T nvme-rec.dtb sd:1:$ROOT 2>&1)
+chk "cloned startup partition on SD deferred during NVMe boot" "$o" "sd:1:$ROOT -> DEFERRED"
+o=$($T sd-rec.dtb sd:1:$ROOT sd:1:$OTHER sd:0:$ROOT 2>&1)
+chk "recorded APFS card early" "$o" "sd:1:$ROOT -> EARLY"
+chk "other APFS card deferred" "$o" "sd:1:$OTHER -> DEFERRED"
+chk "non-APFS partition with matching GUID deferred" "$o" "sd:0:$ROOT -> DEFERRED"
+o=$($T usb-norec.dtb sd:1:- 2>&1)
+chk "no record: legacy rd= kept" "$o" "no startup partition recorded, using rd="
 nchk "no record: no root-matching" "$o" "root-matching ="
 chk "no record: APFS microSD deferred on USB boot" "$o" "sd:1:- -> DEFERRED"
-chk "no record: APFS USB disk early" "$o" "usb:1:$ROOT -> EARLY"
-chk "no record: non-APFS USB disk deferred" "$o" "usb:0:- -> DEFERRED"
-o=$($T sd-norec.dtb sd:1:- usb:1:$ROOT 2>&1)
+o=$($T sd-norec.dtb sd:1:- sd:0:- 2>&1)
 chk "no record, SD boot: APFS card early" "$o" "sd:1:- -> EARLY"
-chk "no record, SD boot: USB APFS deferred" "$o" "usb:1:$ROOT -> DEFERRED"
-# No firmware FDT handed over: unchanged legacy behaviour.
-o=$($T - sd:1:- usb:1:$ROOT 2>&1)
+chk "no record, SD boot: non-APFS card deferred" "$o" "sd:0:- -> DEFERRED"
+o=$($T - sd:1:- 2>&1)
 chk "no firmware-fdt property" "$o" "firmware device tree unavailable: no /chosen firmware-fdt"
 chk "no FDT: legacy APFS SD early" "$o" "sd:1:- -> EARLY"
-o=$(EMPTY_RANGE=1 $T - usb:1:$ROOT 2>&1)
+o=$(EMPTY_RANGE=1 $T - 2>&1)
 chk "Stage-1 found no FDT in x0" "$o" "handed over no valid FDT in x0"
 # Malformed or non-GPT records are ignored, the last valid root= wins.
 o=$($T usb-bad.dtb sd:1:- 2>&1)
 chk "malformed PARTUUID ignored" "$o" "root=PARTUUID= is not a GPT partition GUID; ignored"
 chk "malformed PARTUUID: transport fallback" "$o" "sd:1:- -> DEFERRED"
 o=$($T usb-mbr.dtb 2>&1); chk "MBR PARTUUID ignored" "$o" "recorded=0"
-o=$($T usb-two.dtb usb:1:$ROOT 2>&1); chk "last root= wins" "$o" "PARTUUID=$ROOTU -> root-matching installed"
+o=$($T usb-two.dtb 2>&1); chk "last root= wins" "$o" "PARTUUID=$ROOTU -> root-matching installed"
 # Another DT root selector is not overridden.
-o=$(DT_BOOT_UUID=1 $T usb-rec.dtb usb:1:$ROOT 2>&1)
+o=$(DT_BOOT_UUID=1 $T usb-rec.dtb 2>&1)
 chk "existing boot-uuid kept" "$o" "already selects root \(boot-uuid\)"
 chk "existing boot-uuid: falls back to rd=" "$o" "recorded=0"
 # Empty buses have no devices. A declared target has to survive release
@@ -120,5 +106,5 @@ o=$(RECORDED_SIZE=0x200000 $T usb-rec.dtb 2>&1); chk "oversized FDT range reject
 cp usb-rec.dtb corrupt.dtb
 sz=$(wc -c < corrupt.dtb)
 printf '\377\377\377\377' | dd of=corrupt.dtb bs=1 seek=$((sz / 2)) conv=notrunc 2>/dev/null
-o=$($T corrupt.dtb usb:1:$ROOT 2>&1); chk "corrupted FDT handled" "$o" "recorded=[01]"
+o=$($T corrupt.dtb 2>&1); chk "corrupted FDT handled" "$o" "recorded=[01]"
 echo "failures: $fails"; exit $fails

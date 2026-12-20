@@ -361,6 +361,22 @@ uint32_t kpi_IOSurface_getBytesPerRow(const pectin::IOSurface *surf);
 uint32_t kpi_IOSurface_getBytesPerElement(const pectin::IOSurface *surf);
 uint32_t kpi_IOSurface_getPixelFormat(const pectin::IOSurface *surf);
 
+// RP1 USB adapter, adapted from Cam396/ProjectMalum (MIT), copyright (c) 2026 cam396.
+// See docs/apple-usb.md and third_party/licenses/cam396.txt.
+bool kpi_IODMACommand_OutputHost64(void *target, uint64_t address, uint64_t length, void *segments,
+                                   uint32_t index);
+uint64_t kpi_IOMemoryDescriptor_getPhysicalAddress(void *md);
+void *kpi_AppleUSBHostDMABufferMemoryDescriptor_inTaskWithOptions(void *task, uint32_t options,
+                                                                  size_t capacity, size_t alignment,
+                                                                  uint32_t address_bits, void *mapper);
+pectin::IOReturn kpi_IOSetProcessorCacheMode(pectin::task_t task, uintptr_t address, uint64_t length,
+                                            uint32_t cache_mode);
+extern pectin::task_t kpi_kernel_task;
+uintptr_t kpi_ml_static_ptovirt(uint64_t paddr);
+pectin::IOReturn kpi_AppleVirtualPlatformPCIEInterruptResolver_setDeviceInterrupts(void *resolver, void *nub,
+                                                                                  uint32_t *vectors,
+                                                                                  uint32_t count);
+
 /* IOMemoryDescriptor / IOBufferMemoryDescriptor / IOMemoryMap */
 pectin::IOMemoryDescriptor *kpi_IOMemoryDescriptor_withPhysicalAddress(
     pectin::addr64_t address, pectin::IOByteCount withLength, pectin::IODirection withDirection);
@@ -441,14 +457,9 @@ void kpi_bpfattach(pectin::ifnet_t ifp, uint32_t dlt, uint32_t hdrlen);
 void kpi_bpf_tap_in(pectin::ifnet_t ifp, uint32_t dlt, pectin::mbuf_t packet, void *header, size_t header_len);
 void kpi_bpf_tap_out(pectin::ifnet_t ifp, uint32_t dlt, pectin::mbuf_t packet, void *header, size_t header_len);
 
-/* IOHIDDevice & OSString/OSNumber KPIs (RP1 USB 3.0 xHCI HID) */
+/* OSString and OSNumber */
 pectin::OSObject *kpi_OSString_withCString(const char *cstr);
 pectin::OSObject *kpi_OSNumber_withNumber(uint64_t value, uint32_t num_bits);
-void kpi_IOHIDDevice_ctor(void *self, const pectin::OSMetaClass *meta);
-bool kpi_IOHIDDevice_init(void *self, pectin::OSDictionary *dict);
-bool kpi_IOHIDDevice_start(void *self, pectin::IOService *provider);
-pectin::IOReturn kpi_IOHIDDevice_handleReport(void *self, pectin::IOMemoryDescriptor *report,
-                                             uint32_t report_type, uint32_t options);
 
 /* Base vtable symbols & gMetaClass singletons */
 extern const uint64_t kpi_vtable_OSMetaClass[];
@@ -460,7 +471,6 @@ extern const uint64_t kpi_vtable_IOGPU[];
 extern const uint64_t kpi_vtable_IOMobileFramebuffer[];
 extern const uint64_t kpi_vtable_IOMobileFramebufferLegacy[];
 extern const uint64_t kpi_vtable_IOEthernetInterface[];
-extern const uint64_t kpi_vtable_IOHIDDevice[];
 extern const uint64_t kpi_vtable_IORTC[];
 extern const pectin::OSMetaClass kpi_gMetaClass_IOService;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOBlockStorageDevice;
@@ -471,16 +481,11 @@ extern const pectin::OSMetaClass kpi_gMetaClass_IOBootFramebuffer;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOMobileFramebuffer;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOMobileFramebufferLegacy;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOEthernetInterface;
-extern const pectin::OSMetaClass kpi_gMetaClass_IOHIDDevice;
 extern const pectin::OSMetaClass kpi_gMetaClass_IORTC;
 
-/* IORegistry plane helpers & USB/ARM IO metaClasses (System Profiler SPUSBDataType) */
-pectin::IOService *kpi_IORegistryEntry_getRegistryRoot(void);
+/* Registry planes and USB camera interfaces */
 const pectin::IORegistryPlane *kpi_IORegistryEntry_getPlane(const char *name);
-const pectin::IORegistryPlane *kpi_IORegistryEntry_makePlane(const char *name);
 bool kpi_IORegistryEntry_attachToParent(void *self, void *parent, const pectin::IORegistryPlane *plane);
-void kpi_IORegistryEntry_detachFromParent(void *self, void *parent, const pectin::IORegistryPlane *plane);
-extern const pectin::OSMetaClass kpi_gMetaClass_AppleARMIODevice;
 extern const pectin::OSMetaClass kpi_gMetaClass_AppleUSBHostController;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOUSBHostDevice;
 extern const pectin::OSMetaClass kpi_gMetaClass_AppleSDXC;

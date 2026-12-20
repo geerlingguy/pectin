@@ -58,6 +58,53 @@ static void display_scaling() {
     }
 }
 
+static void cursor_scaling() {
+    using namespace pectin::display::cursor;
+    using namespace pectin::display::hvs;
+    static_assert(banks * bank_bytes == 192 * 1024);
+    // Replay the 26B131 cursor rectangles, including the letterboxed mode.
+    for (unsigned n : {64, 85, 128, 192, 230, 256, 512}) {
+        for (unsigned skip = 0; skip < n; ++skip) {
+            const auto part = span(128, n, skip, n - skip);
+            assert(part.offset + part.axis.input <= 128 && part.axis.output == n - skip);
+            if (n == 128 || n == 64) {
+                assert(part.offset == skip * (128 / n));
+                continue;
+            }
+            // The first visible output keeps the same sampling coordinate
+            // as it had before clipping, to within one 1/64 phase step.
+            const int phase = int(part.axis.phase ^ 64) - 64;
+            const int start = int(part.offset * 65536) + phase * 1024;
+            const auto full = span(128, n, 0, n);
+            const int expected = (int(full.axis.phase ^ 64) - 64) * 1024 +
+                                 int(skip * full.axis.increment);
+            assert(start <= expected && expected - start < 1024);
+        }
+    }
+
+    Snapshot image{nullptr, {25, 30, 192, 192}, 128, 128};
+    for (unsigned port : {0, 1}) for (unsigned control : {0x490cc007u, 0x4900c007u}) {
+        const pectin::display::cursor::Plane plane(image, 1920, 1080, 0x12abc00000ull, control, port, 0x690);
+        assert(plane.size == 18 && plane.words[0] == 0x52004007u);
+        assert(plane.words[1] == (30u << 16 | 25) && plane.words[2] == 0x2000fff0u);
+        assert(plane.words[3] == 0x00bf00bfu && plane.words[4] == 0x007f007fu);
+        assert(plane.words[5] == context && (plane.words[6] & 255) == 0x12);
+        assert(plane.words[7] == 0xabc00000 && plane.words[8] == 512);
+        assert(plane.words[9] == port * port_lines + desktop_lines);
+        assert(plane.words[10] == 0x40aaaa75 && plane.words[11] == plane.words[10]);
+        assert(plane.words[12] == context && plane.words[17] == end);
+        for (unsigned i = 13; i < 17; ++i) assert(plane.words[i] == 0x690);
+    }
+    image.rect = {-3, -7, 192, 192};
+    const pectin::display::cursor::Plane clipped(image, 1920, 1080, 0, 0x490cc007, 0, 0x690);
+    assert(clipped.words[1] == 0 && clipped.words[3] == (184u << 16 | 188));
+    assert(clipped.words[7] == 4 * 512 + 4);
+    image.rect = {1919, 1079, 256, 64};
+    const pectin::display::cursor::Plane mixed(image, 1920, 1080, 0, 0x490cc007, 0, 0x690);
+    assert(mixed.size == mixed.limit && mixed.words[3] == 0);
+    assert(mixed.words[11] == 0x02000000 && mixed.words[12] == 32767);
+}
+
 static void cursor_plane() {
     using namespace pectin::display::cursor;
     uint32_t record[0x6e0 / 4]{};
@@ -86,7 +133,7 @@ static void cursor_plane() {
     assert(cache.refresh(frame, src) == Snapshot::unchanged);
     auto move = frame;
     move.destination.x += 8;
-    assert(cache.refresh(move, src) == Snapshot::position);
+    assert(cache.refresh(move, src) == Snapshot::geometry);
     cache.upload(pixels);
     assert(!pixels[0] && !pixels[1] && pixels[2] == 0x80665544 && pixels[16+3] == 6);
     raw[3] = 7; // same surface, new frame
@@ -98,14 +145,17 @@ static void cursor_plane() {
     src.bytes = sizeof(raw);
     src.pitch = 16;
     assert(!frame.accepts(src, bgra));
-    Placement pos{};
-    assert(place(frame.destination, 10, 8, pos));
-    assert(pos.offset == 8 && pos.position == (7u << 16) && pos.size == 1);
-    assert(place({9, -1, 128, 128}, 10, 8, pos));
-    assert(pos.offset == 512 && pos.pitch == 512 && pos.position == 9 && pos.size == (7u << 16));
-    assert(!place({INT32_MIN, 0, 128, 128}, 10, 8, pos));
-    assert(!place({0, INT32_MAX, 128, 128}, 10, 8, pos));
-    assert(!place({}, 10, 8, pos));
+    const auto place = [](Rect r) {
+        return Plane({nullptr, r, r.width, r.height}, 10, 8, 0, 0x490cc007, 0, 0x690);
+    };
+    const auto pos = place(frame.destination);
+    assert(pos.size == 9 && pos.words[0] == 0x4900c007);
+    assert(pos.words[6] == 8 && pos.words[1] == (7u << 16) && pos.words[3] == 1);
+    const auto edge = place({9, -1, 128, 128});
+    assert(edge.words[6] == 512 && edge.words[7] == 512 && edge.words[1] == 9 && edge.words[3] == (7u << 16));
+    assert(!place({INT32_MIN, 0, 128, 128}).size);
+    assert(!place({0, INT32_MAX, 128, 128}).size);
+    assert(!place({}).size);
     for (int n : {64, 65, 128}) {
         Update size{37, {0, 0, n, n}, {0, 0, n, n}};
         Image all{reinterpret_cast<uint8_t *>(pixels), 128, 128, 512, source_bytes};
@@ -119,22 +169,23 @@ static void cursor_plane() {
     }
     // Same 128px surface on a 1080p output with multiple logical modes.
     uint32_t pattern[128 * 128]{};
-    for (unsigned i = 0; i < 128 * 128; ++i) pattern[i] = 0xff000000u | i;
+    for (unsigned y = 0; y < 128; ++y) for (unsigned x = 0; x < 128; ++x)
+        pattern[y * 128 + x] = 0xff000000u | (2 * y << 8) | (2 * x);
     Image full{reinterpret_cast<uint8_t *>(pattern), 128, 128, 512, sizeof(pattern)};
     Update oversized{37, {0, 0, 129, 128}, {0, 0, 128, 128}};
     Image large{reinterpret_cast<uint8_t *>(pixels), 129, 128, 576, bank_bytes};
     assert(!oversized.accepts(large, bgra));
+    bool first = true;
     for (int n : {128, 192, 230, 256, 512, 64, 128}) {
         Update size{37, {0, 0, 128, 128}, {-3, -7, n, n}};
         assert(size.accepts(full, bgra));
-        assert(cache.refresh(size, full) == Snapshot::bitmap);
-        cache.upload(pixels);
-        assert(place(size.destination, 1920, 1080, pos));
-        assert(pos.pitch == uint32_t((n*4+63)&~63) && pos.offset == 7*pos.pitch+12);
-        for (int y = 0; y < n; ++y) for (int x = 0; x < n; ++x)
-            assert(pixels[y * pos.pitch/4 + x] == pattern[(128*y/n)*128 + 128*x/n]);
+        const auto change = cache.refresh(size, full);
+        assert(change == (first ? Snapshot::bitmap : Snapshot::geometry));
+        if (first) cache.upload(pixels);
+        first = false;
+        for (unsigned i = 0; i < 128 * 128; ++i) assert(pixels[i] == pattern[i]);
         size.destination.x = 50;
-        assert(cache.refresh(size, full) == Snapshot::position);
+        assert(cache.refresh(size, full) == Snapshot::geometry);
         assert(cache.refresh(size, full) == Snapshot::unchanged);
         size.destination.width = 513;
         assert(!size.accepts(full, bgra));
@@ -148,7 +199,7 @@ static void cursor_plane() {
         unsigned i = storage.available(0, 1);
         assert(i < banks && i != a && i != b);
     }
-    puts("PASS native cursor swaps, display scaling, alpha, image reuse, storage bounds and clipping");
+    puts("PASS native cursor swaps, HVS scaling, alpha, image reuse, storage bounds and clipping");
 }
 
 static void compositing() {
@@ -320,6 +371,7 @@ static void observations() {
 
 int main() {
     display_scaling();
+    cursor_scaling();
     cursor_plane();
     swap_timing();
     software_frame();

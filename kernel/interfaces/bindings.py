@@ -192,13 +192,26 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_bpfattach", "_bpfattach"),
     ("kpi_bpf_tap_in", "_bpf_tap_in"),
     ("kpi_bpf_tap_out", "_bpf_tap_out"),
-    # IOHIDDevice & OSString/OSNumber KPIs (RP1 USB 3.0 xHCI HID keyboard/mouse)
+    # Adapted from Cam396's gen_vma2_kpi.py (MIT). See docs/apple-usb.md.
+    ("kpi_IODMACommand_OutputHost64", "__ZN12IODMACommand12OutputHost64EPS_NS_9Segment64EPvj"),
+    ("kpi_IODMACommand_prepare", "__ZN12IODMACommand7prepareEyybb"),
+    ("kpi_IODMACommand_complete", "__ZN12IODMACommand8completeEbb"),
+    ("kpi_IOMemoryDescriptor_getPhysicalAddress", "__ZN18IOMemoryDescriptor18getPhysicalAddressEv"),
+    ("kpi_AppleUSBHostDMABufferMemoryDescriptor_inTaskWithOptions",
+     "__ZN37AppleUSBHostDMABufferMemoryDescriptor17inTaskWithOptionsEP4taskjmmjP8IOMapper"),
+    ("kpi_AppleUSBXHCIPCI_start", "__ZN15AppleUSBXHCIPCI5startEP9IOService"),
+    ("kpi_AppleUSBHostDMABufferMemoryDescriptor_getPhysicalSegment",
+     "__ZN37AppleUSBHostDMABufferMemoryDescriptor18getPhysicalSegmentEyPyj"),
+    ("kpi_AppleVirtualPlatformPCIEInterruptResolver_setDeviceInterrupts",
+     "__ZN41AppleVirtualPlatformPCIEInterruptResolver19setDeviceInterruptsEP9IOServicePjj"),
+    ("kpi_IOSetProcessorCacheMode", "_IOSetProcessorCacheMode"),
+    ("kpi_ml_static_ptovirt", "_ml_static_ptovirt"),
+    ("kpi_IOMemoryDescriptor_performOperation", "__ZN18IOMemoryDescriptor16performOperationEjyy"),
+    ("kpi_kernel_task", "_kernel_task"),
+
+    # OSString and OSNumber
     ("kpi_OSString_withCString", "__ZN8OSString11withCStringEPKc"),
     ("kpi_OSNumber_withNumber", "__ZN8OSNumber10withNumberEyj"),
-    ("kpi_IOHIDDevice_ctor", "__ZN11IOHIDDeviceC2EPK11OSMetaClass"),
-    ("kpi_IOHIDDevice_init", "__ZN11IOHIDDevice4initEP12OSDictionary"),
-    ("kpi_IOHIDDevice_start", "__ZN11IOHIDDevice5startEP9IOService"),
-    ("kpi_IOHIDDevice_handleReport", "__ZN11IOHIDDevice12handleReportEP18IOMemoryDescriptor15IOHIDReportTypej"),
     # Kernel base vtables & gMetaClass singletons
     ("kpi_vtable_OSMetaClass", "__ZTV11OSMetaClass"),
     ("kpi_vtable_IOService", "__ZTV9IOService"),
@@ -209,7 +222,6 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_vtable_IOMobileFramebuffer", "__ZTV19IOMobileFramebuffer"),
     ("kpi_vtable_IOMobileFramebufferLegacy", "__ZTV25IOMobileFramebufferLegacy"),
     ("kpi_vtable_IOEthernetInterface", "__ZTV19IOEthernetInterface"),
-    ("kpi_vtable_IOHIDDevice", "__ZTV11IOHIDDevice"),
     ("kpi_gMetaClass_IOService", "__ZN9IOService10gMetaClassE"),
     ("kpi_gMetaClass_IOBlockStorageDevice", "__ZN20IOBlockStorageDevice10gMetaClassE"),
     ("kpi_gMetaClass_IOUserClient", "__ZN12IOUserClient10gMetaClassE"),
@@ -219,14 +231,9 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_gMetaClass_IOMobileFramebuffer", "__ZN19IOMobileFramebuffer10gMetaClassE"),
     ("kpi_gMetaClass_IOMobileFramebufferLegacy", "__ZN25IOMobileFramebufferLegacy10gMetaClassE"),
     ("kpi_gMetaClass_IOEthernetInterface", "__ZN19IOEthernetInterface10gMetaClassE"),
-    ("kpi_gMetaClass_IOHIDDevice", "__ZN11IOHIDDevice10gMetaClassE"),
-    # IORegistry plane helpers & USB/ARM IO metaClasses (System Profiler SPUSBDataType)
-    ("kpi_IORegistryEntry_getRegistryRoot", "__ZN15IORegistryEntry15getRegistryRootEv"),
+    # Registry planes and USB camera interfaces
     ("kpi_IORegistryEntry_getPlane", "__ZN15IORegistryEntry8getPlaneEPKc"),
-    ("kpi_IORegistryEntry_makePlane", "__ZN15IORegistryEntry9makePlaneEPKc"),
     ("kpi_IORegistryEntry_attachToParent", "__ZN15IORegistryEntry14attachToParentEPS_PK15IORegistryPlane"),
-    ("kpi_IORegistryEntry_detachFromParent", "__ZN15IORegistryEntry16detachFromParentEPS_PK15IORegistryPlane"),
-    ("kpi_gMetaClass_AppleARMIODevice", "__ZN16AppleARMIODevice10gMetaClassE"),
     ("kpi_gMetaClass_AppleUSBHostController", "__ZN22AppleUSBHostController10gMetaClassE"),
     ("kpi_gMetaClass_IOUSBHostDevice", "__ZN15IOUSBHostDevice10gMetaClassE"),
     # AppleSDXC / AppleSDXCSlot metaClasses (System Information -> Hardware -> Card Reader)

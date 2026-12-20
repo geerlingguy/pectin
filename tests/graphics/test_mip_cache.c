@@ -287,6 +287,34 @@ static void separated_triangles(void)
    puts("PASS disjoint triangle coverage and conservative render lists");
 }
 
+static void astc_mips(void)
+{
+   const struct mfcs_texture t = { .handle = src->handle, .va = src->offset,
+      .width = 129, .height = 65, .pitch = 320, .pixel_format = 194, .levels = 4,
+      .level_offset = { 0, 2880, 3392, 3520 }, .level_pitch = { 320, 128, 64, 64 } };
+   CHECK(tex_byte_span(&t) == 3584);
+   const struct fmt_desc *desc = fmt_lookup(t.pixel_format);
+   enum mf_format sampled;
+   bool wide;
+   uint8_t swizzle[4];
+   CHECK(desc && tmu_format(desc, &sampled, swizzle, &wide));
+   CHECK(!wide && sampled == MF_FORMAT_ASTC_8X8_SRGB && mf_format_cpp(sampled) == 16);
+   struct mfrp_pass *pass = calloc(1, sizeof(*pass));
+   char err[128];
+   CHECK(pass);
+   const struct mf_surface *surface = rp_shadow(pass, &t, sampled, err, sizeof(err));
+   CHECK(surface && surface->width == 129 && surface->height == 65);
+   unsigned start = gpu.tfu_count;
+   CHECK(rp_copy_shadows(pass, err, sizeof(err)) && gpu.tfu_count == start + 4);
+   const unsigned blocks[] = { (9 << 16) | 17, (4 << 16) | 8, (2 << 16) | 4, (1 << 16) | 2 };
+   for (unsigned l = 0; l < t.levels; ++l) {
+      const struct mf_submit_tfu *copy = &gpu.tfu[start + l];
+      CHECK(copy->iia == t.va + t.level_offset[l] && copy->ios == blocks[l]);
+      CHECK(copy->iis == t.level_pitch[l] / 16);
+   }
+   rp_pass_free_locked(pass);
+}
+
 int main(void)
 {
    mf_offline_init(&gpu);
@@ -311,6 +339,7 @@ int main(void)
    desktop();
    src = mf_bo_create(&g_dev, 16384, "mip_test");
    CHECK(src);
+   astc_mips();
    chain = (struct mfcs_texture){ .handle = src->handle, .va = src->offset,
       .width = 64, .height = 32, .pitch = 256, .pixel_format = 70, .gen = 1, .levels = 3,
       .level_offset = { 0, 8192, 10240 }, .level_pitch = { 256, 128, 64 } };

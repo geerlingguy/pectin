@@ -3,7 +3,7 @@
 set -eu
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 umask 022
-[ "$(id -u)" = 0 ] && [ "$#" = 8 ] || exit 1
+[ "$(id -u)" = 0 ] && [ "$#" = 10 ] || exit 1
 notice() { echo "$*…"; }
 
 base=$(mktemp -d /private/tmp/pectin-volumes.XXXXXX)
@@ -11,6 +11,7 @@ system=$base/System
 data=$base/Data
 preboot=$base/Preboot
 libraries=$base/Libraries
+apps=$base/Apps
 mounted=""
 cleanup() {
     status=$?
@@ -18,12 +19,12 @@ cleanup() {
     for target in $mounted; do
         umount "$target" || status=1
     done
-    rmdir "$system" "$data" "$preboot" "$libraries" "$base" || status=1
+    rmdir "$system" "$data" "$preboot" "$libraries" "$apps" "$base" || status=1
     if [ "$status" != 0 ]; then echo "Could not finish the temporary macOS image. The destination drive is unchanged." >&2; fi
     exit "$status"
 }
 trap cleanup EXIT
-mkdir "$system" "$data" "$preboot" "$libraries"
+mkdir "$system" "$data" "$preboot" "$libraries" "$apps"
 
 mount_image() {
     device=$1
@@ -49,6 +50,7 @@ mount_image "$1" "$2" "$system" rdonly
 mount_image "$3" "$4" "$data" rw
 mount_image "$5" "$6" "$preboot" rw
 mount_image "$7" "$8" "$libraries" rdonly
+mount_image "$9" "${10}" "$apps" rdonly
 [ ! -e "$data/private" ] && [ ! -e "$preboot/Cryptexes" ] || exit 1
 
 notice "Installing macOS Data and Metal"
@@ -60,10 +62,17 @@ chown -R 0:0 "$bundle"
 chmod -R u+rwX,go+rX,go-w "$bundle"
 codesign --verify --strict --all-architectures "$bundle"
 
-notice "Installing system libraries in Preboot"
-mkdir -p "$preboot/Cryptexes/OS"
+notice "Installing system libraries and apps in Preboot"
+mkdir -p "$preboot/Cryptexes/OS" "$preboot/Cryptexes/App"
 ditto "$libraries" "$preboot/Cryptexes/OS"
+ditto "$apps" "$preboot/Cryptexes/App"
 [ -s "$preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e" ]
+# Safari's links cross three volumes mounted outside their runtime paths.
+[ "$(readlink "$data/Applications/Safari.app")" = "../System/Cryptexes/App/System/Applications/Safari.app" ]
+[ "$(readlink "$system/System/Cryptexes/App")" = "../../System/Volumes/Preboot/Cryptexes/App" ]
+safari=$preboot/Cryptexes/App/System/Applications/Safari.app
+[ -x "$safari/Contents/MacOS/Safari" ]
+codesign --verify --strict --all-architectures "$safari"
 
 # The avatar picker can crash SecurityAgent, including after automatic login.
 notice "Configuring name and password sign-in"

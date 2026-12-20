@@ -951,6 +951,7 @@ tmu_format(const struct fmt_desc *f, enum mf_format *mf, uint8_t sw[4], bool *is
    const uint8_t *s = rgba;
    *is32 = false;
    switch (f->id) {
+   case F_ASTC_8X8: *mf = f->srgb ? MF_FORMAT_ASTC_8X8_SRGB : MF_FORMAT_ASTC_8X8; break;
    case F_RGBA8:    *mf = f->srgb ? MF_FORMAT_RGBA8_SRGB : MF_FORMAT_RGBA8_UNORM; break;
    case F_BGRA8:    *mf = f->srgb ? MF_FORMAT_BGRA8_SRGB : MF_FORMAT_BGRA8_UNORM; break;
    case F_R8:       if (f->srgb) return 0; *mf = MF_FORMAT_R8_UNORM; s = r; break;
@@ -1259,6 +1260,10 @@ lower_instr(nir_builder *b, nir_instr *instr, void *data)
          res = nir_imm_zero(b, t->def.num_components, t->def.bit_size);
       } else if (!f) {
          snprintf(lc->err, lc->err_size, "texture %u: no texture bound or unsupported pixel format", slot);
+         lc->failed = true;
+         return false;
+      } else if (f->id == F_ASTC_8X8) {
+         snprintf(lc->err, lc->err_size, "texture %u: ASTC requires a native 2D TMU read or sample", slot);
          lc->failed = true;
          return false;
       } else if (fmt_is_int(f) ? (t->dest_type != nir_type_uint32 && t->dest_type != nir_type_int32) || t->is_shadow

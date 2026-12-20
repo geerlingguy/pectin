@@ -1,6 +1,6 @@
 # The Raspberry Pi 5 header on macOS
 
-Use the 40-pin header for GPIO, UART, I²C and SPI. The [Pi 5 USB profile](../config/pi5-usb.txt) enables UART0, I²C1 and SPI0. The separate debug connector carries the console.
+Use the 40-pin header for GPIO, UART, I²C and SPI. The [shared configuration](../config/config.txt) enables UART0, I²C1 and SPI0 on the standard Pi 5. For startup logs, see [UART debugging](uart.md).
 
 **GPIO uses 3.3 V logic.** Power down before changing wiring. Match physical positions against the [Raspberry Pi pinout](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html#gpio). Software uses GPIO numbers.
 
@@ -37,22 +37,11 @@ dtparam=spi=on
 
 A controller entry confirms availability of the bus. A `PectinRP1Peripheral` entry describes a device declared by the firmware. Neither establishes that a peripheral is connected or responding. Device-specific protocols still need a client or driver.
 
-## Serial
+## UART0 for apps
 
-Open `/dev/cu.uart0` in a macOS serial application for an outgoing connection. The corresponding terminal device is `/dev/tty.uart0`. Use matching settings at both ends. The tested settings are 115200 baud, 8 data bits, no parity and 1 stop bit.
+Open `/dev/cu.uart0` in your serial app for outgoing connections. The corresponding terminal device is `/dev/tty.uart0`. Match the settings on both ends. We tested 115200 baud, 8 data bits, no parity and 1 stop bit.
 
-The Pi 5, Pi 500/500+ and Compute Module 5 profiles use the dedicated **UART10** debug console at 115200 baud, 8N1. The Pi 5 has a three-pin debug connector. On other boards, check whether the connector is fitted and accessible. The CM5 also exposes the signals on [test points](https://datasheets.raspberrypi.com/cm5/cm5-datasheet.pdf). GPIO14 and GPIO15 carry a separate UART0.
-
-To move diagnostics to the 40-pin header, add the following lines to the appropriate section of `config.txt`. This example applies to the Pi 500 and 500+ only.
-
-```ini
-[pi500]
-enable_rp1_uart=1
-dtparam=uart0_console=on
-[all]
-```
-
-The [firmware setting](https://www.raspberrypi.com/documentation/computers/config_txt.html#enable_rp1_uart) initializes UART0. The device tree parameter selects it as the console. With this choice, pectin reserves GPIO14/15 and omits the UART0 serial port from macOS. Enabling the port alone with `dtparam=uart0=on` leaves the console on UART10.
+If you [route debug output to GPIO14/15](uart.md#use-the-40-pin-header), the console reserves both pins. To use UART0 for apps again, comment out `enable_rp1_uart=1` and `dtparam=uart0_console=on`, enable `dtparam=uart0=on` in your board’s section and restart after unmounting BOOT.
 
 ## GPIO, I²C and SPI
 

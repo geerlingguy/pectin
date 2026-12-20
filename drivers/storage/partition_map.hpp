@@ -64,35 +64,4 @@ Partitions prefix(const uint8_t *data, unsigned sectors, Match root) noexcept {
     return result;
 }
 
-// USB shares a transport buffer with the command layer. Consume each batch
-// before the next read, keeping the previous 32-block, 128-entry scan budget.
-template<class Fetch, class Match>
-Partitions probe(uint64_t blocks, uint32_t sector, uint32_t batch, Fetch fetch, Match root) noexcept {
-    Partitions result{};
-    if (blocks < 3 || sector < 512 || !batch) return result;
-    const auto *header = fetch(1, 1);
-    if (!header) return result;
-    const auto size = read<uint32_t>(header + 12);
-    if (size < 92 || size > sector || read<uint64_t>(header + 24) != 1) return result;
-    const auto table = Table::parse(header);
-    if (!table.count || table.start >= blocks || sector % table.width) return result;
-    const unsigned perBlock = sector / table.width;
-    unsigned left = table.count < 128 ? table.count : 128;
-    unsigned budget = blocks - table.start < 32 ? unsigned(blocks - table.start) : 32;
-    uint64_t lba = table.start;
-    while (budget && left && !result.hasRoot) {
-        const unsigned needed = 1 + (left - 1) / perBlock;
-        unsigned n = needed < budget ? needed : budget;
-        if (n > batch) n = batch;
-        const auto *entries = fetch(lba, n);
-        if (!entries) break;
-        const unsigned valid = left < n * perBlock ? left : n * perBlock;
-        result.inspect(entries, valid, table.width, root);
-        left -= valid;
-        budget -= n;
-        lba += n;
-    }
-    return result;
-}
-
 } // namespace pectin::storage::gpt

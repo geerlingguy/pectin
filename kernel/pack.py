@@ -9,6 +9,7 @@ if os.environ.get("PECTIN_PROBES_DIR"): sys.path.insert(0, os.environ["PECTIN_PR
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from image import BootArguments, ImageLayout, align64
 from appledt import DeviceTree, Property
+from usb_bridge import add_usb_bridge
 from nvram import NVRAMBootSpec, empty_bank
 
 SRC = Path(__file__).resolve().parent / "shim"
@@ -94,25 +95,16 @@ def main():
     ap.add_argument("--trustcaches", default="", help="Comma-separated list of raw/IM4P TrustCache files to combine into a multi-module External TrustCache")
     ap.add_argument("--extra-bins", default="", help="Comma-separated list of ad-hoc signed Mach-O binaries whose CDHashes are injected into TrustCache v2 Module 0")
     ap.add_argument("--extra-cdhashes", default="", help="Comma-separated list of raw 40-hex-char SHA-256 CDHashes to inject into TrustCache v2 Module 0")
-    ap.add_argument("--root-dev", default="", help="Optional BSD root device, e.g. disk0s3")
     ap.add_argument("--extra-args", default="pectin_pi5=1", help="Extra XNU boot-args (default: pectin_pi5=1)")
     ap.add_argument("--sip-config", default="", help="SIP (csr) flags for /chosen/asmb lp-sip0, e.g. 0x6f = csrutil disable; empty = SIP fully on")
     ap.add_argument("--product-name", default="Raspberry Pi 5", help="Board name before hardware discovery. Empty keeps the supplied name.")
     ap.add_argument("--soc-name", default="Broadcom BCM2712", help="Chip name shown in About This Mac / System Information (/product product-soc-name -> machdep.cpu.brand_string); empty = omit")
     ap.add_argument("--splash", type=str, default=str(SRC.parents[1] / "platform/bcm2712/pectin.rle"), help="Path to Stage-1 RLE boot splash logo (empty to disable)")
     ap.add_argument("--pi5-identity", action=argparse.BooleanOptionalAction, default=True, help="Query Pi 5 OTP board serial/rev via VideoCore Mailbox in Stage-1 and patch unique serial-number, mlb-serial-number, unique-chip-id, die-id, chip-id, and board-id into DeviceTree in RAM")
-    ap.add_argument("--verbose-uart", action=argparse.BooleanOptionalAction,
-                    default=os.environ.get("PECTIN_VERBOSE_UART", "0") == "1",
-                    help="Developer build: kernel console on the UART (serial=3) and the EL2/kext diagnostic "
-                         "prints compiled in (-DPECTIN_VERBOSE_UART=1). Default: quiet (no serial=3; the "
-                         "UART keeps the Stage-1/EL2 boot banner and EL2 error reports). "
-                         "Set PECTIN_VERBOSE_UART=1 when compiling the drivers for this option.")
     ap.add_argument("--boot-uuid", default="",
                     help="Opt-in: /chosen boot-uuid (what iBoot sets on a real Mac) = APFS volume group UUID "
                          "of the boot volume; XNU serves it as kern.bootuuid. Empty = not set.")
     args = ap.parse_args()
-    if (os.environ.get("PECTIN_VERBOSE_UART", "0") == "1") != args.verbose_uart:
-        print("[pectin:pack] WARNING: --verbose-uart does not match PECTIN_VERBOSE_UART used for the kext build")
     if args.boot_uuid:
         import uuid as _uuid
         try:
@@ -168,7 +160,7 @@ def main():
     ld_script = el2_src / "resident.ld"
     subprocess.run([
         "aarch64-elf-gcc", "-ffreestanding", "-nostdlib", "-Os", "-Wall", "-Wextra", "-Werror", "-mcpu=cortex-a76",
-        "-DTARGET_PI5", f"-DPECTIN_VERBOSE_UART={1 if args.verbose_uart else 0}", "-Wl,-T," + str(ld_script),
+        "-DTARGET_PI5", "-Wl,-T," + str(ld_script),
         f"-Wl,--defsym=resident_base={EL2_PA},--defsym=resident_bytes={EL2_BYTES}",
         str(el2_src / "cpu.S"), str(el2_src / "el2.c"),
         "-o", str(WORK / "vma2_el2_pi5.elf")
@@ -178,8 +170,7 @@ def main():
         str(WORK / "vma2_el2_pi5.elf"), str(WORK / "vma2_el2_pi5.bin")
     ], check=True)
     el2_blob = (WORK / "vma2_el2_pi5.bin").read_bytes()
-    print(f"[pectin:pack] Built vma2_el2_pi5.bin: {len(el2_blob)} bytes "
-          f"({'verbose' if args.verbose_uart else 'quiet'} UART)")
+    print(f"[pectin:pack] Built vma2_el2_pi5.bin: {len(el2_blob)} bytes")
 
     # 2. Patch Apple DeviceTree.vma2macosap.bin for REAL Raspberry Pi 5 (BCM2712)
     dt = DeviceTree(DT_IN.read_bytes())
@@ -397,6 +388,12 @@ def main():
     for device in ("pcie", "aes", "avp-ctrr", "avp-rtc", "avp-sealed-registers",
                    "gfx", "pl061-buttons", "pvpanic"):
         dt.detach(f"{bus}/{device}")
+    frame = int((WORK / "objects/apple_usb_frame").read_text(), 0)
+    frame_pa = frame - VIRT_BASE + PHYS_BASE
+    offset = frame_pa - KC_PA
+    if offset < 0 or kc_blob[offset:offset + 4096] != struct.pack("<3I", 0, 0, 0x83e80008).ljust(4096, b"\0"):
+        raise ValueError("Missing linked Apple USB MSI frame")
+    add_usb_bridge(dt, frame_pa)
     # /product/util is the Apple Virtual Platform util-storage region map. Only
     # AppleVirtIOUtilStorageDevice consumes it (it matches a VirtIO device the Pi does not have:
     # 0 instances), but AppleNVMe.framework's AppleNVMeDeviceSupportsPanicLogAccess() returns 1
@@ -887,16 +884,12 @@ msg_id_active: .ascii "[pectin:boot] factory serial published"
 .balign 4
 """
 
-    # serial=3 routes the whole kernel console (every printf/IOLog line) to the 115200 baud UART,
-    # synchronously: about 216 KB per boot, 8 s of it in the first 15 s. Developer builds only.
-    parts = ["debug=0x14e"] + (["serial=3"] if args.verbose_uart else []) + \
-            ["-v", "-noprogressonce", "keepsyms=1", "-vm_compressor_wk_sw"]
+    # Stage 1 adds serial=3 only when requested in the firmware bootargs.
+    parts = ["debug=0x14e", "-v", "-noprogressonce", "keepsyms=1", "-vm_compressor_wk_sw"]
     if args.cpus != 4:
         parts.append(f"cpus={args.cpus}")
     if args.extra_args:
         parts.append(args.extra_args.strip())
-    if args.root_dev:
-        parts.append(f"rd={args.root_dev}")
     cmdline = " ".join(parts).encode()
     print(f"[pectin:pack] boot-args: {cmdline.decode()}")
     arguments = BootArguments(
@@ -933,6 +926,7 @@ real_start:
     mov     sp, x1
     ldr     x1, ={hex(EL2_PA)}
     bl      boot_console
+    mov     x25, x1                   /* preserve verbosity across firmware queries */
     mov     x17, x19
     mov     x20, xzr
     cmp     w0, #2
@@ -1014,15 +1008,23 @@ mbox_cp:
     ldr     w1, [x21, #20]            /* actual physical width */
     ldr     w2, [x21, #24]            /* actual physical height */
     cbz     w26, fb_alloc_retry
-    cbz     w27, fb_alloc_retry
     cbz     w1, fb_alloc_retry
     cbz     w2, fb_alloc_retry
-    uxtw    x26, w26
-    uxtw    x27, w27
+    /* The 500+ can report depth 32 with a 16-bit pitch. */
+    ldr     w3, [x21, #80]           /* depth */
+    cmp     w3, #32
+    b.ne    fb_alloc_retry
+    tst     w27, #3
+    b.ne    fb_alloc_retry
+    cmp     x27, x1, lsl #2
+    b.lo    fb_alloc_retry
+    umull   x0, w2, w27
+    ldr     w3, [x21, #116]          /* allocated bytes */
+    cmp     x0, x3
+    b.hi    fb_alloc_retry
     uxtw    x22, w1
     uxtw    x23, w2
     /* Ensure FB does not collide with EL2 stub @ 0x40080000 */
-    mul     x0, x23, x27
     add     x0, x26, x0
     ldr     x1, =0x40000000
     cmp     x0, x1
@@ -1128,6 +1130,17 @@ console_recorded:
 {fdt_patch_asm}
 {tb_patch_asm}
 {layout.transfer("arguments", BA_PA, RD_PA)}
+    /* Leave the command terminated unless this UART can transmit.
+     * Byte stores work before the MMU even at an unaligned command end. */
+    cbz     x20, serial_done
+    cbz     x25, serial_done
+    ldr     x9, ={hex(BA_PA + arguments.serial_slot())}
+    adr     x10, serial_suffix
+serial_copy:
+    ldrb    w11, [x10], #1
+    strb    w11, [x9], #1
+    cbnz    w11, serial_copy
+serial_done:
 {memsize_patch_asm}
     adr     x0, msg_copy_kc
     bl      puts
@@ -1305,6 +1318,8 @@ msg_dram_4g:  .asciz "[pectin:boot] Dynamic DRAM: 4 GB configured from OTP board
 msg_dram_8g:  .asciz "[pectin:boot] Dynamic DRAM: 8 GB configured from OTP board rev\\r\\n"
 msg_dram_16g: .asciz "[pectin:boot] Dynamic DRAM: 16 GB configured from OTP board rev\\r\\n"
 
+.balign 4
+serial_suffix: .asciz "{arguments.serial_suffix.decode()}"
 .balign 4
 splash_rle:
     .incbin "splash.bin"

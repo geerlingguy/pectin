@@ -36,15 +36,9 @@
 #define PECTIN_HVC_LATENCY_FAMILY  0x7777000aULL
 #define PECTIN_HVC_CLASS_COUNTS    0x7777000cULL
 
-/* boot-speed-2: UART verbosity is a build option. Every print below is a synchronous busy-wait
- * on the 115200 baud PL011 (about 87 us per character, 32-byte FIFO), executed from an EL2 trap
- * while the trapped CPU waits. Normal builds (PECTIN_VERBOSE_UART=0) keep only one-off boot
- * lines and real error reports; the developer build (pack --verbose-uart, which compiles with
- * -DPECTIN_VERBOSE_UART=1) keeps the heartbeat, the boot-time nIRQ self-test, the first-apply
- * GIC dump and the Tier-1 rewrite log. */
-#ifndef PECTIN_VERBOSE_UART
-#define PECTIN_VERBOSE_UART 0
-#endif
+/* UART writes are synchronous while the trapped CPU waits. Stage 1 only
+ * requests the full console for a working transmitter without quiet. */
+static uint32_t verbose_uart;
 
 static volatile uint64_t g_cpu_entry[MAX_CPUS];
 static volatile uint64_t g_cpu_ctx[MAX_CPUS];
@@ -420,7 +414,7 @@ static void el2_hb_fault_regs(const TrapFrame *tf) {
 
 #define HB_PERIOD_S 60ULL
 static void el2_heartbeat(uint64_t cpu, const TrapFrame *tf, uint32_t kind) {
-    if (!PECTIN_VERBOSE_UART || cpu != 0ULL) return;
+    if (!verbose_uart || cpu != 0ULL) return;
     uint64_t freq = read_cntfrq();
     if (freq == 0ULL) freq = 54000000ULL;
     const uint64_t now = read_cntpct();
@@ -491,42 +485,30 @@ static void el2_heartbeat(uint64_t cpu, const TrapFrame *tf, uint32_t kind) {
  * does not apply the priority mask, so "pending in HPPIR, nIRQ low" is what a masked interrupt
  * looks like. Called from the WFx trap on every CPU (GICD_IPRIORITYR0..7 are banked). The EL1
  * shim writes 0 again when AppleARMGICv2 starts, so this re-applies whenever the first word no
- * longer reads back what the last apply left. The first apply on a CPU waits for that CPU's
- * print slot and logs the state before and after. */
+ * longer reads back what the last apply left. Only the diagnostic waits for a print slot. */
 static void el2_gic_prio(uint64_t cpu, uint64_t now, uint64_t freq) {
     if (!g_prio_on) return;
     volatile uint32_t *gicd = (volatile uint32_t *)GICD_BASE;
     volatile uint32_t *gicc = (volatile uint32_t *)GICC_BASE;
-    const uint32_t first = PECTIN_VERBOSE_UART && !g_prio_dumped[cpu];
-    if (!first && g_prio_applies[cpu] != 0ULL && gicd[0x400 / 4] == g_prio_rb[cpu]) return;
-    if (first) {
+    if (g_prio_applies[cpu] == 0ULL || gicd[0x400 / 4] != g_prio_rb[cpu]) {
+        for (uint32_t i = 0; i < 8u; ++i) gicd[(0x400 / 4) + i] = GIC_PRIO_WORD;  /* SGIs, PPIs */
+        for (uint32_t i = 8; i < 80u; ++i) gicd[(0x400 / 4) + i] = GIC_PRIO_WORD; /* SPIs 32..319 */
+        gicc[0x004 / 4] = 0xf0u;
+        __asm__ volatile("dsb sy\nisb" ::: "memory");
+        if ((gicc[0x004 / 4] & 0xffu) < 0xf0u) {
+            gicc[0x004 / 4] = 0xffu;
+            __asm__ volatile("dsb sy\nisb" ::: "memory");
+        }
+        g_prio_rb[cpu] = gicd[0x400 / 4];
+        g_prio_applies[cpu]++;
+    }
+    if (verbose_uart && !g_prio_dumped[cpu]) {
         const uint64_t in_sec = now % freq;
         const uint64_t slot = freq / 4ULL;
         if ((in_sec / slot) != cpu || (in_sec % slot) > (freq / 8ULL)) return;
-        uart_puts("[EL2 GIC] c="); uart_dec(cpu);
-        uart_puts(" pre prio=");
-        for (uint32_t i = 0; i < 8u; ++i) { uart_hexs(gicd[(0x400 / 4) + i]); uart_putc(','); }
-        uart_puts(" spi="); uart_hexs(gicd[0x420 / 4]); uart_putc(','); uart_hexs(gicd[0x4a0 / 4]);
-        uart_puts(" pmr="); uart_hexs(gicc[0x004 / 4]);
-        uart_puts(" ctlr="); uart_hexs(gicc[0x000 / 4]);
-        uart_puts(" bpr="); uart_hexs(gicc[0x008 / 4]);
-        uart_puts(" dctlr="); uart_hexs(gicd[0x000 / 4]);
-        uart_puts(" grp="); uart_hexs(gicd[0x080 / 4]);
-        uart_puts(" en="); uart_hexs(gicd[0x100 / 4]);
-    }
-    for (uint32_t i = 0; i < 8u; ++i) gicd[(0x400 / 4) + i] = GIC_PRIO_WORD;  /* SGIs, PPIs */
-    for (uint32_t i = 8; i < 80u; ++i) gicd[(0x400 / 4) + i] = GIC_PRIO_WORD; /* SPIs 32..319 */
-    gicc[0x004 / 4] = 0xf0u;
-    __asm__ volatile("dsb sy\nisb" ::: "memory");
-    if ((gicc[0x004 / 4] & 0xffu) < 0xf0u) {
-        gicc[0x004 / 4] = 0xffu;
-        __asm__ volatile("dsb sy\nisb" ::: "memory");
-    }
-    g_prio_rb[cpu] = gicd[0x400 / 4];
-    g_prio_applies[cpu]++;
-    if (first) {
         g_prio_dumped[cpu] = 1u;
-        uart_puts(" post prio0="); uart_hexs(gicd[0x400 / 4]);
+        uart_puts("[EL2 GIC] c="); uart_dec(cpu);
+        uart_puts(" prio0="); uart_hexs(g_prio_rb[cpu]);
         uart_puts(" prio6="); uart_hexs(gicd[0x418 / 4]);
         uart_puts(" spi="); uart_hexs(gicd[0x420 / 4]);
         uart_puts(" pmr="); uart_hexs(gicc[0x004 / 4]);
@@ -1502,7 +1484,7 @@ static uint32_t el2_handle_sync_body(TrapFrame *tf, uint64_t esr) {
             uart_puts(" a1="); uart_hex(tf->x[3]); uart_puts("\n");
             tf->x[0] = 0ULL;
         } else if (fid == PECTIN_HVC_EL0_TIER1) {
-            if (PECTIN_VERBOSE_UART && report(Translation)) {
+            if (verbose_uart && report(Translation)) {
                 uart_puts("[EL1-(e) TIER1] pc="); uart_hex(tf->x[1]);
                 uart_puts(" insn="); uart_hex(tf->x[2]);
                 uart_puts(" page_rewrites="); uart_hex(tf->x[3]); uart_puts("\n");
@@ -1601,6 +1583,7 @@ void el2_secondary_main(uint64_t cpu_id) {
 void el2_main(uintptr_t port) {
 #ifdef TARGET_PI5
     if (port == UART_BASE || port == UART10_BASE) console_base = port;
+    verbose_uart = console_base && el2_cmdline_has(" serial=3");
 #else
     (void)port;
 #endif
@@ -1619,8 +1602,7 @@ void el2_main(uintptr_t port) {
     /* .bss is zeroed by _start, so the fix3 counters and tables start at 0. */
     g_kick_on = el2_cmdline_has("pi5_kick=0") ? 0u : 1u;
     g_prio_on = el2_cmdline_has("pi5_prio=0") ? 0u : 1u;
-    g_nirq_test = PECTIN_VERBOSE_UART ? (el2_cmdline_has("pi5_nirqtest=0") ? 0u : 1u)
-                                     : (el2_cmdline_has("pi5_nirqtest=1") ? 1u : 0u);
+    g_nirq_test = el2_cmdline_has("pi5_nirqtest=1");
     g_wd_on = (g_kick_on && el2_cmdline_has("pi5_wd=1")) ? 1u : 0u;
     g_sgitrap_on = (g_kick_on && !el2_cmdline_has("pi5_sgitrap=0")) ? 1u : 0u;
     if (g_sgitrap_on) el2_s2_gic_tables_init();
@@ -1657,7 +1639,7 @@ void el2_main(uintptr_t port) {
     uart_puts(" sgitrap="); uart_puts(g_sgitrap_on ? "on" : "off");
     uart_puts(" idle-wfe="); uart_puts(g_idle_wfe ? "on" : "off");
     uart_puts(" evnti="); uart_dec(g_idle_evnti);
-    uart_puts(" uart="); uart_puts(PECTIN_VERBOSE_UART ? "verbose" : "quiet"); uart_puts("\n");
+    uart_puts(" uart="); uart_puts(verbose_uart ? "verbose" : "quiet"); uart_puts("\n");
 #endif
     el2_setup_cpu(0);
 #ifdef TARGET_PI5

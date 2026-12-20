@@ -199,14 +199,18 @@ check_shader(struct vctx *v, uint32_t addr, uint32_t unif, const char *what)
                uint32_t bpp = 4;
                if (t.texture_type == TEXTURE_DATA_FORMAT_R8 || t.texture_type == TEXTURE_DATA_FORMAT_R8UI)
                   bpp = 1;
-               else if (t.texture_type == TEXTURE_DATA_FORMAT_DEPTH_COMP16)
+               else if (t.texture_type == TEXTURE_DATA_FORMAT_RG8 || t.texture_type == TEXTURE_DATA_FORMAT_DEPTH_COMP16)
                   bpp = 2;
                else if (t.texture_type == TEXTURE_DATA_FORMAT_RGBA16F)
                   bpp = 8;
-               const uint32_t bytes = t.image_width * t.image_height * bpp;
-               if (!lookup(v, t.texture_base_pointer, bytes ? bytes : 1))
+               const uint32_t bytes = t.texture_type == TEXTURE_DATA_FORMAT_ASTC_8X8
+                                         ? ((t.image_width + 7) / 8) * ((t.image_height + 7) / 8) * 16
+                                         : t.image_width * t.image_height * bpp;
+               /* The low six address bits encode flip, transfer function and reverse. */
+               const uint32_t base = t.texture_base_pointer & ~63u;
+               if (!lookup(v, base, bytes ? bytes : 1))
                   ERR(v, "%s: texture %ux%u at 0x%08x is not inside a job BO", what,
-                      t.image_width, t.image_height, t.texture_base_pointer);
+                      t.image_width, t.image_height, base);
             }
          }
          nunif++;

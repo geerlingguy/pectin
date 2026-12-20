@@ -71,6 +71,23 @@ static void framebuffers() {
         assert(screen.size == screen.virtual_height * screen.pitch);
         assert(diag.double_buffer == !fault && diag.alloc_base == 0xc0100000 && diag.call_ok);
     }
+    // Pi 500+ at 1080p: depth 32 was echoed even with a 3840-byte pitch.
+    auto accepts = [&](uint32_t depth, uint32_t pitch, uint32_t bytes) {
+        return framebuffer([&](uint32_t *p, unsigned) {
+            p[20] = depth;
+            p[28] = 0x3f800000;
+            p[29] = bytes;
+            p[33] = pitch;
+            return true;
+        }, 1920, 1080, 32, false, screen, diag);
+    };
+    assert(!accepts(32, 3840, 4147200));
+    assert(!accepts(16, 7680, 8294400));
+    assert(!accepts(32, 7680, 8294399));
+    assert(!accepts(32, 7681, 7681 * 1080));
+    assert(screen.phys_addr == 0x100000);
+    assert(accepts(32, 7744, 7744 * 1080));
+
     unsigned count = 0;
     assert(!framebuffer([&](uint32_t *p,unsigned) {
         ++count;

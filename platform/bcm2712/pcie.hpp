@@ -13,6 +13,13 @@ constexpr uint32_t kPcieExtCfgData = 0x8000;
 constexpr uint32_t kPcieExtCfgIndex = 0x9000;
 constexpr uint32_t kPcieMiscCtrl = 0x4008;
 constexpr uint32_t kPcieMiscPcieStatus = 0x4068;
+constexpr uint32_t kPcieLinkReady = 0x30;
+constexpr uint32_t kPcieBusNumbers = 0x18;
+constexpr uint32_t kPcieWin0PciLo = 0x400c;
+constexpr uint32_t kPcieWin0PciHi = 0x4010;
+constexpr uint32_t kPcieWin0BaseLimit = 0x4070;
+constexpr uint32_t kPcieWin0BaseHi = 0x4080;
+constexpr uint32_t kPcieWin0LimitHi = 0x4084;
 
 namespace pcie {
 
@@ -33,7 +40,7 @@ constexpr uint32_t link_speed_limit(const uint8_t *cell, uint32_t size) noexcept
 
 // Encode an inbound window from its bus address, CPU address and size.
 // BAR2 predates the extra windows and has only a low remap register.
-// BAR4..6 use consecutive 64-bit configuration and remap register pairs.
+// BAR4..7 use consecutive 64-bit configuration and remap register pairs.
 struct Window {
     unsigned bar;
     uint64_t bus;

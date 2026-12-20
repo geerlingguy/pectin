@@ -2,16 +2,16 @@
 #include "vma2_kpi.hpp"
 #include "header_config.hpp"
 #include "pins.hpp"
+#include "rp1_msi.hpp"
 
 namespace pectin::header {
 struct Interrupts {
     IOService *nub;
-    MmioRegion apbs, table, mip;
     uint32_t enabled;
     bool prepare(uint64_t base);
     bool route(unsigned vector, IOInterruptHandlerFn handler, void *argument);
     void acknowledge(unsigned vector) {
-        apbs.wr32(0x808+4*source(vector),4);
+        rp1::msi::acknowledge(source(vector));
     }
 };
 struct Service {

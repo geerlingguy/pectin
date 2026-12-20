@@ -292,6 +292,11 @@ void mfrp_debug_counts(uint64_t *translations, uint64_t *compiles, uint32_t *que
  * (0) or failed to translate (-1). */
 uint32_t mfrp_debug_pipeline_state(struct mfrp_pipeline *p, int *translated);
 
+/* Depth32Float_Stencil8 allocation pitch in bytes, given sample dimensions. */
+uint32_t mfrp_zs_pitch(uint32_t width, uint32_t height);
+/* Select the depth plane of a native Depth32Float_Stencil8 shader binding. */
+void mfcs_bind_depth_plane(struct mfcs_texture *tex);
+
 struct mfrp_attachment {
    uint32_t pixel_format;     /* MTLPixelFormat, 0 = no attachment */
    /* memory (handle 0 = none); in a 4x pass (mfrp_pass_desc.samples) a multisample texture in
@@ -408,12 +413,14 @@ int mfrp_can_join(struct mfrp_pipeline *pipeline);
  * not have that attachment or it has no resolve texture. */
 int mfrp_pass_set_color_store(struct mfrp_pass *pass, unsigned index, uint8_t store, uint8_t resolve, char *err,
                               size_t err_size);
+/* Set the final action of an attachment reserved with MTLStoreActionUnknown. */
+int mfrp_pass_set_zs_store(struct mfrp_pass *pass, uint8_t stencil, uint8_t store);
 /* A render pass barrier (textureBarrier, memoryBarrier... after the fragment or tile stage, 2y):
  * what the pass's draws so far wrote is in memory before its next draws read it. V3D renders a
  * job's draws tile by tile from the tile buffer, so the job ends there (every colour target
- * stored, depth/stencil to the pass's scratch surface) and the pass goes on in a new job that
+ * stored, transient depth/stencil saved to scratch) and the pass goes on in a new job that
  * loads them - as when the draws do not fit one job. Nothing to do when nothing was drawn since.
- * 0 and a message if it fails (Depth32Float_Stencil8 contents cannot be carried yet). */
+ * 0 and a message if it fails. */
 int mfrp_pass_barrier(struct mfrp_pass *pass, char *err, size_t err_size);
 /* For tests: jobs of the pass ended by barriers so far. */
 uint32_t mfrp_debug_pass_barriers(const struct mfrp_pass *pass);

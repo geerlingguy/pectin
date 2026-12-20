@@ -9,7 +9,7 @@
 
 #include "identify.hpp"
 
-#include "usb_storage_rp1.hpp"
+#include "raw_disk.hpp"
 #include "vma2_kpi.hpp"
 
 namespace pectin::nvme {
@@ -20,10 +20,10 @@ void query_info(ControllerInfo &out) noexcept;
 bool read_temperature_millic(uint32_t *out_millic) noexcept;
 bool trim_range(uint64_t start_lba, uint32_t block_count) noexcept;
 
-/* Raw sector access for in-kernel consumers (keystore persistent KeyStore, nvstore_ean.cpp). */
-bool raw_disk_for_provider(const IORegistryEntry *provider, usb_stor::RawDiskRef &ref) noexcept;
-bool raw_read(const usb_stor::RawDiskRef &ref, uint64_t lba, uint32_t nblks, void *buf) noexcept;
-bool raw_write(const usb_stor::RawDiskRef &ref, uint64_t lba, uint32_t nblks, const void *buf) noexcept;
-bool raw_sync_cache(const usb_stor::RawDiskRef &ref) noexcept;
+// Raw sector access for the startup keystore.
+bool raw_disk_for_provider(const IORegistryEntry *provider, storage::RawDiskRef &ref) noexcept;
+bool raw_read(const storage::RawDiskRef &ref, uint64_t lba, uint32_t nblks, void *buf) noexcept;
+bool raw_write(const storage::RawDiskRef &ref, uint64_t lba, uint32_t nblks, const void *buf) noexcept;
+bool raw_sync_cache(const storage::RawDiskRef &ref) noexcept;
 
 } // namespace pectin::nvme

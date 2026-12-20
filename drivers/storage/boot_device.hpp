@@ -12,9 +12,7 @@
  *      ({IOProviderClass=IOMedia, IOPropertyMatch={UUID=<GUID>}}), which XNU's IOFindBSDRoot
  *      evaluates before rd=, so root is chosen by GPT identity instead of BSD unit order.
  *   2. /chosen/bootloader "boot-mode" (Raspberry Pi BOOT_ORDER codes: 1 SD, 4 USB-MSD, 6 NVMe):
- *      the transport the firmware booted from. Without a recorded partition this keeps disks on
- *      other transports from being published before root, so the legacy rd=disk0sN still names
- *      the boot drive (single-drive installs without a recorded partition).
+ *      defer microSD publication on USB and NVMe boots, even if the card is a clone.
  *
  * Nothing here depends on partition or volume names.
  */
@@ -30,11 +28,12 @@ namespace header { struct Config; }
 
 namespace pectin::bootdev {
 
-enum class Transport : uint8_t { Unknown = 0, Sd, Usb, Nvme, Other };
-
 /* Stage 1 (before any storage driver publishes a disk): read the firmware FDT and, if the boot
  * partition records the startup partition, install /chosen "root-matching". */
 void init() noexcept;
+
+// Bit i identifies an enabled RP1 host with verified MSI-X wiring.
+unsigned usb_interrupts() noexcept;
 
 // Resolved cooling configuration. No pointers into the temporary FDT copy.
 const header::Config &ports() noexcept;
@@ -58,12 +57,8 @@ bool booted_from_sd() noexcept;
  * (same unique partition GUID, Apple APFS partition type). */
 bool entry_is_recorded_root(const uint8_t *gpt_entry) noexcept;
 
-/* Pre-root publication policy for a storage driver. `has_apfs`: the disk's GPT has an Apple
- * APFS partition; `holds_recorded_root`: one of its entries satisfies entry_is_recorded_root().
- * Returns true if the disk may be published before IOFindBSDRoot resolves root (as the startup
- * disk); false means the driver publishes it only after root is resolved. Logs the reason. */
-bool publish_before_root(Transport transport, bool has_apfs, bool holds_recorded_root,
-                         const char *who) noexcept;
+// Only the built-in SD slot defers publication until XNU has selected root.
+bool publish_sd_before_root(bool has_apfs, bool holds_recorded_root) noexcept;
 
 /* The same IOMedia matching dictionary that was installed as /chosen "root-matching" (retained,
  * caller releases), or nullptr if no startup partition is recorded. `label` gets a printable

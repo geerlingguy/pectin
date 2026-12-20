@@ -285,9 +285,12 @@ enum mf_format {
    MF_FORMAT_RG16_UINT,
    MF_FORMAT_BGR10_XR,  /* linear XR, packed by the fragment shader */
    MF_FORMAT_BGR10A2_UNORM,
+   MF_FORMAT_S8,
+   MF_FORMAT_ASTC_8X8,
+   MF_FORMAT_ASTC_8X8_SRGB,
 };
 
-/* Bytes per pixel in memory of a colour/depth format. */
+/* Bytes per stored element (one block for compressed textures). */
 uint32_t mf_format_cpp(enum mf_format fmt);
 /* whether the tile buffer can resolve a 4x target of this format (8-bit and 16-bit float) */
 bool mf_format_tlb_resolvable(enum mf_format fmt);
@@ -347,6 +350,9 @@ enum mf_attr_type {
    MF_ATTR_SHORT_NORM  = 5,
    MF_ATTR_UINT        = 6,
    MF_ATTR_INT         = 7,
+   MF_ATTR_USHORT      = 8,
+   MF_ATTR_UBYTE       = 9,
+   MF_ATTR_UBYTE_SCALED = 10, /* unsigned byte converted to float, 0..255 */
 };
 
 struct mf_stencil_face {
@@ -436,6 +442,12 @@ struct mf_rt_target {
 
 struct mf_rect { int x0, y0, x1, y1; };
 
+struct mf_zs_target {
+   struct mf_surface surf;
+   uint32_t layer_stride;
+   bool load, store;
+};
+
 struct mf_job {
    /* Half-open pixel extent of contiguous loaded tiles stored by the RCL.
     * Empty when callers cannot assume preservation outside a rectangle. */
@@ -453,12 +465,10 @@ struct mf_job {
    /* onepass: RT1 is written by the job's last draw only. It is never loaded, and stored only with
     * color1_store - then every tile the job renders must get that draw. */
    bool color1_out, color1_store;
-   /* optional depth/stencil attachment (zs.bo may be NULL for transient on-chip Z/S) */
-   struct mf_surface zs;
+   /* Depth (or packed D24S8) and optional separate stencil. */
+   struct mf_zs_target zs[2];
    bool has_zs;
    enum mf_format zs_format;
-   enum mf_load_action zs_load;
-   bool zs_store;
    float clear_depth;
    uint8_t clear_stencil;
    enum mf_load_action load;
@@ -495,9 +505,8 @@ struct mf_job {
    bool msaa;
    /* layered pass (2r2): 'layers' layers rendered from per-layer tile lists (the binner sorts
     * primitives by their geometry shader's layer); each target's layer k at k * layer_stride,
-    * depth/stencil's at k * zs_layer_stride. 0 or 1: one layer. */
+    * depth/stencil's at k * zs[i].layer_stride. 0 or 1: one layer. */
    uint32_t layers;
-   uint32_t zs_layer_stride;
 };
 
 /* General render pass: colour targets 'rts[0..nrt-1]' (empty slots allowed)
@@ -506,7 +515,7 @@ bool mf_job_begin_targets(struct mf_device *dev, struct mf_job *job, struct mf_j
                           const struct mf_rt_target *rts, uint32_t nrt, uint32_t width, uint32_t height,
                           uint32_t samples);
 /* Same, 'layers' layers (2r2: 1 .. MF_MAX_LAYERS; single-sampled): tile lists and tile state for
- * each, every target's layer k at k * its layer_stride (mf_job.zs_layer_stride for depth/stencil) */
+ * each, every target's layer k at k * its layer_stride (mf_job.zs[i].layer_stride for depth/stencil) */
 #define MF_MAX_LAYERS 256
 bool mf_job_begin_targets_layers(struct mf_device *dev, struct mf_job *job, struct mf_job_pool *pool,
                                  const struct mf_rt_target *rts, uint32_t nrt, uint32_t width, uint32_t height,
@@ -520,9 +529,11 @@ void mf_job_cover(struct mf_job *job, const struct mf_rect *touch, uint32_t ntou
                   const struct mf_rect *full, uint32_t nfull);
 /* pixels of the target the job will load or store, as encoded so far */
 uint64_t mf_job_render_px(const struct mf_job *job);
-/* Attach a depth/stencil buffer to an open render job (call after mf_job_begin*,
- * before mf_job_end). 'zs' may be NULL for transient on-chip tile depth/stencil
- * (requires zs_load != MF_LOAD_LOAD and !zs_store). */
+/* Attach depth and stencil after mf_job_begin* and before mf_job_end.
+ * Targets are depth (or packed depth/stencil), then separate stencil.
+ * Transient aspects have no backing, load or store. */
+void mf_job_set_zs_targets(struct mf_job *job, const struct mf_zs_target targets[2],
+                           enum mf_format depth_format, float clear_depth, uint8_t clear_stencil);
 void mf_job_set_zs(struct mf_job *job, const struct mf_surface *zs, enum mf_format zs_format,
                    enum mf_load_action zs_load, bool zs_store,
                    float clear_depth, uint8_t clear_stencil);
@@ -699,6 +710,7 @@ struct mf_fs_ms {
    /* the FS rasterises points (2t): [[point_coord]] comes from V3D's implicit point varyings
     * (v3d_fs_key.is_points) */
    bool points;
+   uint8_t clip_distances;
 };
 bool mf_pipeline_compile_fs_targets_cb(struct mf_device *dev, struct nir_shader *fs,
                                        uint32_t num_vattrs, const uint8_t *vattr_components,

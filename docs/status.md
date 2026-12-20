@@ -10,7 +10,7 @@ All three boards reached the desktop with hardware acceleration on **macOS 27.2.
 | Compute Module 5, 4 GB, CM5 IO Board | PCIe NVMe SSD | Four cores, accelerated 1080p desktop, Ethernet, SSH, automatic cooling and [NVMe health reporting](#compute-module-5-with-nvme) |
 | Raspberry Pi 500+, 16 GB | USB SSD | Four cores, accelerated 720p desktop, Ethernet and SSH. macOS detected the integrated keyboard and the internal 256 GB NVMe drive. |
 
-**The 500+ is experimental.** Two USB boots reached Finder using `bcm2712-rpi-500.dtb` and a GPIO serial console. A separate direct-boot installation on an internal 256 GB NVMe SSD reached the desktop with a diagnostic kernel using the [dedicated UART10 console](header.md#serial). The firmware handed off with the PCIe link down and the NVMe driver brought it back up. The name and password screen avoided a repeated SecurityAgent crash while rendering account pictures.
+On the 500+, two USB boots reached Finder using `bcm2712-rpi-500.dtb` and a GPIO serial console. A separate direct-boot installation on an internal 256 GB NVMe SSD reached the desktop with a diagnostic kernel using the [dedicated UART10 console](uart.md). The firmware handed off with the PCIe link down and the NVMe driver brought it back up. The name and password screen avoided a repeated SecurityAgent crash while rendering account pictures.
 
 A subsequent fresh installation on the 500+ reached the desktop with the standard quiet kernel and the installer’s name and password screen. [First startup](../tools/prepare/README.md#first-startup) took about 13 minutes including interactive setup. The test did not isolate the cause of the earlier boot delay or measure subsequent startups.
 

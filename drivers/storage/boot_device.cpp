@@ -5,6 +5,7 @@
 #include "identity_guard.hpp"
 #include "cooling.hpp"
 #include "header_config.hpp"
+#include "rp1_interrupts.hpp"
 #include "console.hpp"
 #include "pcie.hpp"
 namespace pectin::hevc { uint32_t identity_valid=0u; }
@@ -61,7 +62,6 @@ struct State {
     uint32_t usb_port;
     uint32_t usb_route;
     uint32_t usb_lun;
-    Transport transport;
     bool recorded;          /* cmdline.txt named the startup partition */
     bool record_malformed;  /* a root=PARTUUID= token was present but not a GPT GUID */
     bool matching_installed;
@@ -73,7 +73,6 @@ struct State {
     bool dma40_compatible;
     bool have_eth_mac;
     uint8_t eth_mac[6];
-    uint32_t record_hits;   /* disks published pre-root because they hold the partition */
     uint32_t pcie1_speed;   /* max-link-speed on pcie@1000110000, 0 until the FDT is read */
 };
 State g{};
@@ -130,16 +129,6 @@ const char *boot_mode_name(uint32_t mode) noexcept {
         case kBootModeUsbMsd: return "USB mass storage";
         case kBootModeNvme: return "NVMe";
         case kBootModeHttp: return "HTTP";
-        default: return "unknown";
-    }
-}
-
-const char *transport_name(Transport t) noexcept {
-    switch (t) {
-        case Transport::Sd: return "SD";
-        case Transport::Usb: return "USB";
-        case Transport::Nvme: return "NVMe";
-        case Transport::Other: return "other";
         default: return "unknown";
     }
 }
@@ -353,7 +342,7 @@ const char *walk_fdt(const uint8_t *b, uint32_t size,header::Target *&targets) n
 /* Copies the firmware FDT (recorded by Stage-1) into kernel memory and parses it. The FDT lies
  * below the EL2 stub in DRAM that XNU never manages (Stage-1 checks this), so nothing has
  * overwritten it; it is read through an uncached mapping with aligned 32-bit loads. */
-const char *read_firmware_fdt() noexcept {
+const char *copy_firmware_fdt(uint8_t *&copy, uint32_t &length) noexcept {
     IORegistryEntry *chosen = kpi_IOBSDRegistryEntryForDeviceTree("/chosen");
     if (!chosen) return "IODeviceTree:/chosen not found";
     OSObject *prop = kpi_IORegistryEntry_copyProperty(chosen, "firmware-fdt");
@@ -384,7 +373,7 @@ const char *read_firmware_fdt() noexcept {
     const uintptr_t va = kpi_ml_io_map(page_base, map_len);
     if (!va) return "could not map the firmware FDT";
     const uint32_t words = static_cast<uint32_t>((size + 3u) / 4u);
-    auto *copy = static_cast<uint8_t *>(kpi_IOMallocData(static_cast<size_t>(words) * 4u));
+    copy = static_cast<uint8_t *>(kpi_IOMallocData(static_cast<size_t>(words) * 4u));
     if (!copy) return "out of memory copying the firmware FDT";
     const auto *src = reinterpret_cast<const volatile uint32_t *>(va + offset);
     for (uint32_t i = 0; i < words; ++i) {
@@ -392,8 +381,21 @@ const char *read_firmware_fdt() noexcept {
         mem_copy(copy + 4u * i, &w, 4u);
     }
     __asm__ volatile("dmb ld" ::: "memory");
+    length = static_cast<uint32_t>(size);
+    return nullptr;
+}
+
+void release_firmware_fdt(uint8_t *copy, uint32_t size) noexcept {
+    kpi_IOFreeData(copy, (size + 3u) & ~3u);
+}
+
+const char *read_firmware_fdt() noexcept {
+    uint8_t *copy;
+    uint32_t size;
+    const char *why = copy_firmware_fdt(copy, size);
+    if (why) return why;
     header::Target *targets=nullptr;
-    why = walk_fdt(copy,static_cast<uint32_t>(size),targets);
+    why = walk_fdt(copy,size,targets);
     if (!why) {
         const firmware::Tree tree{copy, static_cast<uint32_t>(size)};
         g.fan_config=fan::discover(tree);
@@ -426,7 +428,7 @@ const char *read_firmware_fdt() noexcept {
         if (auto *pe = kpi_IOService_getPlatform())
             kpi_IORegistryEntry_setPropU64(pe, "Pi5HEVCFDTMask", mask, 32u);
     }
-    kpi_IOFreeData(copy, static_cast<size_t>(words) * 4u);
+    release_firmware_fdt(copy, size);
     if (!why) g.fdt_ok = true;
     return why;
 }
@@ -475,6 +477,17 @@ const char *hdmi_audio_route(uint32_t port, uint32_t &dma_request) noexcept {
     return node.compatible;
 }
 
+// PCI matching can precede bootdev::init. Read the bounded firmware copy
+// without touching the root selection state or waiting for BSD discovery.
+unsigned usb_interrupts() noexcept {
+    uint8_t *copy;
+    uint32_t size;
+    if (copy_firmware_fdt(copy, size)) return 0;
+    const auto mask = rp1::usbInterrupts({copy, size});
+    release_firmware_fdt(copy, size);
+    return mask;
+}
+
 const header::Config &ports() noexcept { return g.ports; }
 
 uint32_t pcie1_link_speed() noexcept {
@@ -502,12 +515,6 @@ void init() noexcept {
     klog("[pectin:boot] last reset: PM_RSTS=0x%x (%s) power_reset=0x%x (%s)\n", g.rsts,
          g.have_rsts ? "from firmware" : "not given", g.power_reset, g.have_power_reset ? "from firmware" : "not given");
     if (g.have_boot_mode) {
-        switch (g.boot_mode) {
-            case kBootModeSd: g.transport = Transport::Sd; break;
-            case kBootModeUsbMsd: g.transport = Transport::Usb; break;
-            case kBootModeNvme: g.transport = Transport::Nvme; break;
-            default: g.transport = Transport::Other; break;
-        }
         klog("[pectin:boot] firmware booted from %s (boot-mode %u), boot partition %u\n",
              boot_mode_name(g.boot_mode), g.boot_mode, g.have_partition ? g.partition : 0u);
     } else if (g.fdt_ok) {
@@ -526,49 +533,20 @@ void init() noexcept {
              g.matching_installed ? "root-matching installed (rd= is not used)" : "NOT installed");
         if (!g.matching_installed) g.recorded = false;
     } else {
-        klog("[pectin:boot] no startup partition recorded (cmdline.txt root=PARTUUID=); using rd= with %s "
-             "disks published first\n",
-             transport_name(g.transport));
+        klog("[pectin:boot] no startup partition recorded, using rd=\n");
     }
 }
 
 bool has_recorded_root() noexcept { return g.recorded; }
-bool booted_from_sd() noexcept { return g.transport == Transport::Sd; }
+bool booted_from_sd() noexcept { return g.have_boot_mode && g.boot_mode == kBootModeSd; }
 
 bool entry_is_recorded_root(const uint8_t *e) noexcept {
     return g.recorded && storage::gpt::apfs(e) && bytes_eq(e + 16, g.gpt, 16u);
 }
 
-bool publish_before_root(Transport transport, bool has_apfs, bool holds_recorded_root, const char *who) noexcept {
-    bool early = false;
-    const char *why = nullptr;
-    const bool known = g.transport == Transport::Sd || g.transport == Transport::Usb || g.transport == Transport::Nvme;
-    if (g.recorded) {
-        if (!holds_recorded_root) {
-            why = "does not hold the recorded startup partition";
-        } else if (known && transport != g.transport) {
-            why = "holds a copy of the startup partition but the firmware booted from another transport";
-        } else {
-            early = true;
-            why = "holds the recorded startup partition";
-            if (__atomic_add_fetch(&g.record_hits, 1u, __ATOMIC_ACQ_REL) > 1u) {
-                klog("[pectin:boot] WARNING: PARTUUID=%s is on more than one %s disk; root follows the first "
-                     "one published\n",
-                     g.text, transport_name(transport));
-            }
-        }
-    } else if (!has_apfs) {
-        why = "has no Apple APFS partition";
-    } else if (known && transport != g.transport) {
-        why = "is not on the firmware boot transport";
-    } else {
-        early = true;
-        why = known ? "has an Apple APFS partition on the firmware boot transport"
-                    : "has an Apple APFS partition (boot transport unknown)";
-    }
-    klog("[pectin:boot] %s disk %s %s -> %s\n", transport_name(transport), who ? who : "", why,
-         early ? "startup disk, published now" : "published after root");
-    return early;
+bool publish_sd_before_root(bool has_apfs, bool holds_recorded_root) noexcept {
+    if (g.have_boot_mode && (g.boot_mode == kBootModeUsbMsd || g.boot_mode == kBootModeNvme)) return false;
+    return g.recorded ? holds_recorded_root : has_apfs;
 }
 
 OSDictionary *copy_root_media_matching(char *label, size_t label_len) noexcept {

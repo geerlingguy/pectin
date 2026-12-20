@@ -82,6 +82,7 @@ enum {
    MFWS_IN_REF,       /* rect_field_image coverage */
    MFWS_IN_DFR,       /* texture-encoded SDF from RGB, params st[s][0..3] */
    MFWS_IN_DFA,       /* texture-encoded SDF from Alpha, params st[s][0..1] */
+   MFWS_IN_SXR,       /* (t.gra, 1) */
    MFWS_IN_COUNT
 };
 /* Surface formats, decoded like the stand-in's pectin_read_px_bgra_a */
@@ -260,7 +261,7 @@ static inline int mfws_cprog_ok(uint32_t prog)
 /* Would a stage input read texture s? */
 static inline int mfws_in_textured(int in)
 {
-   return in == MFWS_IN_TEX || in == MFWS_IN_XRG || in == MFWS_IN_AAAA || in == MFWS_IN_RRRR ||
+   return in == MFWS_IN_TEX || in == MFWS_IN_XRG || in == MFWS_IN_SXR || in == MFWS_IN_AAAA || in == MFWS_IN_RRRR ||
           in == MFWS_IN_RRRG || in == MFWS_IN_GGGG || in == MFWS_IN_BBBB || in == MFWS_IN_INV ||
           in == MFWS_IN_AAA1 || in == MFWS_IN_RRR1 || in == MFWS_IN_DFR || in == MFWS_IN_DFA;
 }

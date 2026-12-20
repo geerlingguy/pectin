@@ -15,7 +15,7 @@ struct Progress {
     bool complete;
 };
 
-// All three controllers finish chunks synchronously while holding the
+// SD and NVMe finish chunks synchronously while holding the
 // controller lock. Count a chunk only after both DMA and any copy finish.
 // Deliver the completion to IOKit later, outside that lock.
 template<class Transfer>

@@ -1,5 +1,4 @@
 /* Persistent EAN / xART key store (`PectinNVStoreEAN`) for Raspberry Pi 5.
- * See nvstore_ean.hpp for the overview and PATCH-persistent-keystore.md for the design notes.
  *
  * On-disk layout of the keystore partition (all offsets in 4 KiB pages from the partition start):
  *   page 0, 1      metadata copies A and B (MetaPage below, CRC32-protected)
@@ -39,14 +38,14 @@ namespace pectin::nvstore {
 
 namespace {
 
-using usb_stor::RawDiskRef;
+using storage::RawDiskRef;
 
 // Bind the operations once, only after matching the physical provider of root.
 struct StartupDisk : RawDiskRef {
     const char *name;
-    decltype(&usb_stor::raw_read) read;
-    decltype(&usb_stor::raw_write) write;
-    decltype(&usb_stor::raw_sync_cache) sync;
+    bool (*read)(const RawDiskRef &, uint64_t, uint32_t, void *) noexcept;
+    bool (*write)(const RawDiskRef &, uint64_t, uint32_t, const void *) noexcept;
+    bool (*sync)(const RawDiskRef &) noexcept;
 };
 
 inline constexpr uint32_t kPageSize = 4096u;
@@ -564,7 +563,7 @@ const char *open_store_locked(bool &persistent) noexcept {
 }
 
 /* ---------------------------------------------------------------------------------------- */
-/* GPT probe of a newly attached USB disk (runs on its own thread).                           */
+/* GPT probe of the startup disk.                                                             */
 
 void release_registry_object(const void *obj) noexcept {
     if (obj) kpi_OSObject_release(static_cast<const OSObject *>(obj));
@@ -654,8 +653,7 @@ const char *resolve_root_disk(StartupDisk &ref, uint8_t (&uuid)[16]) noexcept {
     constexpr uint8_t kGptByteOrder[] = {3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15};
     for (size_t i = 0; i < sizeof(uuid); ++i) uuid[i] = canonical[kGptByteOrder[i]];
 
-    /* A physical GPT partition has this exact provider chain. Retain each parent and require it
-     * to be the sole parent. The USB driver revalidates the final object's live attach generation. */
+    // Every link from the GPT partition to its physical provider must be unique.
     constexpr const char *kProviderClasses[] = {"IOGUIDPartitionScheme", "IOMedia", "IOBlockStorageDriver"};
     IORegistryEntry *entry = media;
     for (const char *expected : kProviderClasses) {
@@ -672,12 +670,7 @@ const char *resolve_root_disk(StartupDisk &ref, uint8_t (&uuid)[16]) noexcept {
     IORegistryEntry *provider = kpi_IORegistryEntry_copyParentEntry(entry, kpi_gIOServicePlane);
     const bool sole_parent = provider && kpi_IORegistryEntry_isParent(entry, provider, kpi_gIOServicePlane, true);
     if (sole_parent) {
-        if (usb_stor::raw_disk_for_provider(provider, ref)) {
-            ref.name = "USB";
-            ref.read = usb_stor::raw_read;
-            ref.write = usb_stor::raw_write;
-            ref.sync = usb_stor::raw_sync_cache;
-        } else if (nvme::raw_disk_for_provider(provider, ref)) {
+        if (nvme::raw_disk_for_provider(provider, ref)) {
             ref.name = "NVMe";
             ref.read = nvme::raw_read;
             ref.write = nvme::raw_write;
@@ -815,8 +808,6 @@ void start_probe_once() noexcept {
         klog("[pectin:nv] could not start the startup media probe thread\n");
     }
 }
-
-void on_attach(const RawDiskRef &) noexcept { start_probe_once(); }
 
 /* Blocks the calling (keystore) thread until the store mode is decided; bounded. */
 void wait_decided() noexcept {
@@ -1051,14 +1042,9 @@ void init() noexcept {
     __atomic_store_n(&g_st.entry_seen, true, __ATOMIC_RELEASE);
     klog("[pectin:nv] init: identity %s (board rev %08x), wait %us%s%s\n", mac_ok ? "ok" : "UNAVAILABLE",
          tel.board_rev, g_st.store_wait_sec, g_st.rebind ? ", rebind" : "", g_st.disabled ? ", disabled" : "");
-    if (g_st.disabled) {
-        decide_locked(Mode::Volatile, "pectin_nv=0");
-        return;
-    }
-    usb_stor::set_attach_listener(on_attach);
+    if (g_st.disabled) decide_locked(Mode::Volatile, "pectin_nv=0");
 }
 
-void on_usb_disk_attached(const usb_stor::RawDiskRef &ref) noexcept { on_attach(ref); }
 void on_startup_disk_attached() noexcept { start_probe_once(); }
 
 void verify_root(uint64_t root_media_id, const char *root_name) noexcept {

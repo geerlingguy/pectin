@@ -6,6 +6,27 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 
+DEVICE_TREES = (
+    "bcm2712-rpi-5-b.dtb",
+    "bcm2712d0-rpi-5-b.dtb",
+    "bcm2712-rpi-500.dtb",
+    "bcm2712-rpi-cm5-cm5io.dtb",
+    "bcm2712-rpi-cm5l-cm5io.dtb",
+)
+
+
+def verify_boot_files(boot):
+    """Check the shared firmware payload before selecting any drive."""
+    if (boot / "cmdline.txt").exists():
+        raise ValueError("A universal runtime must not select a particular disk")
+    if (boot / "config.txt").read_bytes() != (Path(__file__).resolve().parents[1] / "config/config.txt").read_bytes():
+        raise ValueError("Unexpected boot configuration. Rebuild the runtime")
+    for name in ("armstub8-2712.bin", *DEVICE_TREES):
+        path = boot / name
+        if not path.is_file() or not path.stat().st_size:
+            raise ValueError(f"Missing boot component {name}")
+
+
 @contextmanager
 def output_file(destination):
     """Keep the previous output intact until writing and verification succeed."""
@@ -48,6 +69,16 @@ class BootArguments:
             name = option.partition(b"=")[0].lstrip(b"-").lower()
             if name == b"amfi" or name.startswith(b"amfi_"):
                 raise ValueError("Remove AMFI overrides from the installation profile to preserve signature enforcement")
+
+    def serial_slot(self):
+        """Offset of the command terminator that Stage 1 can extend at boot."""
+        if any(arg.partition(b"=")[0] == b"serial" for arg in self.command.split()):
+            raise ValueError("Select the serial console in BOOT/cmdline.txt")
+        if len(self.command) + len(self.serial_suffix) >= 1024:
+            raise ValueError("No room for the serial console in the kernel command line")
+        return 0x6c + len(self.command)
+
+    serial_suffix = b" serial=3"
 
     def encode(self):
         self.check_integrity_options(self.command)

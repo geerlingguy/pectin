@@ -76,13 +76,19 @@ bool framebuffer(Send send, uint32_t width, uint32_t height, uint32_t depth,
         const uint32_t address = memory.data[0] & 0x3fffffff;
         if (!ok || !address || !memory.data[1] || !stride.data[0]) continue;
 
+        const auto w = physical.data[0] ? physical.data[0] : width;
+        const auto h = physical.data[1] ? physical.data[1] : height;
+        if (bits.data[0] != depth || (stride.data[0] & 3u) ||
+            uint64_t(stride.data[0]) * 8 < uint64_t(w) * depth ||
+            uint64_t(stride.data[0]) * h > memory.data[1]) continue;
+
         output.phys_addr = address;
         output.size = memory.data[1];
         output.pitch = stride.data[0];
-        output.width = physical.data[0] ? physical.data[0] : width;
-        output.height = physical.data[1] ? physical.data[1] : height;
+        output.width = w;
+        output.height = h;
         output.virtual_height = surface.data[1] ? surface.data[1] : output.height;
-        output.depth = bits.data[0] ? bits.data[0] : depth;
+        output.depth = depth;
         return true;
     }
     return false;

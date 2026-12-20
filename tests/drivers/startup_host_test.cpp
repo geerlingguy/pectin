@@ -60,7 +60,6 @@ bool v3d_svc::register_service() noexcept { return record("accelerator"); }
 bool display::register_display() noexcept { return record("display"); }
 bool eth::register_ethernet() noexcept { return record("ethernet"); }
 bool fan::init() noexcept { return record("fan"); }
-bool xhci::register_usb() noexcept { return record("usb"); }
 void wifi::probe() noexcept { record("wifi"); }
 bool bt::register_bluetooth() noexcept { return record("bt"); }
 bool freeze_probe::start() noexcept { return record("probe"); }
@@ -79,7 +78,6 @@ void bootdev::publish_boot_uuid(uint64_t id) noexcept {
 }
 bool pwrbtn::start() noexcept { return record("button"); }
 bool smc::start() noexcept { return record("smc"); }
-void usb_stor::root_device_resolved() noexcept { record("release usb"); }
 void sdhci::root_device_resolved() noexcept { record("release sd"); }
 void hdmi_audio::register_device() noexcept { record("audio"); }
 bool cam::init() noexcept { return record("camera"); }
@@ -94,21 +92,21 @@ int main(int argc, char **argv) {
         vector<string_view> once{"check", "tree", "console", "rp1", "mac", "sync", "aes", "mailbox", "board",
                                  "store", "rtc", "sd", "nvme", "gpu"};
         if (scenario == "normal") once.push_back("accelerator");
-        once.insert(once.end(), {"display", "pins", "ethernet", "fan", "usb", "wifi", "bt", "probe"});
+        once.insert(once.end(), {"display", "pins", "ethernet", "fan", "wifi", "bt", "probe"});
         assert(events.size() >= once.size() && equal(once.begin(), once.end(), events.begin()));
         events.erase(events.begin(), events.begin() + once.size());
     } else {
         assert(!events.empty() && events.front() == "check");
         events.erase(events.begin());
     }
-    expect({"lookup", "media", "verify", "release usb", "release sd"});
+    expect({"lookup", "media", "verify", "release sd"});
     result = 0;
     assert(!pectin::pectin_find_bsd_root(name, sizeof(name), &dev, &flags));
-    expect({"lookup", "media", "verify", "uuid", "button", "smc", "release usb", "release sd", "audio", "camera"});
+    expect({"lookup", "media", "verify", "uuid", "button", "smc", "release sd", "audio", "camera"});
     assert(!pectin::pectin_find_bsd_root(nullptr, sizeof(name), &dev, &flags));
-    expect({"lookup", "button", "smc", "release usb", "release sd", "audio", "camera"});
+    expect({"lookup", "button", "smc", "release sd", "audio", "camera"});
     result = -1;
     assert(pectin::pectin_find_bsd_root(name, 0, &dev, &flags) == -1);
-    expect({"lookup", "release usb", "release sd"});
+    expect({"lookup", "release sd"});
     printf("PASS platform startup and root retries (%s)\n", argv[1]);
 }

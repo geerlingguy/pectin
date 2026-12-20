@@ -9,7 +9,6 @@
 #include "rp1.hpp"
 #include "freeze_probe.hpp"
 #include "hdmi_audio_bcm2712.hpp"
-#include "xhci_rp1.hpp"
 #include "v3d_service.hpp"
 #include "nvme_bcm2712.hpp"
 #include "nvstore_ean.hpp"
@@ -18,7 +17,6 @@
 #include "sdhci_bcm2712.hpp"
 #include "smc_pi5.hpp"
 #include "sysinfo_pi5.hpp"
-#include "usb_storage_rp1.hpp"
 #include "v3d71_hw.hpp"
 #include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
@@ -56,7 +54,6 @@ void connect_peripherals() {
     header::start();
     eth::register_ethernet();
     fan::init();
-    xhci::register_usb();
     // Complete the WLAN probe before Bluetooth takes over the shared GPIO words.
     wifi::probe();
     bt::register_bluetooth();
@@ -87,9 +84,7 @@ void finish_search(bool selected) {
         smc::start();
     }
 
-    // Disk numbering is no longer reserved for this attempt. Resume both
-    // buses before starting consumers of the newly published devices.
-    usb_stor::root_device_resolved();
+    // Release deferred SD devices once startup disk numbering is settled.
     sdhci::root_device_resolved();
     if (!selected) return;
 

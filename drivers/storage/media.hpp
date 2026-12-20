@@ -3,17 +3,15 @@
 
 namespace pectin::storage {
 
-// IOBlockStorageDevice reports for internal NVMe and RP1 mass storage.
-// A detached USB service still has a name and a removability policy.
-// Presence, valid geometry and permission to eject are separate questions.
+// IOBlockStorageDevice reports for internal NVMe.
 struct Media {
     const char *vendor, *product, *revision, *details;
     uint64_t blocks = 0;
     uint32_t sector = 0;
-    bool attached = false, present = false, removable = false, cache = false;
+    bool attached = false, present = false, cache = false;
 };
 
-template<auto Describe, auto Flush, IOReturn EjectResult>
+template<auto Describe, auto Flush>
 struct BlockService {
     static uint32_t capacities(void *self, uint64_t *sizes, uint32_t count) noexcept {
         if (!sizes || !count) return 0;
@@ -48,7 +46,7 @@ struct BlockService {
 
     static IOReturn block_size(void *self, uint64_t *out) noexcept { return geometry(self, out, false); }
     static IOReturn last_block(void *self, uint64_t *out) noexcept { return geometry(self, out, true); }
-    static IOReturn eject(void *) noexcept { return EjectResult; }
+    static IOReturn eject(void *) noexcept { return kIOReturnUnsupported; }
     static IOReturn format(void *, uint64_t) noexcept { return kIOReturnUnsupported; }
     static IOReturn acknowledge(void *, bool) noexcept { return kIOReturnSuccess; }
     static IOReturn poll(void *, bool *required, bool *expensive) noexcept {
@@ -70,8 +68,8 @@ struct BlockService {
         set_vslot(slots, kSlotBlkReportMaxValidBlock, last_block);
         set_vslot(slots, kSlotBlkReportMediaState, state);
         set_vslot(slots, kSlotBlkReportPollRequirements, poll);
-        set_vslot(slots, kSlotBlkReportEjectability, flag<&Media::removable>);
-        set_vslot(slots, kSlotBlkReportRemovability, flag<&Media::removable>);
+        set_vslot(slots, kSlotBlkReportEjectability, disabled);
+        set_vslot(slots, kSlotBlkReportRemovability, disabled);
         set_vslot(slots, kSlotBlkReportLockability, disabled);
         set_vslot(slots, kSlotBlkReportWriteProtection, disabled);
         set_vslot(slots, kSlotBlkGetWriteCacheState, flag<&Media::cache>);

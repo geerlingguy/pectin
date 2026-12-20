@@ -10,7 +10,7 @@ import sys
 
 from interfaces.bindings import PROFILE as DRIVER_ABI, load_symbols
 from fileset import check_translation, map_instructions
-from image import output_file
+from image import DEVICE_TREES, output_file
 from translation import compatibility_26b131, el1
 import patch
 
@@ -78,17 +78,10 @@ def main():
     profile = json.loads((INPUT / "reference.json").read_text())
     if "pectin_pi5=1" not in profile["arguments"].split():
         raise ValueError("Board discovery requires pectin_pi5=1 in reference.json arguments")
-    board = os.environ["PECTIN_BOARD"]
-    installer = os.environ.get("PECTIN_SETUP") == "1"
-    if installer:
-        if board != "universal":
-            raise ValueError("Installer builds require universal firmware settings")
-    else:
-        if board not in ("pi5-usb", "pi500", "cm5-nvme"):
-            raise ValueError(f"Unknown board configuration {board}")
-        cmdline = Path(os.environ["PECTIN_CMDLINE"])
-        if not cmdline.read_bytes().strip():
-            raise ValueError(f"Empty command line for {board}")
+    for name in DEVICE_TREES:
+        path = FIRMWARE / name
+        if not path.is_file() or not path.stat().st_size:
+            raise ValueError(f"Missing device tree for universal boot: {path}")
     source = (APPLE / "vma2_raw.img").read_bytes()
     if hashlib.sha256(source).hexdigest() != "b9dd1cdf46a499b43fbd2a304ee0da2a2311bfbde5f7bc7bd1cf1e3b9c4b8142":
         raise ValueError("Expected the unpacked 26B131 vma2 kernelcache")
@@ -103,31 +96,30 @@ def main():
         PATH="/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/opt/homebrew/bin:" + os.environ["PATH"],
         PECTIN_INPUTS=str(INPUT), PECTIN_DOWNLOADS_DIR=str(APPLE),
         PECTIN_PROBES_DIR=str(ROOT / "platform/device-tree"), PECTIN_WORK_DIR=str(WORK),
-        PECTIN_VERBOSE_UART="0", PECTIN_WIFI_NATIVE_RUNTIME="1",
+        PECTIN_WIFI_NATIVE_RUNTIME="1",
         PYTHONDONTWRITEBYTECODE="1")
     linked = prepare_kernel(source, translated, shim)
     del source
     run("interfaces/build.py", "--kc-ref", translated, "--kc-in", shim,
         "--kc-out", drivers, "--build-dir", WORK / "objects")
     patch.finish(drivers, WORK / "vma2_arm64_e.img", linked)
-    records = [] if installer else profile["records"]
+    records = [] if os.environ.get("PECTIN_SETUP") == "1" else profile["records"]
     caches = [APPLE / (name + ".trustcache") for name in CACHES]
     common = ["--extra-args", profile["arguments"], "--sip-config", profile["configuration"],
               "--mem-gb", "3", "--product-name", "Raspberry Pi 5", "--soc-name", "Broadcom BCM2712",
               "--pi5-identity", "--wifi-firmware-dir", FIRMWARE, "--splash", ROOT / "platform/bcm2712/pectin.rle"]
     # Prepared disks carry their own GPT selector, independent of discovery order.
-    root = [] if installer else ["--root-dev", "disk0s3"]
-    run("pack.py", *common, *root,
+    run("pack.py", *common,
         "--trustcaches", ",".join(map(str, caches)),
         "--extra-bins", ",".join([str(BUNDLE / "Contents/MacOS/PectinMetal")] + ([str(POLARIS)] if POLARIS.is_file() else [])
                                  + sorted(str(p) for p in (BUNDLE.parent / "previous").glob("PectinMetal-*"))),
         "--extra-cdhashes", ",".join(records), "--out", BOOT / "kernel_2712.img")
-    shutil.copyfile(ROOT / "config" / (board + ".txt"), BOOT / "config.txt")
-    if not installer:
-        shutil.copyfile(cmdline, BOOT / "cmdline.txt")
+    shutil.copyfile(ROOT / "config/config.txt", BOOT / "config.txt")
+    # Older builds staged a drive-specific command line here.
+    (BOOT / "cmdline.txt").unlink(missing_ok=True)
     shutil.copyfile(ROOT / "build/tf-a/build/rpi5/release/bl31.bin", BOOT / "armstub8-2712.bin")
-    for item in FIRMWARE.glob("bcm2712*.dtb"):
-        shutil.copyfile(item, BOOT / item.name)
+    for name in DEVICE_TREES:
+        shutil.copyfile(FIRMWARE / name, BOOT / name)
 
 
 if __name__ == "__main__":

@@ -16,10 +16,37 @@ static id ivar_obj(id o, const char *name) { return o; (void)name; }
 static uint8_t ivar_u8(id o, const char *cls, const char *name) {
   return *((uint8_t *)(__bridge void *)o + ivar_getOffset(class_getInstanceVariable(objc_getClass(cls), name)));
 }
+static void astc8(id<MTLDevice> dev) {
+  MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatASTC_8x8_sRGB
+                                                                          width:128 height:128 mipmapped:YES];
+  d.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+  id<MTLTexture> tex = [dev newTextureWithDescriptor:d];
+  CHECK(tex && tex.mipmapLevelCount == 8 && tex.width == 128 && tex.height == 128, "ASTC dimensions are texels");
+  uint8_t bytes[4096], out[4096];
+  for (unsigned l = 0; l < 8; ++l) {
+    unsigned n = 128 >> l;
+    pat(bytes, sizeof(bytes), l);
+    [tex replaceRegion:MTLRegionMake2D(0, 0, n, n) mipmapLevel:l withBytes:bytes bytesPerRow:16 * ((n + 7) / 8)];
+  }
+  for (unsigned l = 0; l < 8; ++l) {
+    unsigned n = 128 >> l, blocks = (n + 7) / 8;
+    pat(bytes, sizeof(bytes), l);
+    memset(out, 0, sizeof(out));
+    [tex getBytes:out bytesPerRow:16 * blocks fromRegion:MTLRegionMake2D(0, 0, n, n) mipmapLevel:l];
+    CHECK(!memcmp(out, bytes, 16 * blocks * blocks), "ASTC level %u retains whole blocks", l);
+  }
+  id<MTLTexture> view = [tex newTextureViewWithPixelFormat:MTLPixelFormatASTC_8x8_LDR];
+  pat(bytes, sizeof(bytes), 0);
+  [view getBytes:out bytesPerRow:16 fromRegion:MTLRegionMake2D(8, 16, 8, 8) mipmapLevel:0];
+  CHECK(view && !memcmp(out, bytes + 2 * 256 + 16, 16), "ASTC linear view reads the same block");
+  CHECK(![tex newTextureViewWithPixelFormat:MTLPixelFormatRGBA32Float], "ASTC blocks are not 16-byte pixels");
+}
+
 int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
   if (argc < 2 || !dlopen(argv[1], RTLD_NOW)) { printf("dlopen failed: %s\n", dlerror()); return 2; }
   id<MTLDevice> dev = (__bridge id)CFBridgingRetain(class_createInstance(objc_getClass(PECTIN_DEVICE_CLASS), 0));
   (void)ivar_obj;
+  astc8(dev);
   /* 2D array 5x4, 3 slices */
   MTLTextureDescriptor *td = [MTLTextureDescriptor new];
   td.textureType = MTLTextureType2DArray; td.pixelFormat = MTLPixelFormatRGBA8Unorm; td.width = 5; td.height = 4; td.arrayLength = 3;

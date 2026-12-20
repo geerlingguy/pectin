@@ -1,0 +1,1 @@
+console=serial0,115200 quiet root=PARTUUID={root_uuid}

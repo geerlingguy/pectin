@@ -64,8 +64,8 @@ def decompress(blob, size, sha):
     return result
 
 
-def read_boot(archive, manifest, inputs):
-    apple = inputs / "apple"
+def read_components(archive, manifest, directory):
+    apple = directory / "inputs/apple"
     apple.mkdir(parents=True, exist_ok=True)
 
     def read(key):
@@ -81,13 +81,15 @@ def read_boot(archive, manifest, inputs):
         "b9dd1cdf46a499b43fbd2a304ee0da2a2311bfbde5f7bc7bd1cf1e3b9c4b8142"))
     (apple / "DeviceTree.vma2macosap.bin").write_bytes(decompress(payload(read("DeviceTree"), b"dtre"), 61212,
         "c37e061292b2f9c21f5f30c735f0fa5702dd3dd8cd1606b3189e4dce50946903"))
+    # AppOS is already a raw APFS image.
+    (directory / "app.raw").write_bytes(read("Cryptex1,AppOS"))
 
 
 def unpack(ipsw, build, directory):
     with zipfile.ZipFile(ipsw) as archive:
-        with progress.activity("Reading Apple boot components"):
+        with progress.activity("Reading Apple boot components and App cryptex"):
             manifest = identity(archive.read("BuildManifest.plist"), build)
-            read_boot(archive, manifest, directory / "inputs")
+            read_components(archive, manifest, directory)
         for key, name, sha in [("OS", "system.raw", SYSTEM), ("Cryptex1,SystemOS", "cryptex.raw", CRYPTEX)]:
             out = directory / name
             label = "macOS" if key == "OS" else "system libraries"
