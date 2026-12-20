@@ -1324,7 +1324,10 @@ static struct {
    uint32_t rec_cap; /* floats */
    const char *no_why; /* why rx_draw_locked left the last draw to the V3D (the "rx lost by" log) */
    uint64_t staged;    /* draws that read a staged (CPU) texture in place and waited for the card */
+   uint64_t staged_copied, staged_bytes; /* staged textures copied with their draw instead */
 } g_rx; /* under g_lock */
+/* /private/tmp/pectin_ws_rx_stage_inplace: staged textures are read in place again (A/B) */
+static bool g_rx_stage_inplace;
 
 /* Clean CPU cache lines to RAM: the RX 580 reads Pi RAM over PCIe without snooping them */
 static void
@@ -1448,6 +1451,7 @@ rx_poll_locked(void)
       if (scan != g_rx.scanout)
          logf_("mfws: RX 580 VRAM scanout %s", scan ? "on" : "off");
       g_rx.scanout = scan;
+      g_rx_stage_inplace = on && stat("/private/tmp/pectin_ws_rx_stage_inplace", &st) == 0;
       if (!on)
          rx_sync_locked(NULL, 0, true, false, "off");
    }
@@ -1458,6 +1462,9 @@ rx_poll_locked(void)
                (unsigned long long)g_rx.draws, (unsigned long long)(g_rx.px >> 20), (unsigned long long)g_rx.declined,
                (unsigned long long)g_rx.failed, g_rx.us / 1e3, g_rx.drain_us / 1e3, (unsigned long long)g_rx.syncs,
                g_rx.sync_us / 1e3, (unsigned long long)g_rx.staged);
+      if (g_rx.staged_copied)
+         logf_("rx: %llu staged textures copied with their draw (%.1f MB)", (unsigned long long)g_rx.staged_copied,
+               g_rx.staged_bytes / 1e6);
       if (g_rx.air)
          logf_("rx: %llu AIR draws on the RX 580 (%.1f ms), %llu left to the V3D", (unsigned long long)g_rx.air_draws,
                g_rx.air_us / 1e3, (unsigned long long)g_rx.air_declined);
@@ -1655,10 +1662,15 @@ rx_draw_locked(uint64_t key, const struct mfws_draw *d, const struct stage_draw 
    h->ntri = (int32_t)nt;
    h->dst_pitch = (int32_t)d->dst.pitch;
    h->write_mask = wm == 15 ? 0 : (int32_t)wm;
+   /* small staged textures travel with the draw (copied now): no wait for the card before the upload space is
+    * used again (round VS-1: 5440 such waits in one bench) */
+   bool copied[2] = { false, false };
+   for (int t = 0; t < 2; t++)
+      copied[t] = staged_bytes[t] && staged_bytes[t] <= (4u << 20) && !g_rx_stage_inplace;
    for (int t = 0; t < 2; t++)
       if (n->used[t]) {
          h->va[t] = tb[t]->offset + tb_off[t];
-         h->size[t] = tb[t]->size - tb_off[t];
+         h->size[t] = copied[t] ? staged_bytes[t] : tb[t]->size - tb_off[t];
       }
    h->va[2] = d->dst.va + d->dst.bo_offset;
    h->size[2] = d->dst.pitch * d->dst.height;
@@ -1671,6 +1683,11 @@ rx_draw_locked(uint64_t key, const struct mfws_draw *d, const struct stage_draw 
    for (int t = 0; t < 2; t++)
       r.gen[t] = n->used[t] && !staged_bytes[t] ? d->tex[t].gen : 0; /* 0: no VRAM copy of an upload BO */
    r.gen[2] = d->dst.gen;
+   for (int t = 0; t < 2; t++)
+      if (copied[t]) {
+         r.stage[t] = (const uint8_t *)tb[t]->map + tb_off[t];
+         r.stage_bytes[t] = staged_bytes[t];
+      }
    r.rec = h;
    r.rec_bytes = (16 + nt * 3 * 10) * sizeof(float);
    r.params = dp;
@@ -1689,7 +1706,7 @@ rx_draw_locked(uint64_t key, const struct mfws_draw *d, const struct stage_draw 
       if (n->used[t])
          cap_sync_locked(tb[t]->handle); /* read in place unless the RX 580 has its own copy */
    for (int t = 0; t < 2; t++)
-      if (staged_bytes[t])
+      if (staged_bytes[t] && !copied[t])
          cpu_clean_range((const uint8_t *)tb[t]->map + tb_off[t], staged_bytes[t]); /* the CPU's copy reaches RAM */
    const uint64_t t1 = now_us();
    const bool ok = g_rx_fn(&r) != 0;
@@ -1704,9 +1721,12 @@ rx_draw_locked(uint64_t key, const struct mfws_draw *d, const struct stage_draw 
    g_rx.draws++;
    g_rx.px += (uint64_t)(ex - ox) * (uint64_t)(ey - oy);
    for (int t = 0; t < 2; t++)
-      if (staged_bytes[t]) {
+      if (staged_bytes[t] && !copied[t]) {
          rx_sync_locked(&tb[t]->handle, 1, false, true, "staged texture"); /* waits: the card reads it in place */
          g_rx.staged++;
+      } else if (copied[t]) {
+         g_rx.staged_copied++;
+         g_rx.staged_bytes += staged_bytes[t];
       }
    return 1;
 }

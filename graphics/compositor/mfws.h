@@ -344,6 +344,9 @@ struct mfws_rx_draw {
    int reads;               /* SYNC: the caller only reads these surfaces (the VRAM copies stay valid) */
    const char *why;         /* SYNC: who asks (statistics) */
    const void *air;         /* AIR_CHECK, AIR: the hook's record of the draw (graphics/metal/polaris_rx.inc) */
+   const void *stage[2];    /* DRAW: a staged (CPU) texture's bytes, for the hook to copy with the draw instead of
+                             * the card reading the upload BO in place (NULL: as handle / va say) */
+   uint32_t stage_bytes[2];
 };
 void mfws_set_rx(int (*fn)(const struct mfws_rx_draw *));
 /* Runs before each draw while RX compositing is on, without mfws's lock: finishes V3D work queued outside

@@ -476,8 +476,15 @@ static int rx_draw(const struct mfws_rx_draw *r) {
     if (!d) return 0;
     d->used = ++gRx.tick;
     RxSurf *t[2] = { NULL, NULL };
+    id sb[2] = { nil, nil };   /* staged textures copied with the draw */
     int fmt = r->dst_fmt;
     for (int i = 0; i < 2; i++) {
+        if (r->stage[i] && r->stage_bytes[i]) {
+            sb[i] = rx_bytes(r->stage[i], r->stage_bytes[i], NULL, 0, NULL);
+            if (!sb[i]) return 0;
+            gRx.vramTex++;
+            continue;
+        }
         if (r->handle[i]) t[i] = rx_containing(r->handle[i], rh->va[i]);
         /* the VRAM copy if it is whole and current (as for destinations); else the surface in place, once
          * changes only the copy has are back in Pi RAM */
@@ -503,7 +510,8 @@ static int rx_draw(const struct mfws_rx_draw *r) {
     rx_set(e, rb, 0, 0);
     rx_set(e, rb, pa, 1);
     for (int i = 0; i < 2; i++)
-        if (t[i]) rx_set(e, t[i]->buf, rh->va[i] - t[i]->va, 2 + i);
+        if (sb[i]) rx_set(e, sb[i], 0, 2 + i);
+        else if (t[i]) rx_set(e, t[i]->buf, rh->va[i] - t[i]->va, 2 + i);
     rx_set(e, d->buf, 0, 4);
     rx_dispatch(e, pso, r->groups_x, r->groups_y);
     rx_dispatched();
