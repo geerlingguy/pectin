@@ -49,6 +49,7 @@ typedef struct {
     int tex;                 /* a texture cache copy (rx_texcache): bytes as rows of 'pitch', never drawn into */
     int scan;                /* a desktop picture the card's display shows (rx_scanout): presenting doesn't write it
                               * back (the Pi's display doesn't read it); any other sync still does */
+    int wbPend;              /* written back by a lazy present, not waited for: the next sync of it waits */
 } RxSurf;
 
 static struct {
@@ -62,6 +63,9 @@ static struct {
                               * once its fence is (rx_keep_trim) */
     int nkeep;
     uint64_t trims, trimWaits;
+    uint64_t lazySyncs, lazyAt, lazySettles;
+    int lazy;                /* /private/tmp/pectin_ws_rx_presentlazy: present starts its writebacks and returns; the
+                              * wait moves to the next V3D submission (rx_lazy_settle) or a sync of those surfaces */
     struct { int line; uint64_t n, ticks; } waitAt[16]; /* rx_wait by source line (the "rx waits at" log) */
     struct { int line; uint64_t n; } failAt[16];        /* rx_draw's refusals by source line */
     struct { const char *why; uint64_t n, ticks, noWb; } syncWait[16];
@@ -135,6 +139,18 @@ static id rx_pipeline(uint64_t key, int fmt) {
  * nothing waits in -dealloc). */
 static void rx_submit(void);
 #define rx_wait() rx_wait_at(__LINE__)
+/* the last command buffer a lazy present left running (+1), for rx_lazy_settle on another thread */
+static id gRxLazyCb;
+extern void (*volatile mf_iokit_pre_gpu)(void);
+/* Before any V3D submission (mfv3d_iokit.c): whatever the V3D reads or writes, the card's writebacks are in Pi
+ * RAM first. Reads only the slot, so any thread may call it. */
+static void rx_lazy_settle(void) {
+    id cb = __atomic_exchange_n(&gRxLazyCb, (id)nil, __ATOMIC_ACQ_REL);
+    if (!cb) return;
+    ((void (*)(id, SEL))objc_msgSend)(cb, @selector(waitUntilCompleted));
+    ((void (*)(id, SEL))objc_msgSend)(cb, @selector(release));
+    __atomic_fetch_add(&gRx.lazySettles, 1, __ATOMIC_RELAXED);
+}
 static void rx_wait_at(int line) {
     rx_submit();
     if (gRx.last) {
@@ -151,6 +167,9 @@ static void rx_wait_at(int line) {
     for (int i = 0; i < gRx.nkeep; i++) ((void (*)(id, SEL))objc_msgSend)(gRx.keep[i], @selector(release));
     gRx.nkeep = 0;
     gRx.ninplace = 0;
+    for (int i = 0; i < RX_SURFS; i++) gRx.surf[i].wbPend = 0;
+    id lz = __atomic_exchange_n(&gRxLazyCb, (id)nil, __ATOMIC_ACQ_REL);
+    if (lz) ((void (*)(id, SEL))objc_msgSend)(lz, @selector(release));
 }
 
 static void rx_inplace_add(uint32_t handle) {
@@ -478,9 +497,10 @@ static void rx_log(void) {
                      gRx.resident / 1e6, (unsigned long long)gRx.waits, gRx.waitTicks / 54e3,
                      (unsigned long long)gRx.syncWaits, (unsigned long long)gRx.syncs,
                      (unsigned long long)gRx.submits, (unsigned long long)gRx.texCached, gRx.texBytes / 1e6);
-    if (gRx.logAt && (gRx.trims || gRx.trimWaits))
-        mfws_rx_logf("rx vram: keep list trimmed %llu times, %llu full waits", (unsigned long long)gRx.trims,
-                     (unsigned long long)gRx.trimWaits);
+    if (gRx.logAt && (gRx.trims || gRx.trimWaits || gRx.lazySyncs))
+        mfws_rx_logf("rx vram: keep list trimmed %llu times, %llu full waits; %llu lazy presents, %llu settled before "
+                     "a V3D submission", (unsigned long long)gRx.trims, (unsigned long long)gRx.trimWaits,
+                     (unsigned long long)gRx.lazySyncs, (unsigned long long)gRx.lazySettles);
     if (gRx.logAt && gRx.waitAt[0].line) {
         char line[2048];
         int at = snprintf(line, sizeof(line), "rx waits at (polaris_rx.inc line: n ms):");
@@ -651,6 +671,20 @@ static void rx_lost(const char *why, const RxSurf *s) {
 static void rx_sync(const struct mfws_rx_draw *r) {
     RxSurf *hit[RX_SURFS];
     int n = 0;
+    const uint64_t lnow = mach_absolute_time();
+    if (lnow - gRx.lazyAt > 27000000ull) { /* ~0.5 s */
+        gRx.lazyAt = lnow;
+        const int fd = open("/private/tmp/pectin_ws_rx_presentlazy", 0);
+        if (fd >= 0) close(fd);
+        if ((fd >= 0) != gRx.lazy) mfws_rx_logf("mfws: RX lazy present %s", fd >= 0 ? "on" : "off");
+        gRx.lazy = fd >= 0;
+        if (gRx.lazy) mf_iokit_pre_gpu = rx_lazy_settle;
+    }
+    /* present's "read all" while the card scans out: the Pi's display is frozen, so only the V3D and the CPU read
+     * Pi RAM later. Their syncs wait for the surfaces (wbPend); every V3D submission waits first (rx_lazy_settle). */
+    BOOL scanning = NO;
+    if (gRx.lazy && r->nhandles == 0 && r->reads && !r->drop)
+        for (int i = 0; i < RX_SURFS && !scanning; i++) scanning = gRx.surf[i].buf && gRx.surf[i].scan;
     BOOL wait = r->drop || (r->nhandles == 0 && gRx.ninplace > 0), hadDirty = NO;
     for (unsigned k = 0; k < r->nhandles && !wait; k++) wait = r->handles[k] && rx_inplace_has(r->handles[k]);
     for (int i = 0; i < RX_SURFS; i++) {
@@ -660,8 +694,9 @@ static void rx_sync(const struct mfws_rx_draw *r) {
         for (unsigned k = 0; k < r->nhandles && !match; k++) match = r->handles[k] && r->handles[k] == s->handle;
         if (!match) continue;
         if (r->nhandles == 0 && r->reads && s->scan) continue; /* present's "read all": only the card shows it */
-        wait |= s->dirty;
+        wait |= s->dirty || s->wbPend;
         hadDirty |= s->dirty;
+        if (scanning && s->dirty) s->wbPend = 1;
         if (r->nhandles == 0 && r->reads && s->dirty) {
             int j = -1, least = 0;
             for (int q = 0; q < 8; q++) {
@@ -683,6 +718,13 @@ static void rx_sync(const struct mfws_rx_draw *r) {
     }
     gRx.syncs++;
     rx_submit(); /* nothing queued waits for a later sync to start */
+    if (wait && scanning && gRx.last) {
+        id cb = ((id (*)(id, SEL))objc_msgSend)(gRx.last, @selector(retain));
+        id old = __atomic_exchange_n(&gRxLazyCb, cb, __ATOMIC_ACQ_REL);
+        if (old) ((void (*)(id, SEL))objc_msgSend)(old, @selector(release));
+        gRx.lazySyncs++;
+        return;
+    }
     if (!wait) return;
     gRx.syncWaits++;
     const uint64_t t0 = mach_absolute_time();

@@ -44,6 +44,9 @@ bool mf_iokit_open(struct mf_iokit *k, FILE *log);
 void mf_iokit_close(struct mf_iokit *k);
 /* CACHE_SYNC (clean + invalidate the CPU cache lines of a BO). */
 bool mf_iokit_cache_sync(struct mf_iokit *k, const struct mf_bo *bo);
+/* Called before every V3D submission (CL, TFU, CSD) when set: the RX 580 compositing path waits there for
+ * writebacks into Pi RAM it left running (graphics/metal/polaris_rx.inc, lazy present). */
+extern void (*volatile mf_iokit_pre_gpu)(void);
 /* uAPI v2 async CL submit: returns seqno (> 0) on success, 0 on failure.
  * When s->bo_nosync_mask != 0, skips kernel-wide cache sync (pre-syncs only
  * non-nosync BOs) and sets *out_need_post_sync = true so the caller syncs
