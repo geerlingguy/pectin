@@ -1315,7 +1315,6 @@ static struct {
    bool bypass;  /* draw_locked again on the V3D after the RX 580 refused a draw it had accepted */
    bool allsync; /* /private/tmp/pectin_ws_rx_allsync: mfws_flush_rw syncs every copy as a writer (A/B) */
    bool air;     /* /private/tmp/pectin_ws_rx_air: QuartzCore AIR draws on the card too (mfws_rx_air) */
-   bool present_all; /* /private/tmp/pectin_ws_rx_presentall: presents write back every copy (A/B) */
    uint64_t air_draws, air_declined, air_us;
    uint64_t check_us, last_log_us;
    uint64_t draws, declined, failed, us, drain_us, px, syncs, sync_us;
@@ -1443,10 +1442,6 @@ rx_poll_locked(void)
       if (air != g_rx.air)
          logf_("mfws: RX 580 AIR draws %s", air ? "on" : "off");
       g_rx.air = air;
-      const bool pall = on && stat("/private/tmp/pectin_ws_rx_presentall", &st) == 0;
-      if (pall != g_rx.present_all)
-         logf_("mfws: RX presents write back %s", pall ? "every copy" : "the display's stage only (AIR draws on)");
-      g_rx.present_all = pall;
       if (!on)
          rx_sync_locked(NULL, 0, true, false, "off");
    }
@@ -1470,13 +1465,6 @@ int
 mfws_rx_air_on(void)
 {
    return g_inited && g_rx_fn && g_rx.on && g_rx.air && !g_dead;
-}
-
-/* A present writes back every RX 580 copy (AIR draws off, or the A/B flag) */
-int
-mfws_rx_present_all(void)
-{
-   return !mfws_rx_air_on() || g_rx.present_all;
 }
 
 int

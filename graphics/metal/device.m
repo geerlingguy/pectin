@@ -4039,10 +4039,6 @@ extern void mfws_flush_rw(const uint32_t *reads, unsigned nr, const uint32_t *wr
 extern int mfws_rx_air_on(void);
 extern void mfws_flush_drop(const uint32_t *handles, unsigned n);
 #define RV_RW_ALL (~0u) /* mfws.h MFWS_RW_ALL */
-/* With AIR draws on the RX 580, a present writes back only the display's stage, not every VRAM copy, unless
- * /private/tmp/pectin_ws_rx_presentall exists (A/B; for readers of WindowServer's surfaces in Pi RAM) */
-extern int mfws_rx_present_all(void);
-static BOOL rv_present_reads_all(void) { return mfws_rx_present_all() != 0; }
 /* mfws_flush for a caller that reads texture r and writes texture w (either nil) and touches nothing else */
 static void rv_flush_rw(PectinV3DTexture *r, PectinV3DTexture *w) {
     PectinV3DTexture *rr = r ? rv_tex_root(r) : nil, *wr = w ? rv_tex_root(w) : nil;
@@ -10298,10 +10294,10 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
         }
         if (converted) {
             const uint64_t seq = direct && mayOverlap && !rv_off_word("overlap") && rv_overlap_queue() ? mfws_submit_nowait() : 0;
-            if (!seq) { /* the display reads the stage (only: the source's RX 580 copy needn't come back for it) */
+            if (!seq) { /* the display reads the stage */
                 PectinV3DTexture *ra = rv_tex_root(source), *rb = rv_tex_root(stage);
-                const uint32_t rh[2] = { rb ? rb->_boHandle : 0, ra ? ra->_boHandle : 0 };
-                if (rh[0] && rh[1]) mfws_flush_rw(rh, rv_present_reads_all() ? 2 : 1, NULL, 0);
+                const uint32_t rh[2] = { ra ? ra->_boHandle : 0, rb ? rb->_boHandle : 0 };
+                if (rh[0] && rh[1]) mfws_flush_rw(rh, 2, NULL, 0);
                 else mfws_flush();
             }
             rv_gpu_onepass_pair(source, stage);
@@ -10595,10 +10591,8 @@ static int pectin_present_timing_fd(void) {
     uint64_t overlapJob = 0;
     if (gDev.displayDirectedSwaps)
         pectin_stage_dual_scanout(_device, _presentTex, gIsWindowServer && !_sigCount && !_rvDrawableCount && timingFd < 0, &overlapJob);
-    if (!overlapJob) /* presenting reads; the RX 580's VRAM copies stay valid. With the display fed from the stage
-                      * (synced above) and AIR draws on the card, nothing else reads the desktop surfaces in Pi RAM
-                      * now: their copies stay on the card (AIR-12: 2.2 GB of writebacks) */
-        mfws_flush_rw(NULL, gDev.displayDirectedSwaps && !rv_present_reads_all() ? 0 : RV_RW_ALL, NULL, 0);
+    if (!overlapJob)
+        mfws_flush_rw(NULL, RV_RW_ALL, NULL, 0); /* presenting reads; the RX 580's VRAM copies stay valid */
     if (gDev.displayDirectedSwaps) {
         /* The IOMFB route bypasses doPresent. Count one CA framebuffer
          * per staging commit, excluding captures and offscreen work. */
