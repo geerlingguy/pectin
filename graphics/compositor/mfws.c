@@ -1324,10 +1324,12 @@ static struct {
    uint32_t rec_cap; /* floats */
    const char *no_why; /* why rx_draw_locked left the last draw to the V3D (the "rx lost by" log) */
    uint64_t staged;    /* draws that read a staged (CPU) texture in place and waited for the card */
+   uint64_t clears_on_card;     /* clears of surfaces the card held the latest pixels of, drawn there */
    uint64_t staged_copied, staged_bytes; /* staged textures copied with their draw instead */
 } g_rx; /* under g_lock */
 /* /private/tmp/pectin_ws_rx_stage_inplace: staged textures are read in place again (A/B) */
 static bool g_rx_stage_inplace;
+static bool g_rx_clear_v3d; /* /private/tmp/pectin_ws_rx_clear_v3d: clears always on the V3D (A/B) */
 /* /private/tmp/pectin_ws_rx_syncall: every BO of an AIR draw is cache-synced before it (A/B) */
 static bool g_rx_syncall;
 
@@ -1454,6 +1456,7 @@ rx_poll_locked(void)
          logf_("mfws: RX 580 VRAM scanout %s", scan ? "on" : "off");
       g_rx.scanout = scan;
       g_rx_stage_inplace = on && stat("/private/tmp/pectin_ws_rx_stage_inplace", &st) == 0;
+      g_rx_clear_v3d = on && stat("/private/tmp/pectin_ws_rx_clear_v3d", &st) == 0;
       g_rx_syncall = on && stat("/private/tmp/pectin_ws_rx_syncall", &st) == 0;
       if (!on)
          rx_sync_locked(NULL, 0, true, false, "off");
@@ -1465,6 +1468,8 @@ rx_poll_locked(void)
                (unsigned long long)g_rx.draws, (unsigned long long)(g_rx.px >> 20), (unsigned long long)g_rx.declined,
                (unsigned long long)g_rx.failed, g_rx.us / 1e3, g_rx.drain_us / 1e3, (unsigned long long)g_rx.syncs,
                g_rx.sync_us / 1e3, (unsigned long long)g_rx.staged);
+      if (g_rx.clears_on_card)
+         logf_("rx: %llu clears drawn on the RX 580 (it held the latest pixels)", (unsigned long long)g_rx.clears_on_card);
       if (g_rx.staged_copied)
          logf_("rx: %llu staged textures copied with their draw (%.1f MB)", (unsigned long long)g_rx.staged_copied,
                g_rx.staged_bytes / 1e6);
@@ -2779,7 +2784,17 @@ mfws_clear(uint32_t conn, const struct mfws_surface *dst, const float rgba[4])
        dst->pitch >= dst->width * dbpp && (dst->bo_offset & 3u) == 0 &&
        (uint64_t)dst->bo_offset + (uint64_t)dst->pitch * dst->height <= dst->len) {
       pthread_mutex_lock(&g_lock);
-      if (init_locked(conn)) {
+      /* the card holds the latest pixels (no V3D write since): clear its copy with a draw there instead of
+       * writing them back, waiting and uploading again (VS-11: clears lost 0.5 GB of copies, 0.66 s of waits) */
+      bool on_card = false;
+      if (g_rx.any && g_rx_fn && !g_rx.bypass && !g_rx_clear_v3d) {
+         struct mfws_rx_draw q = { .op = MFWS_RX_OWNS, .key = dst->va + dst->bo_offset };
+         q.handle[2] = dst->handle;
+         on_card = g_rx_fn(&q) == 1;
+      }
+      if (on_card) {
+         g_rx.clears_on_card++; /* the draw below (mfws_draw) goes to the card */
+      } else if (init_locked(conn)) {
          rx_sync_locked(&dst->handle, 1, false, false, "clear"); /* the clear changes its generation */
          if (g_batch.active && (!same_surface(&g_batch.dst, dst) || g_batch.draws > 0))
             submit_batch_locked(false);

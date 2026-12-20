@@ -325,6 +325,7 @@ enum {
    MFWS_RX_AIR_CHECK, /* can the AIR draw 'air' run on the card now? nothing is drained (mfws_rx_air) */
    MFWS_RX_AIR,       /* queue the AIR draw 'air' (the V3D is idle); 0 = not drawn, nothing changed */
    MFWS_RX_SCANOUT,   /* show the desktop picture 'air' (struct mfws_rx_scanout) on the card's display; 0 = not shown */
+   MFWS_RX_OWNS,      /* does the card hold changes to handle[2] (va[2] in rec-less form: 'key') not yet in Pi RAM? */
 };
 struct mfws_rx_draw {
    int op;

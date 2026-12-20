@@ -1377,6 +1377,13 @@ static int rx_hook(const struct mfws_rx_draw *r) {
         objc_autoreleasePoolPop(pool);
         return ok;
     }
+    if (r->op == MFWS_RX_OWNS) {
+        for (int i = 0; i < RX_SURFS; i++) {
+            const RxSurf *s = &gRx.surf[i];
+            if (s->buf && !s->tex && s->dirty && s->handle == r->handle[2] && s->va == (uint32_t)r->key) return 1;
+        }
+        return 0;
+    }
     if (r->op == MFWS_RX_CHECK) return rx_pipeline(r->key, r->dst_fmt | RX_FMT_V3D_TEX0 | RX_FMT_V3D_TEX1) != nil;
     void *pool = objc_autoreleasePoolPush();
     const int ok = rx_draw(r);
