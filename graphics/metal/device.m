@@ -10197,7 +10197,8 @@ static kern_return_t rv_direct_call(uint64_t op, uint32_t sid, uint64_t a, uint6
     uint32_t n = out ? 4u : 0u;
     return IOConnectCallScalarMethod(gDev.conn, PECTIN_DIRECT_SCANOUT, in, 5u, out, out ? &n : NULL);
 }
-static PectinV3DTexture *rv_direct_target(PectinV3DDevice *dev, uint32_t sid, uint32_t w, uint32_t h, int *index, int *lost) {
+static PectinV3DTexture *rv_direct_target(PectinV3DDevice *dev, uint32_t sid, uint32_t w, uint32_t h, int *index, int *lost,
+                                           uint32_t *page) {
     static PectinV3DTexture *tex[2];
     static double retry;
     if (rv_off_word("directdisplay")) return nil;
@@ -10211,7 +10212,8 @@ static PectinV3DTexture *rv_direct_target(PectinV3DDevice *dev, uint32_t sid, ui
         return nil;
     }
     *lost = (out[0] & 0x100u) != 0;   /* a job failed: no telling what the buffers hold */
-    out[0] &= ~(uint64_t)0x100u;
+    if (page) *page = (uint32_t)(out[0] >> 32);   /* the buffer's page number (0: older kernel) */
+    out[0] &= 0xffu;
     const int i = out[0] ? 1 : 0;
     const uint64_t bytes = (uint64_t)gDisplay.mode.pitch * h;
     if (i) pectin_display_back(&gDisplay, gDev.conn);
@@ -10273,20 +10275,13 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
     const uint32_t width = (uint32_t)source->_width, height = (uint32_t)source->_height;
     if (!sid || !width || !height) return;
     /* RX 580 VRAM scanout (polaris_rx.inc rx_scanout, /private/tmp/pectin_ws_rx_scanout): the card converts the
-     * picture from its VRAM copy for its own display. The Pi's display then keeps what it shows: its swap flips
-     * to a back buffer that is not redrawn, and the first conversion after this stops is a whole one. */
+     * picture from its VRAM copy for its own display, tagged with the Pi buffer its swap flips to (the card's display
+     * shows it at that flip, not before: QuartzCore commits some pictures in parts). The Pi's display then keeps what
+     * it shows: its swap flips to a back buffer that is not redrawn, and the first conversion after this stops is a
+     * whole one. */
     static int rxScanout;
-    BOOL rxShown = NO;
-    if (mfws_rx_scanout_on()) {
-        (void)pectin_tex_ensure_gpu_va(source);
-        void *base = IOSurfaceGetBaseAddress(source->_iosurface);
-        const uint32_t off = base ? (uint32_t)((uint8_t *)source->_contents - (uint8_t *)base) : 0u;
-        const struct mfws_rx_scanout sc = { source->_boHandle, source->_gpuVa + off, (uint32_t)source->_pitch, height,
-                                            width, height, rv_tex_gen(source), sid,
-                                            strcmp(source->_rvSurfName, "CA Transient Framebuffer") == 0 };
-        rxShown = source->_boHandle && source->_gpuVa && mfws_rx_scanout(&sc);
-        rxScanout = 1;
-    } else if (rxScanout) {
+    const int rxOn = mfws_rx_scanout_on();
+    if (!rxOn && rxScanout) {
         rxScanout = 0;
         (void)mfws_rx_scanout(NULL);
     }
@@ -10312,8 +10307,21 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
     struct Conversion next = {0};
     int directIndex = -1, lost = 0;
     const uint64_t acquireStart = rv_uptime_ns();
-    PectinV3DTexture *direct = rv_direct_target(device, sid, width, height, &directIndex, &lost);
+    uint32_t directPage = 0;
+    PectinV3DTexture *direct = rv_direct_target(device, sid, width, height, &directIndex, &lost, &directPage);
     const uint64_t acquireTime = rv_uptime_ns() - acquireStart;
+    BOOL rxShown = NO;
+    if (rxOn) {
+        (void)pectin_tex_ensure_gpu_va(source);
+        void *base = IOSurfaceGetBaseAddress(source->_iosurface);
+        const uint32_t off = base ? (uint32_t)((uint8_t *)source->_contents - (uint8_t *)base) : 0u;
+        const struct mfws_rx_scanout sc = { source->_boHandle, source->_gpuVa + off, (uint32_t)source->_pitch, height,
+                                            width, height, rv_tex_gen(source), sid,
+                                            strcmp(source->_rvSurfName, "CA Transient Framebuffer") == 0,
+                                            direct ? directPage : 0u };
+        rxShown = source->_boHandle && source->_gpuVa && mfws_rx_scanout(&sc);
+        rxScanout = 1;
+    }
     if (lost || !direct || rxShown) memset(history, 0, sizeof(history));
     if (rxShown) {
         if (direct) (void)rv_direct_call(1, sid, (uint64_t)directIndex, 0, 0, NULL); /* shown as it is */

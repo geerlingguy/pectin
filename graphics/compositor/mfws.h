@@ -371,6 +371,7 @@ struct mfws_rx_scanout {
    uint64_t gen;                     /* its content generation (0 = unknown) */
    uint32_t sid;                     /* its IOSurface ID (trace only) */
    uint32_t transient;               /* "CA Transient Framebuffer" (trace only) */
+   uint32_t pi;                      /* page number of the Pi display buffer its swap flips to (0: unknown) */
 };
 int mfws_rx_scanout_on(void);
 /* For the hook, under mfws's lock: CPU writes to BO 'handle' reach RAM before the card reads it in place or copies

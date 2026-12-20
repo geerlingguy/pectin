@@ -1210,31 +1210,21 @@ static int rx_air(const RxAirRec *a, int op) {
  * the card's HDMI. Nothing crosses PCIe once the picture's copy is in VRAM. */
 #include "rx_scanout.h"
 
-extern uint64_t dispatch_time(uint64_t when, int64_t delta);
-extern void dispatch_after_f(uint64_t when, PectinDispatchQueue queue, void *context, void (*work)(void *));
-
-/* A frame is shown only once WindowServer is done with it. QuartzCore sometimes finishes one desktop picture in
- * two command buffers; showing the first commit put a half-drawn picture on screen for a frame (back window over
- * the front one, Dock missing). So a conversion is held for a few ms and dropped if the same framebuffer is
- * converted again (the rest of the picture); a conversion of another framebuffer publishes it at once.
- * /private/tmp/pectin_ws_rx_scanhold holds the wait in ms (absent: RXS_HOLD_MS, 0: publish at commit). */
-#define RXS_HOLD_MS 0u /* round WR-1: no picture came in two parts, and holding cost 18% of drag speed */
-
+/* Frames are shown when WindowServer swaps them (rx_scanout.h, version 2): QuartzCore commits some pictures in
+ * parts and redraws a buffer before its swap, and showing each commit put half-drawn pictures on the card's display
+ * for a frame (rounds WR-1..5: Dock missing, window chrome blank, pieces of the window behind). Each frame names
+ * the Pi display buffer the swap will flip to, and the mirror shows the newest frame of the buffer the Pi shows. */
 static struct {
     RvRxsFile *f;
     const volatile RvRxsAck *ack;
     int failed;
     uint64_t ackTry;
     id buf[RV_RXS_BUFFERS];
-    uint64_t bufFrame[RV_RXS_BUFFERS]; /* the frame each buffer holds (0: none, or one never shown) */
+    uint64_t bufFrame[RV_RXS_BUFFERS]; /* the frame each buffer holds (0: none) */
+    uint32_t bufPi[RV_RXS_BUFFERS];    /* and its Pi buffer tag */
     uint32_t w, h, pitch;
-    uint64_t seq;                      /* the newest conversion's frame number (published or not) */
-    /* the held conversion, under pubLock (the timer publishes it from another thread) */
-    rv_sd_lock_t pubLock;
-    uint64_t heldN, heldAt;
-    uint32_t heldIndex, heldFence, heldHandle;
-    uint32_t holdMs;
-    uint64_t holdPoll;
+    uint64_t seq;                      /* the newest frame's number */
+    uint64_t flagPoll;
     int trace;                         /* /private/tmp/pectin_ws_rx_scantrace: a log line per conversion */
     uint64_t lastConv;
     /* /private/tmp/pectin_ws_rx_scancap: the last RXS_CAP converted frames are kept in VRAM; writing a number
@@ -1249,7 +1239,7 @@ static struct {
     uint32_t capW, capH, capPitch;
     unsigned capNext;
     long dumpSeen;
-    uint64_t logAt, frames, noMirror, waited, waitTicks, dropped, failedConv, replaced, byTimer, byNext;
+    uint64_t logAt, frames, noMirror, waited, waitTicks, dropped, failedConv, superseded, untagged;
 } gRxs;
 
 /* The mirror's acknowledgements, once it has made the file. */
@@ -1301,25 +1291,18 @@ static uint64_t rxs_taken(void) {
     return __atomic_load_n(&k->taken, __ATOMIC_ACQUIRE);
 }
 
+/* The frame the display has a flip to, not yet latched (0: none). */
+static uint64_t rxs_pending(void) {
+    const volatile RvRxsAck *k = gRxs.ack;
+    if (!k || __atomic_load_n(&k->generation, __ATOMIC_ACQUIRE) != gRxs.f->generation) return 0;
+    return __atomic_load_n(&k->pending, __ATOMIC_ACQUIRE);
+}
+
 /* The flag files, every ~0.5 s. */
 static void rxs_poll_flags(void) {
     const uint64_t now = mach_absolute_time();
-    if (gRxs.holdPoll && now - gRxs.holdPoll < 27000000ull) return;
-    gRxs.holdPoll = now;
-    uint32_t ms = RXS_HOLD_MS;
-    const int fd = open("/private/tmp/pectin_ws_rx_scanhold", 0);
-    if (fd >= 0) {
-        char t[16] = {0};
-        const long n = read(fd, t, sizeof(t) - 1);
-        close(fd);
-        if (n > 0 && t[0] >= '0' && t[0] <= '9') {
-            ms = 0;
-            for (long i = 0; i < n && t[i] >= '0' && t[i] <= '9'; i++) ms = ms * 10u + (uint32_t)(t[i] - '0');
-            if (ms > 100u) ms = 100u;
-        }
-    }
-    if (ms != gRxs.holdMs) mfws_rx_logf("mfws: RX scanout holds each frame %u ms for the rest of its picture", ms);
-    gRxs.holdMs = ms;
+    if (gRxs.flagPoll && rx_ms(now - gRxs.flagPoll) < 500.0) return;
+    gRxs.flagPoll = now;
     const int tf = open("/private/tmp/pectin_ws_rx_scantrace", 0);
     if (tf >= 0) close(tf);
     if ((tf >= 0) != gRxs.trace) mfws_rx_logf("mfws: RX scanout trace %s", tf >= 0 ? "on" : "off");
@@ -1336,6 +1319,89 @@ static void rxs_poll_flags(void) {
     if (na >= 0) close(na);
     if ((na >= 0) != gRxs.noAir) mfws_rx_logf("mfws: RX AIR draws %s", na >= 0 ? "off (bisection)" : "on");
     gRxs.noAir = na >= 0;
+}
+
+static double rxs_ms(uint64_t ticks) { return rx_ms(ticks); }
+
+/* VRAM scanout stops: the mirror goes back to copying the Pi's display, and present writes desktop pictures back. */
+static void rxs_stop(void) {
+    if (gRxs.f && gRxs.f->active) {
+        __atomic_store_n(&gRxs.f->active, 0u, __ATOMIC_RELEASE);
+        mfws_rx_logf("mfws: RX scanout stopped after %llu frames", (unsigned long long)gRxs.seq);
+    }
+    for (int i = 0; i < RX_SURFS; i++) gRx.surf[i].scan = 0;
+}
+
+static void rxs_log(void) {
+    const uint64_t now = mach_absolute_time();
+    if (gRxs.logAt && rxs_ms(now - gRxs.logAt) < 5000.0) return;
+    if (gRxs.logAt)
+        mfws_rx_logf("rx scanout: %llu frames to the card's display (%llu written over a frame never shown, "
+                     "%llu with no Pi buffer: shown at once), %llu waited %.1f ms for a free buffer, "
+                     "%llu dropped (no free buffer), %llu without a mirror, %llu not converted",
+                     (unsigned long long)gRxs.frames, (unsigned long long)gRxs.superseded,
+                     (unsigned long long)gRxs.untagged, (unsigned long long)gRxs.waited, rxs_ms(gRxs.waitTicks),
+                     (unsigned long long)gRxs.dropped, (unsigned long long)gRxs.noMirror,
+                     (unsigned long long)gRxs.failedConv);
+    gRxs.frames = gRxs.waited = gRxs.waitTicks = gRxs.dropped = gRxs.noMirror = gRxs.failedConv = 0;
+    gRxs.superseded = gRxs.untagged = 0;
+    gRxs.logAt = now;
+}
+
+/* New scanout buffers for w x h (a new generation: the mirror takes them from the next frame). */
+static int rxs_buffers(uint32_t w, uint32_t h) {
+    const uint32_t pitch = (w * 4u + 255u) & ~255u;
+    id nb[RV_RXS_BUFFERS] = { nil };
+    uint64_t mc[RV_RXS_BUFFERS] = { 0 };
+    for (unsigned i = 0; i < RV_RXS_BUFFERS; i++) {
+        nb[i] = ((id (*)(id, SEL, NSUInteger, NSUInteger))objc_msgSend)(gRx.dev, @selector(newBufferWithLength:options:),
+                                                                       (NSUInteger)pitch * h, RX_PRIVATE);
+        mc[i] = nb[i] ? ((uint64_t (*)(id, SEL))objc_msgSend)(nb[i], @selector(gpuAddress)) : 0;
+        if (!nb[i] || !mc[i] || (mc[i] & 255u)) {
+            for (unsigned j = 0; j <= i; j++) if (nb[j]) ((void (*)(id, SEL))objc_msgSend)(nb[j], @selector(release));
+            mfws_rx_logf("mfws: RX scanout: no VRAM for %ux%u scanout buffers", w, h);
+            return 0;
+        }
+    }
+    /* the old buffers may still be on screen until the mirror takes the new generation: freed once the card is idle */
+    for (unsigned i = 0; i < RV_RXS_BUFFERS; i++) if (gRxs.buf[i]) rx_keep(gRxs.buf[i]);
+    RvRxsFile *f = gRxs.f;
+    __atomic_store_n(&f->active, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&f->head, 0ull, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < RV_RXS_RING; i++) f->ring[i].seq = 0;
+    f->width = w; f->height = h; f->pitch = pitch; f->format = 0;
+    for (unsigned i = 0; i < RV_RXS_BUFFERS; i++) {
+        gRxs.buf[i] = nb[i]; f->mc[i] = mc[i]; f->owner[i] = 0; gRxs.bufFrame[i] = 0; gRxs.bufPi[i] = 0;
+    }
+    __atomic_store_n(&f->generation, mach_absolute_time() ^ ((uint64_t)getpid() << 40), __ATOMIC_RELEASE);
+    gRxs.w = w; gRxs.h = h; gRxs.pitch = pitch; gRxs.seq = 0;
+    mfws_rx_logf("mfws: RX scanout: %u buffers %ux%u pitch %u from MC 0x%llx", RV_RXS_BUFFERS, w, h, pitch,
+                 (unsigned long long)mc[0]);
+    return 1;
+}
+
+/* A buffer for frame n (rx_scanout.h): one holding nothing, a frame older than the one on screen, or a frame the
+ * mirror will never show (a newer one is for the same Pi buffer, or it was untagged and is no longer the newest),
+ * and never the frame the display has a flip to. Claimed in owner[] before 'pending' is read (the mirror does the
+ * reverse). -1: none. */
+static int rxs_free_buffer(uint64_t n) {
+    RvRxsFile *f = gRxs.f;
+    const uint64_t taken = rxs_taken();
+    for (unsigned i = 0; i < RV_RXS_BUFFERS; i++) {
+        const uint64_t fr = gRxs.bufFrame[i];
+        int ok = !fr || fr < taken;
+        if (!ok && fr > taken) {
+            for (unsigned j = 0; j < RV_RXS_BUFFERS && !ok; j++)
+                ok = j != i && gRxs.bufFrame[j] > fr && (!gRxs.bufPi[i] || gRxs.bufPi[j] == gRxs.bufPi[i]);
+        }
+        if (!ok) continue;
+        if (!fr) return (int)i;
+        __atomic_store_n(&f->owner[i], n, __ATOMIC_SEQ_CST);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (rxs_pending() != fr) return (int)i;
+        __atomic_store_n(&f->owner[i], fr, __ATOMIC_SEQ_CST);
+    }
+    return -1;
 }
 
 #define RXS_CAP 32u
@@ -1426,119 +1492,6 @@ static void rxs_cap_dump(void) {
     mfws_rx_logf("mfws: RX scanout capture: dump %ld wrote %u frames to /private/tmp/rxs_cap", want, written);
 }
 
-/* rx_ms: see the top of the file */
-static double rxs_ms(uint64_t ticks) { return rx_ms(ticks); }
-
-/* Frame n (in buffer index, ready at the card's fence) goes to the mirror. Under pubLock. */
-static void rxs_publish_locked(uint64_t n, uint32_t index, uint32_t fence) {
-    RvRxsFile *f = gRxs.f;
-    RvRxsFrame *fr = &f->ring[n % RV_RXS_RING];
-    __atomic_store_n(&fr->seq, 0ull, __ATOMIC_RELEASE);
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    fr->index = index;
-    fr->fence = fence;
-    __atomic_store_n(&fr->seq, n, __ATOMIC_RELEASE);
-    __atomic_store_n(&f->head, n, __ATOMIC_RELEASE);
-    if (!f->active) {
-        __atomic_store_n(&f->active, 1u, __ATOMIC_RELEASE);
-        mfws_rx_logf("mfws: RX scanout started (generation %llx)", (unsigned long long)f->generation);
-    }
-    gRxs.frames++;
-}
-
-/* The held frame goes out (why: "timer" or "next"). Under pubLock. */
-static void rxs_release_held_locked(const char *why) {
-    if (!gRxs.heldN) return;
-    rxs_publish_locked(gRxs.heldN, gRxs.heldIndex, gRxs.heldFence);
-    if (why[0] == 't') gRxs.byTimer++; else gRxs.byNext++;
-    if (gRxs.trace)
-        mfws_rx_logf("rxs pub n=%llu buf=%u after %.2f ms (%s)", (unsigned long long)gRxs.heldN, gRxs.heldIndex,
-                     rxs_ms(mach_absolute_time() - gRxs.heldAt), why);
-    gRxs.heldN = 0;
-}
-
-static void rxs_hold_timer(void *ctx) {
-    os_unfair_lock_lock(&gRxs.pubLock);
-    if (gRxs.heldN == (uint64_t)(uintptr_t)ctx) rxs_release_held_locked("timer");
-    os_unfair_lock_unlock(&gRxs.pubLock);
-}
-
-/* VRAM scanout stops: the mirror goes back to copying the Pi's display, and present writes desktop pictures back. */
-static void rxs_stop(void) {
-    os_unfair_lock_lock(&gRxs.pubLock);
-    gRxs.heldN = 0;
-    if (gRxs.f && gRxs.f->active) {
-        __atomic_store_n(&gRxs.f->active, 0u, __ATOMIC_RELEASE);
-        mfws_rx_logf("mfws: RX scanout stopped after %llu frames", (unsigned long long)gRxs.seq);
-    }
-    os_unfair_lock_unlock(&gRxs.pubLock);
-    for (int i = 0; i < RX_SURFS; i++) gRx.surf[i].scan = 0;
-}
-
-static void rxs_log(void) {
-    const uint64_t now = mach_absolute_time();
-    if (now - gRxs.logAt < 270000000ull) return; /* ~5 s */
-    if (gRxs.logAt)
-        mfws_rx_logf("rx scanout: %llu frames to the card's display (%llu after the hold, %llu by the next frame), "
-                     "%llu replaced by the rest of their picture, %llu waited %.1f ms for a free buffer, "
-                     "%llu dropped (no free buffer), %llu without a mirror, %llu not converted",
-                     (unsigned long long)gRxs.frames, (unsigned long long)gRxs.byTimer,
-                     (unsigned long long)gRxs.byNext, (unsigned long long)gRxs.replaced,
-                     (unsigned long long)gRxs.waited, rxs_ms(gRxs.waitTicks), (unsigned long long)gRxs.dropped,
-                     (unsigned long long)gRxs.noMirror, (unsigned long long)gRxs.failedConv);
-    gRxs.frames = gRxs.waited = gRxs.waitTicks = gRxs.dropped = gRxs.noMirror = gRxs.failedConv = 0;
-    gRxs.replaced = gRxs.byTimer = gRxs.byNext = 0;
-    gRxs.logAt = now;
-}
-
-/* New scanout buffers for w x h (a new generation: the mirror takes them from the next frame). */
-static int rxs_buffers(uint32_t w, uint32_t h) {
-    const uint32_t pitch = (w * 4u + 255u) & ~255u;
-    id nb[RV_RXS_BUFFERS] = { nil };
-    uint64_t mc[RV_RXS_BUFFERS] = { 0 };
-    for (unsigned i = 0; i < RV_RXS_BUFFERS; i++) {
-        nb[i] = ((id (*)(id, SEL, NSUInteger, NSUInteger))objc_msgSend)(gRx.dev, @selector(newBufferWithLength:options:),
-                                                                       (NSUInteger)pitch * h, RX_PRIVATE);
-        mc[i] = nb[i] ? ((uint64_t (*)(id, SEL))objc_msgSend)(nb[i], @selector(gpuAddress)) : 0;
-        if (!nb[i] || !mc[i] || (mc[i] & 255u)) {
-            for (unsigned j = 0; j <= i; j++) if (nb[j]) ((void (*)(id, SEL))objc_msgSend)(nb[j], @selector(release));
-            mfws_rx_logf("mfws: RX scanout: no VRAM for %ux%u scanout buffers", w, h);
-            return 0;
-        }
-    }
-    /* the old buffers may still be on screen until the mirror takes the new generation: freed once the card is idle */
-    for (unsigned i = 0; i < RV_RXS_BUFFERS; i++) if (gRxs.buf[i]) rx_keep(gRxs.buf[i]);
-    os_unfair_lock_lock(&gRxs.pubLock);
-    gRxs.heldN = 0;
-    RvRxsFile *f = gRxs.f;
-    __atomic_store_n(&f->active, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&f->head, 0ull, __ATOMIC_RELEASE);
-    for (unsigned i = 0; i < RV_RXS_RING; i++) f->ring[i].seq = 0;
-    f->width = w; f->height = h; f->pitch = pitch; f->format = 0;
-    for (unsigned i = 0; i < RV_RXS_BUFFERS; i++) { gRxs.buf[i] = nb[i]; f->mc[i] = mc[i]; gRxs.bufFrame[i] = 0; }
-    __atomic_store_n(&f->generation, mach_absolute_time() ^ ((uint64_t)getpid() << 40), __ATOMIC_RELEASE);
-    gRxs.w = w; gRxs.h = h; gRxs.pitch = pitch; gRxs.seq = 0;
-    os_unfair_lock_unlock(&gRxs.pubLock);
-    mfws_rx_logf("mfws: RX scanout buffers %ux%u pitch %u at MC 0x%llx 0x%llx 0x%llx", w, h, pitch,
-                 (unsigned long long)mc[0], (unsigned long long)mc[1], (unsigned long long)mc[2]);
-    return 1;
-}
-
-/* A buffer the display neither shows nor has a flip to: it holds nothing, a frame older than the one the display
- * took, or the held frame of the same framebuffer (replaced). Under pubLock. -1: none. */
-static int rxs_free_buffer_locked(uint32_t handle) {
-    const uint64_t taken = rxs_taken();
-    for (unsigned i = 0; i < RV_RXS_BUFFERS; i++) {
-        const uint64_t fr = gRxs.bufFrame[i];
-        if (gRxs.heldN && fr == gRxs.heldN) {
-            if (gRxs.heldHandle == handle) return (int)i;
-            continue;
-        }
-        if (!fr || fr < taken) return (int)i;
-    }
-    return -1;
-}
-
 static int rx_scanout(const struct mfws_rx_scanout *sc) {
     if (!sc) { rxs_stop(); return 0; }
     rxs_log();
@@ -1548,18 +1501,13 @@ static int rx_scanout(const struct mfws_rx_scanout *sc) {
     if (!sc->width || !sc->height || sc->width > 4096u || sc->height > 2160u || sc->pitch < sc->width * 8u) return 0;
     if ((!gRxs.buf[0] || sc->width != gRxs.w || sc->height != gRxs.h) && !rxs_buffers(sc->width, sc->height)) return 0;
     const uint64_t t0 = mach_absolute_time();
-    /* another framebuffer: the held picture was finished */
-    os_unfair_lock_lock(&gRxs.pubLock);
-    if (gRxs.heldN && gRxs.heldHandle != sc->handle) rxs_release_held_locked("next");
-    int b = rxs_free_buffer_locked(sc->handle);
-    os_unfair_lock_unlock(&gRxs.pubLock);
+    const uint64_t n = gRxs.seq + 1;
+    int b = rxs_free_buffer(n);
     /* the display takes a flip within a refresh: wait up to two before leaving this picture to the Pi's path */
     if (b < 0) {
         while (rxs_ms(mach_absolute_time() - t0) < 33.0 && rxs_mirror_live()) {
             usleep(250u);
-            os_unfair_lock_lock(&gRxs.pubLock);
-            b = rxs_free_buffer_locked(sc->handle);
-            os_unfair_lock_unlock(&gRxs.pubLock);
+            b = rxs_free_buffer(n);
             if (b >= 0) break;
         }
         gRxs.waited++;
@@ -1567,13 +1515,13 @@ static int rx_scanout(const struct mfws_rx_scanout *sc) {
         if (b < 0) { gRxs.dropped++; return 0; }
     }
     id pso = rx_pipeline(RX_KEY_SCANOUT, 0);
-    if (!pso) { gRxs.failedConv++; return 0; }
+    if (!pso) { gRxs.failedConv++; gRxs.bufFrame[b] = 0; return 0; }
     const uint32_t keep[2] = { sc->handle, 0 };
     const uint32_t need[4] = { 0, sc->pitch, 0, sc->rows };
     const BOOL up = rx_dest_uploads(sc->handle, sc->va, sc->pitch, sc->rows, sc->gen, need);
     if (up) mfws_rx_cache_sync(sc->handle);
     RxSurf *s = rx_dest(sc->handle, sc->va, sc->pitch, sc->rows, sc->gen, keep, need);
-    if (!s) { gRxs.failedConv++; return 0; }
+    if (!s) { gRxs.failedConv++; gRxs.bufFrame[b] = 0; return 0; }
     s->used = ++gRx.tick;
     s->scan = 1;
     struct mfws_rx_header hh;
@@ -1582,7 +1530,7 @@ static int rx_scanout(const struct mfws_rx_scanout *sc) {
     hh.dst_pitch = (int32_t)gRxs.pitch; hh.write_mask = (int32_t)sc->pitch;
     id hb = rx_bytes(&hh, sizeof(hh), NULL, 0, NULL);
     id e = hb ? rx_encoder() : nil;
-    if (!e) { gRxs.failedConv++; return 0; }
+    if (!e) { gRxs.failedConv++; gRxs.bufFrame[b] = 0; return 0; }
     rx_set(e, hb, 0, 0);
     rx_set(e, s->buf, 0, 2);
     rx_set(e, gRxs.buf[b], 0, 4);
@@ -1596,36 +1544,38 @@ static int rx_scanout(const struct mfws_rx_scanout *sc) {
     uint32_t fence = 0;
     if (hasFence > 0) fence = ((uint32_t (*)(id, SEL))objc_msgSend)(gRx.last, @selector(pectinFence));
     else if (gRx.last) ((void (*)(id, SEL))objc_msgSend)(gRx.last, @selector(waitUntilCompleted));
-    const uint64_t n = ++gRxs.seq;
+    gRxs.seq = n;
     if (gRxs.cap) {
         rxs_cap_frame((unsigned)b, n);
         fence = hasFence > 0 ? ((uint32_t (*)(id, SEL))objc_msgSend)(gRx.last, @selector(pectinFence)) : 0;
     }
-    const uint64_t now = mach_absolute_time();
-    os_unfair_lock_lock(&gRxs.pubLock);
-    int replaced = 0;
-    if (gRxs.heldN) { /* same framebuffer again: the held conversion was part of this picture */
-        for (unsigned i = 0; i < RV_RXS_BUFFERS; i++) if (gRxs.bufFrame[i] == gRxs.heldN) gRxs.bufFrame[i] = 0;
-        gRxs.heldN = 0;
-        gRxs.replaced++;
-        replaced = 1;
-    }
+    if (gRxs.bufFrame[b]) gRxs.superseded += gRxs.bufFrame[b] > rxs_taken();
+    if (!sc->pi) gRxs.untagged++;
     gRxs.bufFrame[b] = n;
+    gRxs.bufPi[b] = sc->pi;
+    __atomic_store_n(&gRxs.f->owner[b], n, __ATOMIC_RELEASE);
+    const uint64_t now = mach_absolute_time();
     if (gRxs.trace)
-        mfws_rx_logf("rxs %.3f n=%llu sid=%u%s h=%u buf=%u upload=%d +%.2f ms since the last%s (taken %llu)",
+        mfws_rx_logf("rxs %.3f n=%llu sid=%u%s h=%u pi=%x buf=%u upload=%d +%.2f ms since the last (taken %llu)",
                      rxs_ms(now) / 1e3, (unsigned long long)n, sc->sid, sc->transient ? " transient" : "",
-                     sc->handle, (unsigned)b, (int)up, gRxs.lastConv ? rxs_ms(now - gRxs.lastConv) : 0.0,
-                     replaced ? ", replaces the held one" : "", (unsigned long long)rxs_taken());
+                     sc->handle, sc->pi, (unsigned)b, (int)up, gRxs.lastConv ? rxs_ms(now - gRxs.lastConv) : 0.0,
+                     (unsigned long long)rxs_taken());
     gRxs.lastConv = now;
-    if (!gRxs.holdMs) {
-        rxs_publish_locked(n, (uint32_t)b, fence);
-    } else {
-        gRxs.heldN = n; gRxs.heldAt = now;
-        gRxs.heldIndex = (uint32_t)b; gRxs.heldFence = fence; gRxs.heldHandle = sc->handle;
-        dispatch_after_f(dispatch_time(0, (int64_t)gRxs.holdMs * 1000000), dispatch_get_global_queue(0, 0),
-                         (void *)(uintptr_t)n, rxs_hold_timer);
+    RvRxsFile *f = gRxs.f;
+    RvRxsFrame *fr = &f->ring[n % RV_RXS_RING];
+    __atomic_store_n(&fr->seq, 0ull, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    fr->index = (uint32_t)b;
+    fr->fence = fence;
+    fr->pi = sc->pi;
+    fr->handle = sc->handle;
+    __atomic_store_n(&fr->seq, n, __ATOMIC_RELEASE);
+    __atomic_store_n(&f->head, n, __ATOMIC_RELEASE);
+    if (!f->active) {
+        __atomic_store_n(&f->active, 1u, __ATOMIC_RELEASE);
+        mfws_rx_logf("mfws: RX scanout started (generation %llx)", (unsigned long long)f->generation);
     }
-    os_unfair_lock_unlock(&gRxs.pubLock);
+    gRxs.frames++;
     return 1;
 }
 

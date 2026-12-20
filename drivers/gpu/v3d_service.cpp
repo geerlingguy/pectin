@@ -316,7 +316,7 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
                                                   static_cast<uint32_t>(input[1]), static_cast<uint32_t>(input[2]))
                 ? kIOReturnSuccess : kIOReturnBadArgument;
         }
-        case PECTIN_DIRECT_SCANOUT: { /* DIRECT_SCANOUT: (0, surface, width, height, pitch) -> index, gpu va, size, handle
+        case PECTIN_DIRECT_SCANOUT: { /* DIRECT_SCANOUT: (0, surface, width, height, pitch) -> index (| page << 32), gpu va, size, handle
                      *                 (1, surface, index[, seqno]): drawn, or being drawn by that job.
                      *                 (2, surface, index): given up. Bit 8 requests a full redraw after history loss. */
             if (!args->scalarInput || args->scalarInputCount < 3u) return kIOReturnBadArgument;
@@ -352,7 +352,8 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
                 (void)display::direct_finish(task, owner, sid, buf.index, false, 0ULL);
                 return kIOReturnNoMemory;
             }
-            args->scalarOutput[0] = buf.index | (lost ? 0x100u : 0u);
+            /* bits 32+: the buffer's page number, which the RX 580 mirror matches to the Pi's flips */
+            args->scalarOutput[0] = buf.index | (lost ? 0x100u : 0u) | (uint64_t(buf.phys >> 12) << 32);
             args->scalarOutput[1] = res.gpu_va;
             args->scalarOutput[2] = buf.size;
             args->scalarOutput[3] = res.handle;

@@ -802,16 +802,20 @@ bool flip_taken(const Device &dev) {
 
 // WindowServer's own scanout buffers in VRAM (graphics/compositor/rx_scanout.h, /private/tmp/pectin_ws_rx_scanout):
 // while WindowServer publishes frames, the display shows them directly (a flip per frame, no copy) and the Pi's
-// display is not mirrored. The ack file tells WindowServer which frame the display has taken, and that this
-// mirror is alive.
+// display is not mirrored. Each frame names the Pi display buffer its swap flips to; the display shows the newest
+// frame for the buffer the Pi shows now, so it changes when the Pi's display does (a picture QuartzCore commits
+// in parts is shown only once whole). The ack file tells WindowServer which frame the display has taken, which
+// one it has a flip to, and that this mirror is alive.
 struct RxsFollower {
     const volatile RvRxsFile *f = nullptr;
     volatile RvRxsAck *ack = nullptr;
-    uint64_t gen = 0, used = 0, pending = 0; // generation followed, newest frame flipped to, flip not yet taken
+    uint64_t gen = 0, used = 0, pending = 0; // generation followed, newest frame flipped to, flip not yet latched
     uint64_t shownMc = 0;
     bool on = false;
     double retryAt = 0;
-    uint64_t frames = 0, fenceWaits = 0;
+    uint64_t lastHead = 0;
+    double headAt = 0;                       // when the newest frame appeared
+    uint64_t frames = 0, fenceWaits = 0, matched = 0, untagged = 0, late = 0, raced = 0;
 
     void open(double now) {
         if (!ack) {
@@ -823,6 +827,7 @@ struct RxsFollower {
                     ack = static_cast<volatile RvRxsAck *>(m);
                     ack->generation = 0;
                     ack->taken = 0;
+                    ack->pending = 0;
                     ack->version = RV_RXS_VERSION;
                     ack->magic = RV_RXS_ACK_MAGIC;
                 }
@@ -847,57 +852,82 @@ struct RxsFollower {
         return pid > 0 && (kill(pid, 0) == 0 || errno == EPERM);
     }
 
-    // One poll: heartbeat, newest finished frame flipped in, taken flips acknowledged. true while the display
-    // shows WindowServer's buffers (the caller copies nothing then).
-    bool step(const Device &dev, double now, uint32_t W, uint32_t H, uint32_t pitchPx) {
+    // Frame k's ring entry, if it still holds k: its buffer, fence and Pi buffer tag
+    bool entry(uint64_t k, uint32_t &index, uint32_t &fence, uint32_t &pi) const {
+        const volatile RvRxsFrame *r = &f->ring[k % RV_RXS_RING];
+        index = r->index;
+        fence = r->fence;
+        pi = r->pi;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        return __atomic_load_n(&r->seq, __ATOMIC_ACQUIRE) == k && index < RV_RXS_BUFFERS;
+    }
+
+    // One poll: heartbeat, the frame for the Pi's current buffer flipped in, latched flips acknowledged. piAddr is
+    // the Pi's scanout bus address (selector 8). true while the display shows WindowServer's buffers (the caller
+    // copies nothing then).
+    bool step(const Device &dev, double now, uint32_t W, uint32_t H, uint32_t pitchPx, uint64_t piAddr) {
         open(now);
         if (ack) __atomic_store_n(&ack->beat, mach_absolute_time(), __ATOMIC_RELEASE);
         if (!ack || !live(W, H, pitchPx)) {
             if (on) printf("  WindowServer stopped showing its own frames: mirroring the Pi's display again\n");
             on = false;
             pending = 0;
+            if (ack) __atomic_store_n(&ack->pending, 0ull, __ATOMIC_RELEASE);
             return false;
         }
         const uint64_t g0 = __atomic_load_n(&f->generation, __ATOMIC_ACQUIRE);
         if (g0 != gen) {
             gen = g0;
-            used = pending = 0;
+            used = pending = lastHead = 0;
             __atomic_store_n(&ack->taken, 0ull, __ATOMIC_RELEASE);
+            __atomic_store_n(&ack->pending, 0ull, __ATOMIC_RELEASE);
             __atomic_store_n(&ack->generation, g0, __ATOMIC_RELEASE);
-            printf("  WindowServer's scanout buffers: 0x%llx 0x%llx 0x%llx\n", (unsigned long long)f->mc[0],
-                   (unsigned long long)f->mc[1], (unsigned long long)f->mc[2]);
+            printf("  WindowServer's scanout buffers: %u from 0x%llx\n", RV_RXS_BUFFERS, (unsigned long long)f->mc[0]);
         }
-        if (pending && !(dev.rd(mmGRPH_UPDATE) & kSurfacePending)) {
-            __atomic_store_n(&ack->taken, pending, __ATOMIC_RELEASE);
+        if (pending) { // one flip at a time: a flip replaced before it latched could not be told apart
+            if (dev.rd(mmGRPH_UPDATE) & kSurfacePending) return on;
+            __atomic_store_n(&ack->taken, pending, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&ack->pending, 0ull, __ATOMIC_SEQ_CST);
             pending = 0;
         }
         const uint64_t head = __atomic_load_n(&f->head, __ATOMIC_ACQUIRE);
-        if (head > used) {
-            const volatile RvRxsFrame *r = &f->ring[head % RV_RXS_RING];
-            const uint32_t index = r->index, fence = r->fence;
-            __atomic_thread_fence(__ATOMIC_ACQUIRE);
-            if (__atomic_load_n(&r->seq, __ATOMIC_ACQUIRE) == head && index < RV_RXS_BUFFERS &&
-                __atomic_load_n(&f->generation, __ATOMIC_ACQUIRE) == gen) {
-                bool done = true;
-                if (fence) { // the conversion has finished on the card (WAIT, no waiting)
-                    const uint64_t in[2] = {fence, 0};
-                    uint64_t last = 0;
-                    uint32_t n = 1;
-                    done = IOConnectCallScalarMethod(g_accel, 2, in, 2, &last, &n) == KERN_SUCCESS;
-                    if (!done) ++fenceWaits;
-                }
-                if (done) {
-                    if (!on) printf("  showing WindowServer's own frames from VRAM (no copies)\n");
-                    on = true;
-                    shownMc = f->mc[index];
-                    flip_to(dev, shownMc);
-                    // a flip that replaces one not yet taken: the newer frame is what the display takes
-                    pending = head;
-                    used = head;
-                    ++frames;
-                }
-            }
+        if (head != lastHead) { lastHead = head; headAt = now; }
+        if (head <= used) return on;
+        // the newest frame for the buffer the Pi shows; an untagged newest frame at once; any newest frame
+        // after 100 ms (the Pi's swaps stopped, or its buffers are not the direct ones)
+        const uint32_t page = uint32_t((piAddr & ((uint64_t(1) << 36) - 1)) >> 12);
+        uint64_t pick = 0;
+        uint32_t index = 0, fence = 0, pi = 0;
+        for (uint64_t k = head; k > used && head - k < RV_RXS_RING; --k) {
+            if (!entry(k, index, fence, pi)) continue;
+            if ((pi && pi == page) || (!pi && k == head)) { pick = k; break; }
         }
+        bool timed = false;
+        if (!pick && now - headAt > 0.1 && entry(head, index, fence, pi)) { pick = head; timed = true; }
+        if (!pick) return on;
+        if (fence) { // the conversion has finished on the card (WAIT, no waiting)
+            const uint64_t in[2] = {fence, 0};
+            uint64_t last = 0;
+            uint32_t n = 1;
+            if (IOConnectCallScalarMethod(g_accel, 2, in, 2, &last, &n) != KERN_SUCCESS) { ++fenceWaits; return on; }
+        }
+        // claim it, then check WindowServer has not started writing over it (rx_scanout.h)
+        __atomic_store_n(&ack->pending, pick, __ATOMIC_SEQ_CST);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        uint32_t i2, f2, p2;
+        if (__atomic_load_n(&f->owner[index], __ATOMIC_SEQ_CST) != pick || !entry(pick, i2, f2, p2) || i2 != index) {
+            __atomic_store_n(&ack->pending, 0ull, __ATOMIC_SEQ_CST);
+            ++raced;
+            return on;
+        }
+        if (!on) printf("  showing WindowServer's own frames from VRAM (no copies), at the Pi's swaps\n");
+        on = true;
+        shownMc = f->mc[index];
+        flip_to(dev, shownMc);
+        pending = pick;
+        used = pick;
+        ++frames;
+        if (timed) ++late; else if (pi) ++matched; else ++untagged;
         return on;
     }
 
@@ -991,7 +1021,7 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
         const bool flipped = v[0] != last[0] || v[3] != last[1];
         if (flipped && frames) flips = true;
         // WindowServer's own frames in VRAM: nothing to copy. Once they stop, a whole copy of the Pi's display.
-        const bool rxsOn = surf[1] && rxs.step(dev, t, g.W, g.H, g.pitch);
+        const bool rxsOn = surf[1] && rxs.step(dev, t, g.W, g.H, g.pitch, v[0]);
         if (wasRxs && !rxsOn) {
             flip_taken(dev);
             lastCopy = lastFull = -10;
@@ -1110,8 +1140,10 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
             if (damage.f && wHead && damage.used >= wHead)
                 printf(", Pi presented %.1f fps", (damage.used - wHead) / span);
             if (rxs.frames > wRxs || rxsOn)
-                printf(", WindowServer's own frames %.1f fps (%llu fence waits)", (rxs.frames - wRxs) / span,
-                       (unsigned long long)rxs.fenceWaits);
+                printf(", WindowServer's own frames %.1f fps (%llu at the Pi's swap, %llu untagged, %llu after 100 ms, "
+                       "%llu lost a race, %llu fence waits)", (rxs.frames - wRxs) / span,
+                       (unsigned long long)rxs.matched, (unsigned long long)rxs.untagged, (unsigned long long)rxs.late,
+                       (unsigned long long)rxs.raced, (unsigned long long)rxs.fenceWaits);
             wRxs = rxs.frames;
             wHead = damage.used;
             printf("\n");
