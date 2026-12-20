@@ -2265,6 +2265,7 @@ static int record_dispatch(const PolarisOp *op) {
     (void)r; (void)n; (void)u;
 }
 - (void)useHeap:(id)h { (void)h; }
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 - (void)updateFence:(id)fence { (void)fence; }
 - (void)waitForFence:(id)fence { (void)fence; }
 - (void)insertDebugSignpost:(NSString *)s { (void)s; }
@@ -2602,6 +2603,7 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
     return _userDictionary;
 }
 - (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
+- (NSUInteger)protectionOptions { return 0; }
 - (BOOL)conformsToProtocol:(Protocol *)p {
     if (!strcmp(protocol_getName(p), "MTLCommandBuffer")) return YES;
     return [super conformsToProtocol:p];
@@ -3109,6 +3111,7 @@ static int is_private(NSUInteger options) {
     }
     return b;
 }
+- (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
 - (id)newHeapWithDescriptor:(MTLHeapDescriptor *)desc {
     if (!desc || ![desc size] || !gPol.ready) return nil;
     PectinPolarisHeap *h = [[PectinPolarisHeap alloc] init];

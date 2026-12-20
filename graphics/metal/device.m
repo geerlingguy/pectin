@@ -4418,8 +4418,19 @@ static void transfer_texture(PectinV3DTexture *t, MTLRegion region, NSUInteger l
     }
 
     if (gIsWindowServer) mfrp_desktop_barrier();
-    if (input) rv_flush_rw(nil, root);
-    else rv_flush_rw(root, nil);
+    if (!root->_boHandle && !root->_parentBuf) {
+        /* no BO: an IOSurface no GPU job has imported yet, or a host texture that GPU jobs (and the RX 580) only see
+         * through its V3D mirror, copied from these bytes before use.
+         * rv_flush_rw's whole-sync fallback for it made every RX copy go back and be forgotten ([flush +0x4048],
+         * ~1.4 GB per UI session) */
+        const uint32_t mh = root->_csMirH;
+        if (input) mfws_flush_rw(NULL, 0, mh ? &mh : NULL, mh ? 1 : 0);
+        else mfws_flush_rw(mh ? &mh : NULL, mh ? 1 : 0, NULL, 0);
+    } else if (input) {
+        rv_flush_rw(nil, root);
+    } else {
+        rv_flush_rw(root, nil);
+    }
     uint8_t *pixels = (uint8_t *)root->_contents + plan.offset;
     if (input) {
         rv_tex_sync_for_cpu(t);
