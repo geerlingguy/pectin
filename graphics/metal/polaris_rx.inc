@@ -1234,6 +1234,10 @@ static struct {
     /* bisection (round WR-5): /private/tmp/pectin_ws_rx_nodraw: the card takes no draws (V3D draws everything,
      * the scanout converts the uploaded picture); /private/tmp/pectin_ws_rx_noair: no AIR draws on the card */
     int noDraw, noAir;
+    /* /private/tmp/pectin_ws_rx_scanfull (round WR-7): each conversion uploads the whole picture from Pi RAM
+     * unless the card holds changes to it (with nodraw: always) */
+    int full;
+    uint64_t fullUploads;
     id capBuf[32];
     uint64_t capN[32];
     uint32_t capW, capH, capPitch;
@@ -1319,6 +1323,10 @@ static void rxs_poll_flags(void) {
     if (na >= 0) close(na);
     if ((na >= 0) != gRxs.noAir) mfws_rx_logf("mfws: RX AIR draws %s", na >= 0 ? "off (bisection)" : "on");
     gRxs.noAir = na >= 0;
+    const int ff = open("/private/tmp/pectin_ws_rx_scanfull", 0);
+    if (ff >= 0) close(ff);
+    if ((ff >= 0) != gRxs.full) mfws_rx_logf("mfws: RX scanout whole uploads %s", ff >= 0 ? "on" : "off");
+    gRxs.full = ff >= 0;
 }
 
 static double rxs_ms(uint64_t ticks) { return rx_ms(ticks); }
@@ -1338,11 +1346,12 @@ static void rxs_log(void) {
     if (gRxs.logAt)
         mfws_rx_logf("rx scanout: %llu frames to the card's display (%llu written over a frame never shown, "
                      "%llu with no Pi buffer: shown at once), %llu waited %.1f ms for a free buffer, "
-                     "%llu dropped (no free buffer), %llu without a mirror, %llu not converted",
+                     "%llu dropped (no free buffer), %llu without a mirror, %llu not converted, %llu forced whole uploads",
                      (unsigned long long)gRxs.frames, (unsigned long long)gRxs.superseded,
                      (unsigned long long)gRxs.untagged, (unsigned long long)gRxs.waited, rxs_ms(gRxs.waitTicks),
                      (unsigned long long)gRxs.dropped, (unsigned long long)gRxs.noMirror,
-                     (unsigned long long)gRxs.failedConv);
+                     (unsigned long long)gRxs.failedConv, (unsigned long long)gRxs.fullUploads);
+    gRxs.fullUploads = 0;
     gRxs.frames = gRxs.waited = gRxs.waitTicks = gRxs.dropped = gRxs.noMirror = gRxs.failedConv = 0;
     gRxs.superseded = gRxs.untagged = 0;
     gRxs.logAt = now;
@@ -1518,6 +1527,10 @@ static int rx_scanout(const struct mfws_rx_scanout *sc) {
     if (!pso) { gRxs.failedConv++; gRxs.bufFrame[b] = 0; return 0; }
     const uint32_t keep[2] = { sc->handle, 0 };
     const uint32_t need[4] = { 0, sc->pitch, 0, sc->rows };
+    if (gRxs.full) {
+        RxSurf *o = rx_find(sc->handle, sc->va);
+        if (o && !o->dirty) { o->vx0 = o->vx1 = o->vy0 = o->vy1 = 0; o->awaiting = 1; gRxs.fullUploads++; }
+    }
     const BOOL up = rx_dest_uploads(sc->handle, sc->va, sc->pitch, sc->rows, sc->gen, need);
     if (up) mfws_rx_cache_sync(sc->handle);
     RxSurf *s = rx_dest(sc->handle, sc->va, sc->pitch, sc->rows, sc->gen, keep, need);

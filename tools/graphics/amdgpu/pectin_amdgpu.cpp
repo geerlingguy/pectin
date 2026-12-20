@@ -865,7 +865,16 @@ struct RxsFollower {
     // One poll: heartbeat, the frame for the Pi's current buffer flipped in, latched flips acknowledged. piAddr is
     // the Pi's scanout bus address (selector 8). true while the display shows WindowServer's buffers (the caller
     // copies nothing then).
+    bool atSwap = false;                     // /private/tmp/pectin_rx_scanout_atswap: wait for the Pi's swap
+    double flagAt = -1;
+
     bool step(const Device &dev, double now, uint32_t W, uint32_t H, uint32_t pitchPx, uint64_t piAddr) {
+        if (now - flagAt >= 0.5) {
+            flagAt = now;
+            const bool want = access("/private/tmp/pectin_rx_scanout_atswap", F_OK) == 0;
+            if (want != atSwap) printf("  WindowServer's frames shown %s\n", want ? "at the Pi's swaps" : "at once");
+            atSwap = want;
+        }
         open(now);
         if (ack) __atomic_store_n(&ack->beat, mach_absolute_time(), __ATOMIC_RELEASE);
         if (!ack || !live(W, H, pitchPx)) {
@@ -900,7 +909,7 @@ struct RxsFollower {
         uint32_t index = 0, fence = 0, pi = 0;
         for (uint64_t k = head; k > used && head - k < RV_RXS_RING; --k) {
             if (!entry(k, index, fence, pi)) continue;
-            if ((pi && pi == page) || (!pi && k == head)) { pick = k; break; }
+                if (!atSwap || (pi && pi == page) || (!pi && k == head)) { pick = k; break; }
         }
         bool timed = false;
         if (!pick && now - headAt > 0.1 && entry(head, index, fence, pi)) { pick = head; timed = true; }
@@ -927,7 +936,7 @@ struct RxsFollower {
         pending = pick;
         used = pick;
         ++frames;
-        if (timed) ++late; else if (pi) ++matched; else ++untagged;
+        if (timed) ++late; else if (pi && atSwap) ++matched; else ++untagged;
         return on;
     }
 
@@ -1140,7 +1149,7 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
             if (damage.f && wHead && damage.used >= wHead)
                 printf(", Pi presented %.1f fps", (damage.used - wHead) / span);
             if (rxs.frames > wRxs || rxsOn)
-                printf(", WindowServer's own frames %.1f fps (%llu at the Pi's swap, %llu untagged, %llu after 100 ms, "
+                printf(", WindowServer's own frames %.1f fps (%llu at the Pi's swap, %llu at once, %llu after 100 ms, "
                        "%llu lost a race, %llu fence waits)", (rxs.frames - wRxs) / span,
                        (unsigned long long)rxs.matched, (unsigned long long)rxs.untagged, (unsigned long long)rxs.late,
                        (unsigned long long)rxs.raced, (unsigned long long)rxs.fenceWaits);
