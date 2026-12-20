@@ -64,7 +64,8 @@ static struct {
     uint64_t trims, trimWaits;
     struct { int line; uint64_t n, ticks; } waitAt[16]; /* rx_wait by source line (the "rx waits at" log) */
     struct { int line; uint64_t n; } failAt[16];        /* rx_draw's refusals by source line */
-    struct { const char *why; uint64_t n, ticks, noWb; } syncWait[16]; /* waited syncs by caller (mfws's why) */
+    struct { const char *why; uint64_t n, ticks, noWb; } syncWait[16];
+    struct { uint32_t handle, pitch, rows; uint64_t n, bytes; } presentWb[8]; /* what present's read-all wrote back */ /* waited syncs by caller (mfws's why) */
     struct { uint64_t key; int fmt; id pso; BOOL tried; } slot[RX_SLOTS];
     RxSurf surf[RX_SURFS];
     uint32_t inplace[RX_INPLACE]; /* BOs that queued work reads in Pi RAM (cleared once the card is idle) */
@@ -461,7 +462,7 @@ static RxSurf *rx_texcache(uint32_t handle, uint32_t va, uint32_t bytes, uint64_
 }
 
 /* AIR draws on the card (below) */
-static struct { uint64_t draws, declined, compiling, failed, vbytes, dstInPlace, mirBytes; } gRxAir;
+static struct { uint64_t draws, declined, compiling, failed, vbytes, dstInPlace, mirBytes; uint64_t mirKind[3][2]; uint32_t mirMax[3]; } gRxAir;
 
 static void rx_log(void) {
     const uint64_t now = mach_absolute_time();
@@ -502,6 +503,12 @@ static void rx_log(void) {
                      (unsigned long long)gRxAir.draws, (unsigned long long)gRxAir.dstInPlace,
                      (unsigned long long)gRxAir.compiling, (unsigned long long)gRxAir.declined, gRxAir.vbytes / 1e6,
                      gRxAir.mirBytes / 1e6);
+    if (gRx.logAt && gRxAir.mirBytes)
+        mfws_rx_logf("rx air mirrors: vertex range %llu %.1f MB (max %u B), function size %llu %.1f MB (max %u B), "
+                     "rest of binding %llu %.1f MB (max %u B)",
+                     (unsigned long long)gRxAir.mirKind[0][0], gRxAir.mirKind[0][1] / 1e6, gRxAir.mirMax[0],
+                     (unsigned long long)gRxAir.mirKind[1][0], gRxAir.mirKind[1][1] / 1e6, gRxAir.mirMax[1],
+                     (unsigned long long)gRxAir.mirKind[2][0], gRxAir.mirKind[2][1] / 1e6, gRxAir.mirMax[2]);
     if (gRx.logAt) {
         char line[3072];
         int at = snprintf(line, sizeof(line), "rx lost by:");
@@ -515,6 +522,13 @@ static void rx_log(void) {
                 at += snprintf(line + at, sizeof(line) - at, " bo %u %ux%u: %llu %.1f MB;", gRx.lostDst[i].handle,
                                gRx.lostDst[i].pitch, gRx.lostDst[i].rows, (unsigned long long)gRx.lostDst[i].n,
                                gRx.lostDst[i].bytes / 1e6);
+        mfws_rx_logf("%s", line);
+        at = snprintf(line, sizeof(line), "rx read-all wrote back:");
+        for (int i = 0; i < 8 && at < (int)sizeof(line) - 80; i++)
+            if (gRx.presentWb[i].n)
+                at += snprintf(line + at, sizeof(line) - at, " bo %u %ux%u: %llu %.1f MB;", gRx.presentWb[i].handle,
+                               gRx.presentWb[i].pitch, gRx.presentWb[i].rows, (unsigned long long)gRx.presentWb[i].n,
+                               gRx.presentWb[i].bytes / 1e6);
         mfws_rx_logf("%s", line);
     }
     gRx.logAt = now;
@@ -647,6 +661,16 @@ static void rx_sync(const struct mfws_rx_draw *r) {
         if (r->nhandles == 0 && r->reads && s->scan) continue; /* present's "read all": only the card shows it */
         wait |= s->dirty;
         hadDirty |= s->dirty;
+        if (r->nhandles == 0 && r->reads && s->dirty) {
+            int j = -1, least = 0;
+            for (int q = 0; q < 8; q++) {
+                if (gRx.presentWb[q].n && gRx.presentWb[q].handle == s->handle) { j = q; break; }
+                if (gRx.presentWb[q].bytes < gRx.presentWb[least].bytes) least = q;
+            }
+            if (j < 0) { j = least; memset(&gRx.presentWb[j], 0, sizeof(gRx.presentWb[j])); gRx.presentWb[j].handle = s->handle; }
+            gRx.presentWb[j].pitch = s->pitch; gRx.presentWb[j].rows = s->rows; gRx.presentWb[j].n++;
+            gRx.presentWb[j].bytes += (uint64_t)(s->x1 - s->x0) * (s->y1 - s->y0);
+        }
         rx_writeback(s);
         if (!r->reads && s->vx1 > s->vx0 && s->vy1 > s->vy0) rx_lost(r->why, s);
         if (!r->reads) { /* a writer: Pi RAM changes before the generation does, so the copy holds nothing now */
@@ -1006,6 +1030,7 @@ static int rx_air(const RxAirRec *a, int op) {
             if (!a->buf[s][i]) return 0;   /* a buffer the function reads is not bound */
             uint32_t n = a->bufBytes[s][i], from = 0;
             const BOOL mir = !s && (k.in_place & (1u << i)) && a->mirBuf[i];
+            int kind = 2; /* mirror statistics: 0 vertex range, 1 the function's buffer size, 2 rest of the binding */
             const uint32_t air = s ? p->info.fs_buffer_size[i] : p->info.vs_buffer_size[i];
             if (!s && (p->info.attr_buffers & (1u << i)) && p->d.layout[i].step_function == 1) {
                 uint32_t stride = p->d.layout[i].stride;
@@ -1016,10 +1041,13 @@ static int rx_air(const RxAirRec *a, int op) {
                     if (from > n) return 0;
                     if (to < n) n = (uint32_t)to;
                     n -= from;
+                    kind = 0;
                     if (!mir) h.vbias[i] = from;
                 }
-            } else if (air && air < n) n = air;
+            } else if (air && air < n) { n = air; kind = 1; }
             if (mir) { /* in place once the range it reads is in the mirror */
+                gRxAir.mirKind[kind][0]++; gRxAir.mirKind[kind][1] += n;
+                if (n > gRxAir.mirMax[kind]) gRxAir.mirMax[kind] = n;
                 if (!rv_buf_upload_range(a->mirBuf[i], (uint64_t)a->mirOff[i] + from, n)) return 0;
                 h.va[i] = a->bufVa[0][i];
                 h.size[i] = a->bufBytes[0][i];
