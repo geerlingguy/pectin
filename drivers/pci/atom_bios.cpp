@@ -782,7 +782,7 @@ int execute_locked(Context *ctx, int index, uint32_t *params, int params_size) {
     const int ps = CU8(base + kCtPsPtr) & kCtPsMask;
     int ptr = base + kCtCodePtr;
 
-    klog("[pectin:atom] depth %u table 0x%02x @0x%04x len %d ws %d ps %d\n", ctx->depth, index, base, len, ws, ps);
+    // No per-table line: each one stalls a CPU on the UART in verbose mode, and a hang names its table anyway.
     ++ctx->tables;
 
     Exec ectx;
