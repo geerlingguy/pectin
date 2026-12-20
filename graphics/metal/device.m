@@ -10256,8 +10256,9 @@ struct rv_overlap { PectinV3DCommandBuffer *cb; uint64_t seq; id rxcb; int n; id
 static void rv_overlap_finish(void *ctx) {
     struct rv_overlap *o = ctx;
     const int ok = o->seq ? mfws_wait_job(o->seq) : 1;
-    if (o->rxcb) { /* the RX 580's queued work (deferred read-all): polled, settling it is the owner's */
-        while (((uint32_t (*)(id, SEL))objc_msgSend)(o->rxcb, @selector(pectinFence))) usleep(200u);
+    if (o->rxcb) { /* the RX 580's queued work (deferred read-all). Not a pectinFence poll: that reads a completion
+                    * count only a wait advances (VS-15 hung there) */
+        ((void (*)(id, SEL))objc_msgSend)(o->rxcb, @selector(waitUntilCompleted));
         ((void (*)(id, SEL))objc_msgSend)(o->rxcb, @selector(release));
     }
     @autoreleasepool {
@@ -11037,7 +11038,7 @@ static int pectin_present_timing_fd(void) {
         }
         if (overlapJob) mfws_flush();
         if (rxDeferred) {
-            while (((uint32_t (*)(id, SEL))objc_msgSend)(rxDeferred, @selector(pectinFence))) usleep(200u);
+            ((void (*)(id, SEL))objc_msgSend)(rxDeferred, @selector(waitUntilCompleted));
             ((void (*)(id, SEL))objc_msgSend)(rxDeferred, @selector(release));
         }
     }

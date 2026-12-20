@@ -222,9 +222,19 @@ sync_handles(struct mf_iokit *k, const uint32_t *handles, uint32_t n, uint64_t n
    return ok;
 }
 
+void (*volatile mf_iokit_job_hook)(const uint32_t *handles, uint32_t n, int kind);
+static inline void
+job_hook(const uint32_t *handles, uint32_t n, int kind)
+{
+   void (*fn)(const uint32_t *, uint32_t, int) = mf_iokit_job_hook;
+   if (fn)
+      fn(handles, n, kind);
+}
+
 uint64_t
 mf_iokit_submit_cl_async(struct mf_iokit *k, const struct mf_submit_cl *s, bool *out_need_post_sync)
 {
+   job_hook(s->bo_handles, s->bo_handle_count, 0);
    if (out_need_post_sync)
       *out_need_post_sync = false;
    if (!k->has_v2 || s->bo_handle_count > PECTIN_JOB_BUFFERS)
@@ -302,6 +312,7 @@ io_submit_cl(void *ctx, const struct mf_submit_cl *s)
       mf_perf_record_kcall(MF_PERF_K_CL_SYNC, k->last_job_us * 1000u, 0);
       return ok;
    }
+   job_hook(s->bo_handles, s->bo_handle_count, 0);
    if (!sync_handles(k, s->bo_handles, s->bo_handle_count, s->bo_nosync_mask))
       return false;
    PectinClJob req = {
@@ -327,6 +338,7 @@ static bool
 io_submit_tfu(void *ctx, const struct mf_submit_tfu *s)
 {
    struct mf_iokit *k = ctx;
+   job_hook(s->bo_handles, 4, 1);
    if (!sync_handles(k, s->bo_handles, 4, s->bo_pre_nosync_mask))
       return false;
    PectinTfuJob req = {
@@ -352,6 +364,7 @@ static bool
 io_submit_csd(void *ctx, const struct mf_submit_csd *s)
 {
    struct mf_iokit *k = ctx;
+   job_hook(s->bo_handles, s->bo_handle_count, 2);
    if (!sync_handles(k, s->bo_handles, s->bo_handle_count, s->bo_pre_nosync_mask))
       return false;
    PectinCsdJob req;

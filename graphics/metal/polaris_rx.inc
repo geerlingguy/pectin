@@ -151,6 +151,7 @@ static id rx_pipeline(uint64_t key, int fmt) {
 /* Everything queued so far has finished; what was kept for it goes (released while the card is idle, so
  * nothing waits in -dealloc). */
 static void rx_submit(void);
+static void rxj_note_cb(id cb);
 #define rx_wait() rx_wait_at(__LINE__)
 static void rx_wait_at(int line) {
     rx_submit();
@@ -223,6 +224,7 @@ static void rx_submit(void) {
     rx_keep_as(cb, 1); /* the reference taken in rx_encoder */
     gRx.last = cb;
     gRx.submits++;
+    rxj_note_cb(cb);
 }
 
 /* The open compute encoder (dispatches in it run one after another), started if needed. */
@@ -1698,7 +1700,107 @@ static int rx_hook(const struct mfws_rx_draw *r) {
     return ok;
 }
 
+/* ------------------------------------------------------------------------------------------------------------ */
+/* Job check (/private/tmp/pectin_ws_rx_jobcheck): every V3D job (CL, TFU, CSD) is checked, as it is submitted,
+ * against what the card holds. A job that uses a BO the card has newer pixels of (a dirty copy not written back),
+ * or that the card's queued work reads or writes in place in Pi RAM while the card is busy, went past mfws's syncs:
+ * that is the reader the deferred present can't allow (VS-5/7/13/15). Counted by call stack (5 frames, offsets in
+ * PectinMetal for atos), logged every ~5 s with the totals. */
+extern int backtrace(void **frames, int n);
+#define RXJ_SITES 24
+extern void (*volatile mf_iokit_job_hook)(const uint32_t *handles, uint32_t n, int kind); /* mfv3d_iokit.h */
+static struct {
+    rv_sd_lock_t lock;
+    int on;
+    uint64_t pollAt, logAt, jobs, hitsDirty, hitsInplace;
+    uintptr_t base;
+    struct { uintptr_t pc[5]; int kind, why; uint32_t handle, pitch, rows; uint64_t n; } site[RXJ_SITES];
+    id busyCb; /* the card's newest command buffer (retained): busy while it hasn't completed */
+} gRxj;
+
+static void rxj_note_cb(id cb) {
+    if (!gRxj.on) return;
+    os_unfair_lock_lock(&gRxj.lock);
+    id old = gRxj.busyCb;
+    gRxj.busyCb = cb ? ((id (*)(id, SEL))objc_msgSend)(cb, @selector(retain)) : nil;
+    os_unfair_lock_unlock(&gRxj.lock);
+    if (old) ((void (*)(id, SEL))objc_msgSend)(old, @selector(release));
+}
+
+static void rxj_log(void) {
+    static const char *const kinds[3] = { "CL", "TFU", "CSD" };
+    mfws_rx_logf("rx job check: %llu V3D jobs, %llu used a BO the card holds newer pixels of, %llu one it uses in "
+                 "place while busy", (unsigned long long)gRxj.jobs, (unsigned long long)gRxj.hitsDirty,
+                 (unsigned long long)gRxj.hitsInplace);
+    for (int i = 0; i < RXJ_SITES && gRxj.site[i].n; i++)
+        mfws_rx_logf("rx job check site %d: %llu x %s %s bo %u %ux%u at 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx", i,
+                     (unsigned long long)gRxj.site[i].n, kinds[gRxj.site[i].kind % 3],
+                     gRxj.site[i].why ? "in place" : "dirty", gRxj.site[i].handle, gRxj.site[i].pitch,
+                     gRxj.site[i].rows, (unsigned long)gRxj.site[i].pc[0], (unsigned long)gRxj.site[i].pc[1],
+                     (unsigned long)gRxj.site[i].pc[2], (unsigned long)gRxj.site[i].pc[3],
+                     (unsigned long)gRxj.site[i].pc[4]);
+}
+
+static void rxj_hit(uint32_t handle, int kind, int why, const RxSurf *s) {
+    void *fr[8] = {0};
+    const int nf = backtrace(fr, 8);
+    uintptr_t pc[5] = {0};
+    for (int i = 0; i < 5 && i + 3 < nf; i++) /* past rxj_hit, rxj_check and job_hook */
+        pc[i] = fr[i + 3] ? (uintptr_t)fr[i + 3] - gRxj.base : 0;
+    if (why) gRxj.hitsInplace++; else gRxj.hitsDirty++;
+    int k = 0;
+    while (k < RXJ_SITES && gRxj.site[k].n &&
+           (memcmp(gRxj.site[k].pc, pc, sizeof(pc)) || gRxj.site[k].why != why || gRxj.site[k].kind != kind))
+        k++;
+    if (k == RXJ_SITES) return;
+    if (!gRxj.site[k].n) {
+        memcpy(gRxj.site[k].pc, pc, sizeof(pc));
+        gRxj.site[k].kind = kind; gRxj.site[k].why = why;
+    }
+    gRxj.site[k].handle = handle;
+    gRxj.site[k].pitch = s ? s->pitch : 0; gRxj.site[k].rows = s ? s->rows : 0;
+    gRxj.site[k].n++;
+}
+
+static void rxj_check(const uint32_t *handles, uint32_t n, int kind) {
+    const uint64_t now = mach_absolute_time();
+    if (now - gRxj.pollAt > 12000000ull) { /* ~0.5 s */
+        gRxj.pollAt = now;
+        const int fd = open("/private/tmp/pectin_ws_rx_jobcheck", 0);
+        if (fd >= 0) close(fd);
+        if ((fd >= 0) != gRxj.on) mfws_rx_logf("mfws: RX job check %s", fd >= 0 ? "on" : "off");
+        gRxj.on = fd >= 0;
+        if (gRxj.on && !gRxj.base) {
+            PectinDlInfo di;
+            memset(&di, 0, sizeof(di));
+            if (dladdr((const void *)&rxj_check, &di)) gRxj.base = (uintptr_t)di.dli_fbase;
+        }
+    }
+    if (!gRxj.on || __atomic_load_n(&gRx.state, __ATOMIC_ACQUIRE) != 2) return;
+    os_unfair_lock_lock(&gRxj.lock);
+    gRxj.jobs++;
+    id cb = gRxj.busyCb;
+    int busy = -1; /* asked once per job, and only if some BO is used in place */
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t h = handles[i];
+        if (!h) continue;
+        const RxSurf *hit = NULL;
+        for (int j = 0; j < RX_SURFS && !hit; j++) /* racy reads: a diagnostic */
+            if (gRx.surf[j].buf && gRx.surf[j].handle == h && gRx.surf[j].dirty) hit = &gRx.surf[j];
+        if (hit) { rxj_hit(h, kind, 0, hit); continue; }
+        if (!rx_inplace_has(h)) continue;
+        if (busy < 0) busy = cb && ((uint32_t (*)(id, SEL))objc_msgSend)(cb, @selector(pectinFence)) != 0;
+        if (busy) rxj_hit(h, kind, 1, NULL);
+    }
+    if (gRxj.on && now - gRxj.logAt > 120000000ull) { /* ~5 s */
+        gRxj.logAt = now;
+        rxj_log();
+    }
+    os_unfair_lock_unlock(&gRxj.lock);
+}
+
 __attribute__((constructor)) static void rx_register(void) {
+    mf_iokit_job_hook = rxj_check;
     mfws_set_rx(rx_hook);
     mfws_set_rx_drain(mfrp_desktop_barrier); /* AIR passes in flight write surfaces the card may use */
 }

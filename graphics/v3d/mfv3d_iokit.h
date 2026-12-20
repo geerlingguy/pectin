@@ -36,6 +36,9 @@ extern const struct mf_backend_ops mf_iokit_ops;
 
 /* Use a user client someone else opened (e.g. the Metal stand-in's), so BO
  * handles are shared with it; close does not close the connection. */
+/* Diagnostics (RX 580 job check): called before every CL, TFU and CSD submission with the job's BOs; kind 0 CL,
+ * 1 TFU, 2 CSD. NULL: none. */
+extern void (*volatile mf_iokit_job_hook)(const uint32_t *handles, uint32_t n, int kind);
 bool mf_iokit_attach(struct mf_iokit *k, uint32_t conn, FILE *log);
 
 /* Find PectinV3DAccelerator, open a user client and read GET_INFO. */
