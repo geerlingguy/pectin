@@ -118,7 +118,7 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IOStorage_write", "__ZN9IOStorage5writeEP9IOServiceyP18IOMemoryDescriptorP19IOStorageAttributesPy"),
     ("kpi_IOBlockStorageDriver_synchronize", "__ZN20IOBlockStorageDriver11synchronizeEP9IOServiceyyj"),
     ("kpi_IOService_isInactive", "__ZNK9IOService10isInactiveEv"),
-    ("kpi_OSNumber_unsigned64BitValue", "__ZNK8OSNumber17unsigned64BitValueEv"),
+    ("kpi_OSNumber_unsigned64BitValue", "__ZNK8OSNumber18unsigned64BitValueEv"),
     # IOUserClient, IOAccelerator, IOGPU, IOMobileFramebuffer, IOEthernetInterface
     ("kpi_IOUserClient_ctor", "__ZN12IOUserClientC2EPK11OSMetaClass"),
     ("kpi_IOUserClient_initWithTask4", "__ZN12IOUserClient12initWithTaskEP4taskPvjP12OSDictionary"),
