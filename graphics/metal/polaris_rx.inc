@@ -49,7 +49,6 @@ typedef struct {
     int tex;                 /* a texture cache copy (rx_texcache): bytes as rows of 'pitch', never drawn into */
     int scan;                /* a desktop picture the card's display shows (rx_scanout): presenting doesn't write it
                               * back (the Pi's display doesn't read it); any other sync still does */
-    int wbPend;              /* written back by present without waiting (scanout on): the next sync of it waits */
 } RxSurf;
 
 static struct {
@@ -79,10 +78,6 @@ static struct {
     int noTexCache;          /* textures are always read in place unless /private/tmp/pectin_ws_rx_texcache exists:
                               * an app's surface can change without a new generation (stale Terminal text, round 2) */
     uint64_t throughAt;
-    uint64_t lazySyncs;      /* present syncs left running while the card scans out (rx_sync) */
-    uint64_t presentWaitAt;
-    int presentWait;         /* present waits for its writebacks unless /private/tmp/pectin_ws_rx_presentlazy exists:
-                              * waiting gave p99 37 vs 65 ms in VS-6 (lazy: +8% moves/s, 33 vs 2 gaps > 50 ms) */
     int through;             /* /private/tmp/pectin_ws_rx_through: write each draw back and forget it (diagnostic) */
     uint64_t airDstAt;
     int airDstVram;          /* /private/tmp/pectin_ws_rx_air_vram: AIR draws always into a VRAM copy (A/B) */
@@ -154,7 +149,6 @@ static void rx_wait_at(int line) {
     for (int i = 0; i < gRx.nkeep; i++) ((void (*)(id, SEL))objc_msgSend)(gRx.keep[i], @selector(release));
     gRx.nkeep = 0;
     gRx.ninplace = 0;
-    for (int i = 0; i < RX_SURFS; i++) gRx.surf[i].wbPend = 0;
 }
 
 static void rx_inplace_add(uint32_t handle) {
@@ -482,9 +476,8 @@ static void rx_log(void) {
                      gRx.resident / 1e6, (unsigned long long)gRx.waits, gRx.waitTicks / 54e3,
                      (unsigned long long)gRx.syncWaits, (unsigned long long)gRx.syncs,
                      (unsigned long long)gRx.submits, (unsigned long long)gRx.texCached, gRx.texBytes / 1e6);
-    if (gRx.logAt && gRx.lazySyncs)
-        mfws_rx_logf("rx vram: %llu present syncs left running while scanning out; keep list trimmed %llu times, "
-                     "%llu full waits", (unsigned long long)gRx.lazySyncs, (unsigned long long)gRx.trims,
+    if (gRx.logAt && (gRx.trims || gRx.trimWaits))
+        mfws_rx_logf("rx vram: keep list trimmed %llu times, %llu full waits", (unsigned long long)gRx.trims,
                      (unsigned long long)gRx.trimWaits);
     if (gRx.logAt && gRx.waitAt[0].line) {
         char line[1024];
@@ -557,6 +550,12 @@ static int rx_draw(const struct mfws_rx_draw *r) {
         /* the VRAM copy if it is whole and current (as for destinations); else the surface in place, once
          * changes only the copy has are back in Pi RAM */
         if (t[i] && !t[i]->dirty && (t[i]->awaiting || !r->gen[i] || t[i]->gen != r->gen[i])) t[i] = NULL;
+        /* a partial copy with the card's own changes: the rest comes up (queued) rather than the changes going
+         * back with a wait for the card (VS-7: 3710 waits, 2.7 s here), as for AIR textures (rx_air_tex_copy) */
+        if (t[i] && !rx_whole(t[i]) && t[i]->dirty && !t[i]->tex && t[i]->va == rh->va[i]) {
+            mfws_rx_cache_sync(t[i]->handle);
+            if (!rx_ensure(t[i], 0, t[i]->pitch, 0, t[i]->rows)) { rx_writeback(t[i]); rx_wait(); t[i] = NULL; }
+        }
         if (t[i] && !rx_whole(t[i])) {
             if (t[i]->dirty) { rx_writeback(t[i]); rx_wait(); }
             t[i] = NULL;
@@ -631,21 +630,6 @@ static void rx_lost(const char *why, const RxSurf *s) {
 static void rx_sync(const struct mfws_rx_draw *r) {
     RxSurf *hit[RX_SURFS];
     int n = 0;
-    const uint64_t now = mach_absolute_time();
-    if (now - gRx.presentWaitAt > 27000000ull) { /* ~0.5 s */
-        gRx.presentWaitAt = now;
-        const int fd = open("/private/tmp/pectin_ws_rx_presentlazy", 0);
-        if (fd >= 0) close(fd);
-        if ((fd < 0) != gRx.presentWait) mfws_rx_logf("mfws: RX present leaves writebacks running %s", fd >= 0 ? "on" : "off");
-        gRx.presentWait = fd < 0;
-    }
-    /* present's "read all" while the card scans out: the Pi's display is frozen, so nothing reads Pi RAM yet. Start
-     * the writebacks and leave them running; whoever next syncs one of those surfaces (V3D, CPU) waits (wbPend), and
-     * in-place work stays listed (ninplace) for them as before. */
-    const BOOL presentAll = r->nhandles == 0 && r->reads && !r->drop;
-    BOOL scanning = NO;
-    if (presentAll && !gRx.presentWait)
-        for (int i = 0; i < RX_SURFS && !scanning; i++) scanning = gRx.surf[i].buf && gRx.surf[i].scan;
     BOOL wait = r->drop || (r->nhandles == 0 && gRx.ninplace > 0);
     for (unsigned k = 0; k < r->nhandles && !wait; k++) wait = r->handles[k] && rx_inplace_has(r->handles[k]);
     for (int i = 0; i < RX_SURFS; i++) {
@@ -655,8 +639,7 @@ static void rx_sync(const struct mfws_rx_draw *r) {
         for (unsigned k = 0; k < r->nhandles && !match; k++) match = r->handles[k] && r->handles[k] == s->handle;
         if (!match) continue;
         if (r->nhandles == 0 && r->reads && s->scan) continue; /* present's "read all": only the card shows it */
-        wait |= s->dirty || s->wbPend;
-        if (scanning && s->dirty) s->wbPend = 1;
+        wait |= s->dirty;
         rx_writeback(s);
         if (!r->reads && s->vx1 > s->vx0 && s->vy1 > s->vy0) rx_lost(r->why, s);
         if (!r->reads) { /* a writer: Pi RAM changes before the generation does, so the copy holds nothing now */
@@ -668,7 +651,6 @@ static void rx_sync(const struct mfws_rx_draw *r) {
     }
     gRx.syncs++;
     rx_submit(); /* nothing queued waits for a later sync to start */
-    if (wait && scanning) { gRx.lazySyncs++; return; }
     if (!wait) return;
     gRx.syncWaits++;
     rx_wait(); /* the writebacks landed, and the card no longer reads anything the caller is about to change */
