@@ -5,7 +5,6 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <unistd.h>
 
 typedef signed char BOOL;
 #define YES ((BOOL)1)
@@ -4042,16 +4041,8 @@ extern void mfws_flush_drop(const uint32_t *handles, unsigned n);
 #define RV_RW_ALL (~0u) /* mfws.h MFWS_RW_ALL */
 /* With AIR draws on the RX 580, a present writes back only the display's stage, not every VRAM copy, unless
  * /private/tmp/pectin_ws_rx_presentall exists (A/B; for readers of WindowServer's surfaces in Pi RAM) */
-static BOOL rv_present_reads_all(void) {
-    static uint64_t sAt;
-    static BOOL sAll = YES;
-    const uint64_t now = mach_absolute_time();
-    if (!sAt || now - sAt > 27000000ull) {
-        sAt = now;
-        sAll = !mfws_rx_air_on() || access("/private/tmp/pectin_ws_rx_presentall", F_OK) == 0;
-    }
-    return sAll;
-}
+extern int mfws_rx_present_all(void);
+static BOOL rv_present_reads_all(void) { return mfws_rx_present_all() != 0; }
 /* mfws_flush for a caller that reads texture r and writes texture w (either nil) and touches nothing else */
 static void rv_flush_rw(PectinV3DTexture *r, PectinV3DTexture *w) {
     PectinV3DTexture *rr = r ? rv_tex_root(r) : nil, *wr = w ? rv_tex_root(w) : nil;

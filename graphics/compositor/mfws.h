@@ -354,6 +354,7 @@ void mfws_set_rx_drain(void (*fn)(void));
  * handles[0..n) visible to the card, and has the hook queue it (MFWS_RX_AIR). 1 = drawn on the card (the caller
  * then marks the destination's new generation), 0 = draw it elsewhere (nothing changed). */
 int mfws_rx_air_on(void);
+int mfws_rx_present_all(void);
 int mfws_rx_air(const void *air, const uint32_t *handles, unsigned n, void (*before)(void *), void *ctx);
 /* The caller marked a destination mfws_draw just drew with a new content generation (MFWS_RX_NOTE). */
 void mfws_rx_note_gen(uint32_t handle, uint64_t gen);
