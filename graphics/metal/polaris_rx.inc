@@ -21,6 +21,16 @@ extern void *dlopen(const char *path, int mode);
 extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *pool);
 extern int mfws_rx_logf(const char *fmt, ...);
+extern int mach_timebase_info(void *info);
+/* mach ticks in ms: the Pi 5 under Pectin counts at 24 MHz (hw.tbfrequency), not the 54 MHz crystal */
+static double rx_ms(uint64_t ticks) {
+    static double perMs;
+    if (!perMs) {
+        uint32_t tb[2] = {0, 0};
+        perMs = (mach_timebase_info(tb) == 0 && tb[0] && tb[1]) ? 1e6 * tb[1] / tb[0] : 24e3;
+    }
+    return ticks / perMs;
+}
 
 /* PectinPolarisDevice refuses WindowServer unless asked with these options (graphics/polaris/device.m) */
 #define RX_DEVICE_OPTS 0x5043525843ull
@@ -475,7 +485,7 @@ static void rx_log(void) {
                      (unsigned long long)gRx.uploads, gRx.upBytes / 1e6, (unsigned long long)gRx.stale,
                      (unsigned long long)gRx.downs,
                      gRx.downBytes / 1e6, (unsigned long long)gRx.drops, (unsigned long long)gRx.evicts,
-                     gRx.resident / 1e6, (unsigned long long)gRx.waits, gRx.waitTicks / 54e3,
+                     gRx.resident / 1e6, (unsigned long long)gRx.waits, rx_ms(gRx.waitTicks),
                      (unsigned long long)gRx.syncWaits, (unsigned long long)gRx.syncs,
                      (unsigned long long)gRx.submits, (unsigned long long)gRx.texCached, gRx.texBytes / 1e6);
     if (gRx.logAt && (gRx.trims || gRx.trimWaits))
@@ -486,11 +496,11 @@ static void rx_log(void) {
         int at = snprintf(line, sizeof(line), "rx waits at (polaris_rx.inc line: n ms):");
         for (int k = 0; k < 16 && gRx.waitAt[k].line && at < (int)sizeof(line) - 60; k++)
             at += snprintf(line + at, sizeof(line) - at, " %d: %llu %.1f;", gRx.waitAt[k].line,
-                           (unsigned long long)gRx.waitAt[k].n, gRx.waitAt[k].ticks / 54e3);
+                           (unsigned long long)gRx.waitAt[k].n, rx_ms(gRx.waitAt[k].ticks));
         if (gRx.syncWait[0].why) at += snprintf(line + at, sizeof(line) - at, " syncs waited by:");
         for (int k = 0; k < 16 && gRx.syncWait[k].why && at < (int)sizeof(line) - 90; k++)
             at += snprintf(line + at, sizeof(line) - at, " [%s] %llu %.1f ms (%llu without writeback);",
-                           gRx.syncWait[k].why, (unsigned long long)gRx.syncWait[k].n, gRx.syncWait[k].ticks / 54e3,
+                           gRx.syncWait[k].why, (unsigned long long)gRx.syncWait[k].n, rx_ms(gRx.syncWait[k].ticks),
                            (unsigned long long)gRx.syncWait[k].noWb);
         if (gRx.failAt[0].line) at += snprintf(line + at, sizeof(line) - at, " draws refused at line:");
         for (int k = 0; k < 16 && gRx.failAt[k].line && at < (int)sizeof(line) - 40; k++)
@@ -784,7 +794,7 @@ static void *rx_air_compile(void *arg) {
     const char *c = s ? ((const char *(*)(id, SEL))objc_msgSend)(s, @selector(UTF8String)) : "";
     mfws_rx_logf("mfws: RX AIR %s + %s kind %d (dst pf %u, prim %u, idx %u, in place %08x): %s%s (%.0f ms)", p->vn, p->fn, i,
                  p->v[i].key.dst_format, p->v[i].key.primitive, p->v[i].key.index_type, p->v[i].key.in_place,
-                 ok ? "compiled" : "declined: ", ok ? "" : (c ? c : "?"), (mach_absolute_time() - t0) / 54000.0);
+                 ok ? "compiled" : "declined: ", ok ? "" : (c ? c : "?"), rx_ms(mach_absolute_time() - t0));
     __atomic_store_n(&p->v[i].state, ok ? 2 : -1, __ATOMIC_RELEASE);
     objc_autoreleasePoolPop(pool);
     return 0;
@@ -1172,8 +1182,8 @@ extern void dispatch_after_f(uint64_t when, PectinDispatchQueue queue, void *con
  * two command buffers; showing the first commit put a half-drawn picture on screen for a frame (back window over
  * the front one, Dock missing). So a conversion is held for a few ms and dropped if the same framebuffer is
  * converted again (the rest of the picture); a conversion of another framebuffer publishes it at once.
- * /private/tmp/pectin_ws_rx_scanhold holds the wait in ms (absent: RXS_HOLD_MS, 0: publish at commit, the old way). */
-#define RXS_HOLD_MS 6u
+ * /private/tmp/pectin_ws_rx_scanhold holds the wait in ms (absent: RXS_HOLD_MS, 0: publish at commit). */
+#define RXS_HOLD_MS 0u /* round WR-1: no picture came in two parts, and holding cost 18% of drag speed */
 
 static struct {
     RvRxsFile *f;
@@ -1192,6 +1202,15 @@ static struct {
     uint64_t holdPoll;
     int trace;                         /* /private/tmp/pectin_ws_rx_scantrace: a log line per conversion */
     uint64_t lastConv;
+    /* /private/tmp/pectin_ws_rx_scancap: the last RXS_CAP converted frames are kept in VRAM; writing a number
+     * greater than the last one into /private/tmp/pectin_ws_rx_scandump writes them out as BMPs to
+     * /private/tmp/rxs_cap (at the next frame: move the mouse over something) */
+    int cap;
+    id capBuf[32];
+    uint64_t capN[32];
+    uint32_t capW, capH, capPitch;
+    unsigned capNext;
+    long dumpSeen;
     uint64_t logAt, frames, noMirror, waited, waitTicks, dropped, failedConv, replaced, byTimer, byNext;
 } gRxs;
 
@@ -1267,9 +1286,102 @@ static void rxs_poll_flags(void) {
     if (tf >= 0) close(tf);
     if ((tf >= 0) != gRxs.trace) mfws_rx_logf("mfws: RX scanout trace %s", tf >= 0 ? "on" : "off");
     gRxs.trace = tf >= 0;
+    const int cf = open("/private/tmp/pectin_ws_rx_scancap", 0);
+    if (cf >= 0) close(cf);
+    if ((cf >= 0) != gRxs.cap) mfws_rx_logf("mfws: RX scanout capture %s", cf >= 0 ? "on" : "off");
+    gRxs.cap = cf >= 0;
 }
 
-static double rxs_ms(uint64_t ticks) { return ticks / 54e3; }
+#define RXS_CAP 32u
+extern int mkdir(const char *path, unsigned short mode);
+
+/* Keep a VRAM copy of the frame just converted into buffer b (capture ring). */
+static void rxs_cap_frame(unsigned b, uint64_t n) {
+    const NSUInteger len = (NSUInteger)gRxs.pitch * gRxs.h;
+    if (gRxs.capW != gRxs.w || gRxs.capH != gRxs.h || gRxs.capPitch != gRxs.pitch) {
+        for (unsigned i = 0; i < RXS_CAP; i++) {
+            if (gRxs.capBuf[i]) rx_keep(gRxs.capBuf[i]);
+            gRxs.capBuf[i] = nil;
+            gRxs.capN[i] = 0;
+        }
+        gRxs.capW = gRxs.w; gRxs.capH = gRxs.h; gRxs.capPitch = gRxs.pitch;
+    }
+    const unsigned i = gRxs.capNext % RXS_CAP;
+    if (!gRxs.capBuf[i])
+        gRxs.capBuf[i] = ((id (*)(id, SEL, NSUInteger, NSUInteger))objc_msgSend)(gRx.dev,
+                             @selector(newBufferWithLength:options:), len, RX_PRIVATE);
+    if (!gRxs.capBuf[i]) return;
+    id cb = ((id (*)(id, SEL))objc_msgSend)(gRx.queue, @selector(commandBuffer));
+    id e = cb ? ((id (*)(id, SEL))objc_msgSend)(cb, @selector(blitCommandEncoder)) : nil;
+    if (!e) return;
+    ((void (*)(id, SEL, id, NSUInteger, id, NSUInteger, NSUInteger))objc_msgSend)(e,
+        @selector(copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:), gRxs.buf[b], 0, gRxs.capBuf[i], 0, len);
+    ((void (*)(id, SEL))objc_msgSend)(e, @selector(endEncoding));
+    ((void (*)(id, SEL))objc_msgSend)(cb, @selector(commit));
+    rx_keep_as(((id (*)(id, SEL))objc_msgSend)(cb, @selector(retain)), 1);
+    gRx.last = cb;
+    gRxs.capN[i] = n;
+    gRxs.capNext++;
+}
+
+/* The capture ring as top-down 32-bit BMPs, oldest first, when the dump file holds a new number. */
+static void rxs_cap_dump(void) {
+    const int fd = open("/private/tmp/pectin_ws_rx_scandump", 0);
+    if (fd < 0) return;
+    char t[16] = {0};
+    const long nr = read(fd, t, sizeof(t) - 1);
+    close(fd);
+    long want = 0;
+    for (long i = 0; i < nr && t[i] >= '0' && t[i] <= '9'; i++) want = want * 10 + (t[i] - '0');
+    if (want <= gRxs.dumpSeen) return;
+    gRxs.dumpSeen = want;
+    if (!gRxs.capW) return;
+    const uint32_t w = gRxs.capW, h = gRxs.capH, pitch = gRxs.capPitch;
+    const NSUInteger len = (NSUInteger)pitch * h;
+    id host = ((id (*)(id, SEL, NSUInteger, NSUInteger))objc_msgSend)(gRx.dev, @selector(newBufferWithLength:options:),
+                                                                     len, 0);
+    if (!host) return;
+    rx_submit();
+    (void)mkdir("/private/tmp/rxs_cap", 0777);
+    unsigned written = 0;
+    for (unsigned k = 0; k < RXS_CAP; k++) {
+        const unsigned i = (gRxs.capNext + k) % RXS_CAP;
+        if (!gRxs.capBuf[i] || !gRxs.capN[i]) continue;
+        id cb = ((id (*)(id, SEL))objc_msgSend)(gRx.queue, @selector(commandBuffer));
+        id e = cb ? ((id (*)(id, SEL))objc_msgSend)(cb, @selector(blitCommandEncoder)) : nil;
+        if (!e) break;
+        ((void (*)(id, SEL, id, NSUInteger, id, NSUInteger, NSUInteger))objc_msgSend)(e,
+            @selector(copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:), gRxs.capBuf[i], 0, host, 0, len);
+        ((void (*)(id, SEL))objc_msgSend)(e, @selector(endEncoding));
+        ((void (*)(id, SEL))objc_msgSend)(cb, @selector(commit));
+        ((void (*)(id, SEL))objc_msgSend)(cb, @selector(waitUntilCompleted));
+        const uint8_t *px = ((const uint8_t *(*)(id, SEL))objc_msgSend)(host, @selector(contents));
+        char path[96];
+        snprintf(path, sizeof(path), "/private/tmp/rxs_cap/dump%ld-n%06llu.bmp", want, (unsigned long long)gRxs.capN[i]);
+        const int o = open(path, 0x0601, 0644);
+        if (o < 0) continue;
+        uint8_t hd[54];
+        memset(hd, 0, sizeof(hd));
+        const uint32_t img = w * 4u * h, file = 54u + img;
+        const int32_t neg = -(int32_t)h;
+        hd[0] = 'B'; hd[1] = 'M';
+        memcpy(hd + 2, &file, 4);
+        hd[10] = 54; hd[14] = 40;
+        memcpy(hd + 18, &w, 4);
+        memcpy(hd + 22, &neg, 4);
+        hd[26] = 1; hd[28] = 32;
+        memcpy(hd + 34, &img, 4);
+        (void)write(o, hd, sizeof(hd));
+        for (uint32_t y = 0; y < h; y++) (void)write(o, px + (size_t)y * pitch, (size_t)w * 4u);
+        close(o);
+        written++;
+    }
+    ((void (*)(id, SEL))objc_msgSend)(host, @selector(release));
+    mfws_rx_logf("mfws: RX scanout capture: dump %ld wrote %u frames to /private/tmp/rxs_cap", want, written);
+}
+
+/* rx_ms: see the top of the file */
+static double rxs_ms(uint64_t ticks) { return rx_ms(ticks); }
 
 /* Frame n (in buffer index, ready at the card's fence) goes to the mirror. Under pubLock. */
 static void rxs_publish_locked(uint64_t n, uint32_t index, uint32_t fence) {
@@ -1385,6 +1497,7 @@ static int rx_scanout(const struct mfws_rx_scanout *sc) {
     if (!sc) { rxs_stop(); return 0; }
     rxs_log();
     rxs_poll_flags();
+    if (gRxs.cap) rxs_cap_dump();
     if (!rxs_files() || !rxs_mirror_live()) { gRxs.noMirror++; rxs_stop(); return 0; }
     if (!sc->width || !sc->height || sc->width > 4096u || sc->height > 2160u || sc->pitch < sc->width * 8u) return 0;
     if ((!gRxs.buf[0] || sc->width != gRxs.w || sc->height != gRxs.h) && !rxs_buffers(sc->width, sc->height)) return 0;
@@ -1396,7 +1509,7 @@ static int rx_scanout(const struct mfws_rx_scanout *sc) {
     os_unfair_lock_unlock(&gRxs.pubLock);
     /* the display takes a flip within a refresh: wait up to two before leaving this picture to the Pi's path */
     if (b < 0) {
-        while (mach_absolute_time() - t0 < 1800000ull /* 33 ms */ && rxs_mirror_live()) {
+        while (rxs_ms(mach_absolute_time() - t0) < 33.0 && rxs_mirror_live()) {
             usleep(250u);
             os_unfair_lock_lock(&gRxs.pubLock);
             b = rxs_free_buffer_locked(sc->handle);
@@ -1438,6 +1551,10 @@ static int rx_scanout(const struct mfws_rx_scanout *sc) {
     if (hasFence > 0) fence = ((uint32_t (*)(id, SEL))objc_msgSend)(gRx.last, @selector(pectinFence));
     else if (gRx.last) ((void (*)(id, SEL))objc_msgSend)(gRx.last, @selector(waitUntilCompleted));
     const uint64_t n = ++gRxs.seq;
+    if (gRxs.cap) {
+        rxs_cap_frame((unsigned)b, n);
+        fence = hasFence > 0 ? ((uint32_t (*)(id, SEL))objc_msgSend)(gRx.last, @selector(pectinFence)) : 0;
+    }
     const uint64_t now = mach_absolute_time();
     os_unfair_lock_lock(&gRxs.pubLock);
     int replaced = 0;
