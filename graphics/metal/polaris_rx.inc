@@ -63,6 +63,8 @@ static struct {
                               * once its fence is (rx_keep_trim) */
     int nkeep;
     uint64_t trims, trimWaits;
+    struct { int line; uint64_t n, ticks; } waitAt[16]; /* rx_wait by source line (the "rx waits at" log) */
+    struct { int line; uint64_t n; } failAt[16];        /* rx_draw's refusals by source line */
     struct { uint64_t key; int fmt; id pso; BOOL tried; } slot[RX_SLOTS];
     RxSurf surf[RX_SURFS];
     uint32_t inplace[RX_INPLACE]; /* BOs that queued work reads in Pi RAM (cleared once the card is idle) */
@@ -79,7 +81,8 @@ static struct {
     uint64_t throughAt;
     uint64_t lazySyncs;      /* present syncs left running while the card scans out (rx_sync) */
     uint64_t presentWaitAt;
-    int presentWait;         /* /private/tmp/pectin_ws_rx_presentwait: present waits for its writebacks again (A/B) */
+    int presentWait;         /* present waits for its writebacks unless /private/tmp/pectin_ws_rx_presentlazy exists:
+                              * waiting gave p99 37 vs 65 ms in VS-6 (lazy: +8% moves/s, 33 vs 2 gaps > 50 ms) */
     int through;             /* /private/tmp/pectin_ws_rx_through: write each draw back and forget it (diagnostic) */
     uint64_t airDstAt;
     int airDstVram;          /* /private/tmp/pectin_ws_rx_air_vram: AIR draws always into a VRAM copy (A/B) */
@@ -134,14 +137,19 @@ static id rx_pipeline(uint64_t key, int fmt) {
 /* Everything queued so far has finished; what was kept for it goes (released while the card is idle, so
  * nothing waits in -dealloc). */
 static void rx_submit(void);
-static void rx_wait(void) {
+#define rx_wait() rx_wait_at(__LINE__)
+static void rx_wait_at(int line) {
     rx_submit();
     if (gRx.last) {
         const uint64_t t0 = mach_absolute_time();
         ((void (*)(id, SEL))objc_msgSend)(gRx.last, @selector(waitUntilCompleted));
+        const uint64_t dt = mach_absolute_time() - t0;
         gRx.waits++;
-        gRx.waitTicks += mach_absolute_time() - t0;
+        gRx.waitTicks += dt;
         gRx.last = nil;
+        int k = 0;
+        while (k < 15 && gRx.waitAt[k].line && gRx.waitAt[k].line != line) k++;
+        gRx.waitAt[k].line = line; gRx.waitAt[k].n++; gRx.waitAt[k].ticks += dt;
     }
     for (int i = 0; i < gRx.nkeep; i++) ((void (*)(id, SEL))objc_msgSend)(gRx.keep[i], @selector(release));
     gRx.nkeep = 0;
@@ -478,6 +486,17 @@ static void rx_log(void) {
         mfws_rx_logf("rx vram: %llu present syncs left running while scanning out; keep list trimmed %llu times, "
                      "%llu full waits", (unsigned long long)gRx.lazySyncs, (unsigned long long)gRx.trims,
                      (unsigned long long)gRx.trimWaits);
+    if (gRx.logAt && gRx.waitAt[0].line) {
+        char line[1024];
+        int at = snprintf(line, sizeof(line), "rx waits at (polaris_rx.inc line: n ms):");
+        for (int k = 0; k < 16 && gRx.waitAt[k].line && at < (int)sizeof(line) - 60; k++)
+            at += snprintf(line + at, sizeof(line) - at, " %d: %llu %.1f;", gRx.waitAt[k].line,
+                           (unsigned long long)gRx.waitAt[k].n, gRx.waitAt[k].ticks / 54e3);
+        if (gRx.failAt[0].line) at += snprintf(line + at, sizeof(line) - at, " draws refused at line:");
+        for (int k = 0; k < 16 && gRx.failAt[k].line && at < (int)sizeof(line) - 40; k++)
+            at += snprintf(line + at, sizeof(line) - at, " %d: %llu;", gRx.failAt[k].line, (unsigned long long)gRx.failAt[k].n);
+        mfws_rx_logf("%s", line);
+    }
     if (gRx.logAt && (gRxAir.draws || gRxAir.compiling || gRxAir.declined))
         mfws_rx_logf("rx air: %llu AIR draws on the RX 580 (%llu in place), %llu waited for a compile, %llu declined, "
                      "%.1f MB vertex data copied, %.1f MB brought up to date in Pi RAM",
@@ -502,20 +521,27 @@ static void rx_log(void) {
     gRx.logAt = now;
 }
 
+static int rx_fail_at(int line) {
+    int k = 0;
+    while (k < 15 && gRx.failAt[k].line && gRx.failAt[k].line != line) k++;
+    gRx.failAt[k].line = line; gRx.failAt[k].n++;
+    return 0;
+}
+
 static int rx_draw(const struct mfws_rx_draw *r) {
     const struct mfws_rx_header *rh = r->rec;
-    if (r->rec_bytes > RX_REC_BYTES || r->param_bytes > (64u << 10) || !r->groups_x || !r->groups_y) return 0;
+    if (r->rec_bytes > RX_REC_BYTES || r->param_bytes > (64u << 10) || !r->groups_x || !r->groups_y) return rx_fail_at(__LINE__);
     const uint32_t keep[2] = { r->handle[0], r->handle[1] };
     /* the rows and bytes this draw may read (blending) and change */
     const uint32_t bpp = r->dst_fmt == MFWS_FMT_RGBA16F ? 8u : 4u;
     int32_t ex = rh->ox + (int32_t)r->groups_x * 8, ey = rh->oy + (int32_t)r->groups_y * 8;
     if (ex > rh->clip[2]) ex = rh->clip[2];
     if (ey > rh->clip[3]) ey = rh->clip[3];
-    if (ex <= rh->ox || ey <= rh->oy || rh->ox < 0 || rh->oy < 0) return 0;
+    if (ex <= rh->ox || ey <= rh->oy || rh->ox < 0 || rh->oy < 0) return rx_fail_at(__LINE__);
     const uint32_t x0 = (uint32_t)rh->ox * bpp, x1 = (uint32_t)ex * bpp, y0 = (uint32_t)rh->oy, y1 = (uint32_t)ey;
     const uint32_t need[4] = { x0, x1, y0, y1 };
     RxSurf *d = rx_dest(r->handle[2], rh->va[2], (uint32_t)rh->dst_pitch, r->dst_rows, r->gen[2], keep, need);
-    if (!d) return 0;
+    if (!d) return rx_fail_at(__LINE__);
     d->used = ++gRx.tick;
     RxSurf *t[2] = { NULL, NULL };
     id sb[2] = { nil, nil };   /* staged textures copied with the draw */
@@ -523,7 +549,7 @@ static int rx_draw(const struct mfws_rx_draw *r) {
     for (int i = 0; i < 2; i++) {
         if (r->stage[i] && r->stage_bytes[i]) {
             sb[i] = rx_bytes(r->stage[i], r->stage_bytes[i], NULL, 0, NULL);
-            if (!sb[i]) return 0;
+            if (!sb[i]) return rx_fail_at(__LINE__);
             gRx.vramTex++;
             continue;
         }
@@ -544,11 +570,11 @@ static int rx_draw(const struct mfws_rx_draw *r) {
         }
     }
     id pso = rx_pipeline(r->key, fmt);
-    if (!pso) return 0;
+    if (!pso) return rx_fail_at(__LINE__);
     uint32_t pa = 0;
     id rb = rx_bytes(r->rec, r->rec_bytes, r->params, r->param_bytes, &pa);
     id e = rb ? rx_encoder() : nil;
-    if (!e) return 0;
+    if (!e) return rx_fail_at(__LINE__);
     rx_set(e, rb, 0, 0);
     rx_set(e, rb, pa, 1);
     for (int i = 0; i < 2; i++)
@@ -608,10 +634,10 @@ static void rx_sync(const struct mfws_rx_draw *r) {
     const uint64_t now = mach_absolute_time();
     if (now - gRx.presentWaitAt > 27000000ull) { /* ~0.5 s */
         gRx.presentWaitAt = now;
-        const int fd = open("/private/tmp/pectin_ws_rx_presentwait", 0);
+        const int fd = open("/private/tmp/pectin_ws_rx_presentlazy", 0);
         if (fd >= 0) close(fd);
-        if ((fd >= 0) != gRx.presentWait) mfws_rx_logf("mfws: RX present waits for writebacks %s", fd >= 0 ? "on" : "off");
-        gRx.presentWait = fd >= 0;
+        if ((fd < 0) != gRx.presentWait) mfws_rx_logf("mfws: RX present leaves writebacks running %s", fd >= 0 ? "on" : "off");
+        gRx.presentWait = fd < 0;
     }
     /* present's "read all" while the card scans out: the Pi's display is frozen, so nothing reads Pi RAM yet. Start
      * the writebacks and leave them running; whoever next syncs one of those surfaces (V3D, CPU) waits (wbPend), and
