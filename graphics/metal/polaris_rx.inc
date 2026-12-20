@@ -140,12 +140,12 @@ static id rx_pipeline(uint64_t key, int fmt) {
 static void rx_submit(void);
 #define rx_wait() rx_wait_at(__LINE__)
 /* the last command buffer a lazy present left running (+1), for rx_lazy_settle on another thread */
-static id gRxLazyCb;
+static void *gRxLazyCb; /* an id; void * so the __atomic builtins take it */
 extern void (*volatile mf_iokit_pre_gpu)(void);
 /* Before any V3D submission (mfv3d_iokit.c): whatever the V3D reads or writes, the card's writebacks are in Pi
  * RAM first. Reads only the slot, so any thread may call it. */
 static void rx_lazy_settle(void) {
-    id cb = __atomic_exchange_n(&gRxLazyCb, (id)nil, __ATOMIC_ACQ_REL);
+    id cb = (id)__atomic_exchange_n(&gRxLazyCb, (void *)0, __ATOMIC_ACQ_REL);
     if (!cb) return;
     ((void (*)(id, SEL))objc_msgSend)(cb, @selector(waitUntilCompleted));
     ((void (*)(id, SEL))objc_msgSend)(cb, @selector(release));
@@ -168,7 +168,7 @@ static void rx_wait_at(int line) {
     gRx.nkeep = 0;
     gRx.ninplace = 0;
     for (int i = 0; i < RX_SURFS; i++) gRx.surf[i].wbPend = 0;
-    id lz = __atomic_exchange_n(&gRxLazyCb, (id)nil, __ATOMIC_ACQ_REL);
+    id lz = (id)__atomic_exchange_n(&gRxLazyCb, (void *)0, __ATOMIC_ACQ_REL);
     if (lz) ((void (*)(id, SEL))objc_msgSend)(lz, @selector(release));
 }
 
@@ -720,7 +720,7 @@ static void rx_sync(const struct mfws_rx_draw *r) {
     rx_submit(); /* nothing queued waits for a later sync to start */
     if (wait && scanning && gRx.last) {
         id cb = ((id (*)(id, SEL))objc_msgSend)(gRx.last, @selector(retain));
-        id old = __atomic_exchange_n(&gRxLazyCb, cb, __ATOMIC_ACQ_REL);
+        id old = (id)__atomic_exchange_n(&gRxLazyCb, (void *)cb, __ATOMIC_ACQ_REL);
         if (old) ((void (*)(id, SEL))objc_msgSend)(old, @selector(release));
         gRx.lazySyncs++;
         return;
