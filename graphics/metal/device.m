@@ -5,6 +5,7 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <unistd.h>
 
 typedef signed char BOOL;
 #define YES ((BOOL)1)
