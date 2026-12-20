@@ -370,6 +370,9 @@ struct mfws_rx_scanout {
    uint64_t gen;                     /* its content generation (0 = unknown) */
 };
 int mfws_rx_scanout_on(void);
+/* For the hook, under mfws's lock: CPU writes to BO 'handle' reach RAM before the card reads it in place or copies
+ * it to VRAM (the kernel's cache sync of the whole BO). AIR draws ask only for what the card reads in Pi RAM. */
+void mfws_rx_cache_sync(uint32_t handle);
 int mfws_rx_scanout(const struct mfws_rx_scanout *s);
 /* The caller marked a destination mfws_draw just drew with a new content generation (MFWS_RX_NOTE). */
 void mfws_rx_note_gen(uint32_t handle, uint64_t gen);

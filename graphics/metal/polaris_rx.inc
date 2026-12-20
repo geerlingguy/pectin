@@ -301,6 +301,15 @@ static RxSurf *rx_containing(uint32_t handle, uint32_t va) {
     return NULL;
 }
 
+/* Would rx_dest copy anything from Pi RAM for 'need'? (Then CPU writes have to reach RAM first.) */
+static BOOL rx_dest_uploads(uint32_t handle, uint32_t va, uint32_t pitch, uint32_t rows, uint64_t gen, const uint32_t need[4]) {
+    const RxSurf *s = rx_find(handle, va);
+    if (!s || s->tex || s->pitch != pitch || s->rows != rows) return YES;
+    if (!s->dirty && (s->awaiting || !gen || s->gen != gen)) return YES;
+    const uint32_t x0 = need[0] & ~15u, x1 = (need[1] + 15u) & ~15u;
+    return !(x0 >= s->vx0 && (x1 <= s->vx1 || s->vx1 >= s->pitch) && need[2] >= s->vy0 && (need[3] <= s->vy1 || s->vy1 >= s->rows));
+}
+
 /* A VRAM copy of the destination that holds 'need' (bytes x0, x1, rows y0, y1). */
 static RxSurf *rx_dest(uint32_t handle, uint32_t va, uint32_t pitch, uint32_t rows, uint64_t gen, const uint32_t keep[2],
                        const uint32_t need[4]) {
@@ -719,6 +728,12 @@ static RxSurf *rx_air_tex_copy(const RxAirRec *a, unsigned t) {
     const struct mfcs_texture *tx = &a->st->fs.textures[t];
     RxSurf *s = rx_containing(tx->handle, tx->va + tx->offset);
     if (s && !s->dirty && (s->awaiting || !a->texGen[t] || s->gen != a->texGen[t])) s = NULL;
+    /* a partial copy with the card's own changes: the rest comes up (queued) rather than the changes going back to
+     * Pi RAM with a wait for the card (round VS-2: rx_wait was a quarter of WindowServer's main thread) */
+    if (s && !rx_whole(s) && s->dirty && !s->tex && s->va == tx->va + tx->offset) {
+        mfws_rx_cache_sync(s->handle);
+        if (!rx_ensure(s, 0, s->pitch, 0, s->rows)) s = NULL;
+    }
     if (s && !rx_whole(s)) s = NULL;
     return s;
 }
@@ -853,6 +868,8 @@ static int rx_air(const RxAirRec *a, int op) {
     const BOOL dstInPlace = (k.in_place >> AIRP_SLOT_DST) & 1;
     RxSurf *d = NULL;
     if (!dstInPlace) {
+        if (rx_dest_uploads(a->dstHandle, a->dstVa, a->dstPitch, a->dstRows, a->dstGen, need))
+            mfws_rx_cache_sync(a->dstHandle);
         d = rx_dest(a->dstHandle, a->dstVa, a->dstPitch, a->dstRows, a->dstGen, keep, need);
         if (!d) return 0;
         d->used = ++gRx.tick;
@@ -861,6 +878,7 @@ static int rx_air(const RxAirRec *a, int op) {
         RxSurf *c = rx_find(a->dstHandle, a->dstVa);
         if (c && c->dirty) { rx_writeback(c); rx_wait(); }
         if (c) { c->vx0 = c->vx1 = c->vy0 = c->vy1 = 0; c->gen = 0; c->awaiting = 0; }
+        mfws_rx_cache_sync(a->dstHandle);
         h.va[AIRP_SLOT_DST] = a->dstVa;
         h.size[AIRP_SLOT_DST] = a->dstPitch * a->dstRows;
         rx_inplace_add(a->dstHandle);
@@ -881,6 +899,7 @@ static int rx_air(const RxAirRec *a, int op) {
         }
         RxSurf *s = rx_containing(tx->handle, tx->va + tx->offset);
         if (s && s->dirty) { rx_writeback(s); rx_wait(); }
+        mfws_rx_cache_sync(tx->handle);
         h.va[AIRP_SLOT_TEX0 + t] = tx->va + tx->offset;
         h.size[AIRP_SLOT_TEX0 + t] = a->texBytes[t];
         rx_inplace_add(tx->handle);
@@ -907,6 +926,7 @@ static int rx_air(const RxAirRec *a, int op) {
             const uint32_t mask = s ? p->info.fs_buffers : p->info.vs_buffers;
             if (!(mask & (1u << i))) continue;
             if (!s && (k.in_place & (1u << i)) && !a->mirBuf[i]) {
+                mfws_rx_cache_sync(a->bufHandle[0][i]);
                 h.va[i] = a->bufVa[0][i];
                 h.size[i] = a->bufBytes[0][i];
                 rx_inplace_add(a->bufHandle[0][i]);
@@ -1162,6 +1182,7 @@ static int rx_scanout(const struct mfws_rx_scanout *sc) {
     if (!pso) { gRxs.failedConv++; return 0; }
     const uint32_t keep[2] = { sc->handle, 0 };
     const uint32_t need[4] = { 0, sc->pitch, 0, sc->rows };
+    if (rx_dest_uploads(sc->handle, sc->va, sc->pitch, sc->rows, sc->gen, need)) mfws_rx_cache_sync(sc->handle);
     RxSurf *s = rx_dest(sc->handle, sc->va, sc->pitch, sc->rows, sc->gen, keep, need);
     if (!s) { gRxs.failedConv++; return 0; }
     s->used = ++gRx.tick;
@@ -1216,6 +1237,10 @@ static int rx_hook(const struct mfws_rx_draw *r) {
         rx_sync(r);
         objc_autoreleasePoolPop(pool);
         return 1;
+    }
+    if (r->op == MFWS_RX_SCANOUT && !r->air) {
+        if (st == 2) rx_scanout(NULL);
+        return 0;
     }
     if (st == 0 && __atomic_compare_exchange_n(&gRx.state, &st, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         uint64_t th;

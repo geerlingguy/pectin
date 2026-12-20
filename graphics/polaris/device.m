@@ -916,10 +916,42 @@ static void watch_note_upload(uint64_t dst, uint64_t n) {
 /* --- staging: buffers above the aperture (GPU-only VRAM) are filled and
  * read through this process's staging area, one GPU copy per chunk. Hold
  * gpuLock, outside a batch. --- */
+/* Host memory as an upload ring (ring_upload): new buffers' bytes are written there and copied to VRAM by a
+ * dispatch queued in the same submission as their readers, with no wait. Submissions not waited for may still read
+ * [0, gRingHead), so the synchronous users of host memory below wait for the GPU first while it is in use. */
+static uint64_t gRingHead;
+static void ring_reset(void) {
+    if (gRingHead) gpu_wait_idle();
+    gRingHead = 0;
+}
+static int ring_upload(uint64_t dst, const void *src, uint64_t n) {
+    const uint64_t need = (n + 255u) & ~255ull;
+    if (!gHost.cpu || !n || need > gHost.bytes / 4) return 0;
+    if (gRingHead + need > gHost.bytes) { /* wrap: what the ring held has been read */
+        if (!batch_flush()) return 0;
+        gpu_wait_idle();
+        gRingHead = 0;
+    }
+    const uint64_t at = gRingHead;
+    watch_note_upload(dst, n);
+    const double t0 = now_s();
+    host_write(at, src, n);
+    gStats.hostT += now_s() - t0;
+    gCopyTag = "(host ring upload copy)";
+    const int ok = batch_copy_mc(vram_mc(dst), vram_mc(dst + ((n + 7) & ~7ull)), gHost.mc + at, gHost.mc + at + need, n);
+    gCopyTag = NULL;
+    if (!ok) return 0;
+    gRingHead = at + need;
+    gStats.staged += n;
+    gStats.hostUp += n;
+    return 1;
+}
+
 static int stage_upload(uint64_t dst, const void *src, uint64_t n) {
     const uint64_t stage = gPol.priv + kStageOffset;
     watch_note_upload(dst, n);
     if (!batch_flush()) return 0;
+    ring_reset();
     if (gHost.cpu) {
         for (uint64_t done = 0; done < n;) {
             const uint64_t len = n - done < gHost.bytes ? n - done : gHost.bytes;
@@ -955,6 +987,7 @@ static int stage_upload(uint64_t dst, const void *src, uint64_t n) {
 static int stage_download(void *dst, uint64_t src, uint64_t n) {
     const uint64_t stage = gPol.priv + kStageOffset;
     if (!batch_flush()) return 0;
+    ring_reset();
     if (gHost.cpu) {
         for (uint64_t done = 0; done < n;) {
             const uint64_t len = n - done < gHost.bytes ? n - done : gHost.bytes;
@@ -1382,7 +1415,11 @@ static void verify_forget(PectinPolarisBuffer *b) {
     const uint64_t h = hash_bytes_timed(_host, _hostBytes);
     if (_synced && h == _syncedHash) return;
     if (!fresh) gpu_wait_idle(); /* a command buffer still running may read the old contents */
-    if (_high) {
+    static int ringOk = -1; /* PECTIN_POLARIS_RING=0: new buffers' uploads wait for the GPU as before (A/B) */
+    if (ringOk < 0) ringOk = !getenv("PECTIN_POLARIS_RING") || atoi(getenv("PECTIN_POLARIS_RING"));
+    if (fresh && ringOk && gHost.cpu && (_high || _hostBytes >= gHost.minBytes) && ring_upload(_offset, _host, _hostBytes)) {
+        /* queued: copied by the GPU just before this commit's work */
+    } else if (_high) {
         if (!stage_upload(_offset, _host, _hostBytes)) {
             polaris_log("staged upload of %llu bytes failed", (unsigned long long)_hostBytes);
             return;
