@@ -5,7 +5,7 @@ Apple’s `AppleUSBXHCIPCI` driver manages both RP1 USB controllers. Each contro
 ## USB startup
 
 - If the USB drive and an internal NVMe drive share APFS identifiers, macOS can fail to mount Preboot. Use one of those drives at a time.
-- When booting from USB, pectin keeps its keystore in memory. Credentials stored there are lost on restart.
+- When booting from USB, the startup keystore persists in the drive's keystore partition. pectin reads and writes it through Apple's `IOBlockStorageDriver`, below the mounted volumes. A drive without that partition keeps the keystore in memory, and credentials stored there are lost on restart.
 
 ## Source and credit
 

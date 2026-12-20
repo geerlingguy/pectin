@@ -1,6 +1,6 @@
 #pragma once
 // The startup keystore stores xART images in a journaled partition on
-// NVMe or microSD. Without a verified provider it operates in memory.
+// NVMe, microSD or USB. Without a verified provider it operates in memory.
 // The board identity binds the store to the device and is public.
 
 #include <stdint.h>

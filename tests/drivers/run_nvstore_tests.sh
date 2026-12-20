@@ -90,7 +90,14 @@ reject "DT boot UUID overrides rd" disk.img "device tree overrides" DT_BOOT_UUID
 reject "ambiguous BSD match rejected" disk.img "ambiguous startup media" DUPLICATE_MEDIA=1
 reject "ambiguous topology rejected" disk.img "ambiguous provider chain" AMBIGUOUS_PARENT=1
 reject "non-GPT provider rejected" disk.img "unexpected or ambiguous provider" BAD_PROVIDER_CHAIN=1
-reject "Apple USB storage cannot claim the keystore" disk.img "no live startup storage provider" STARTUP_BUS=USB
+cp disk.img usb.img
+o=$(STARTUP_BUS=USB BOOTED_FROM_USB=1 NO_DISK=1 ROOT_PARTUUID=01234567-89ab-cdef-0123-456789abcdef BA_rd= "$T" usb.img save:1:59 2>&1)
+chk "Apple USB storage holds the keystore" "$o" "to USB attachment"
+chk "USB store mode" "$o" "store mode: PERSISTENT"
+o=$(STARTUP_BUS=USB BOOTED_FROM_USB=1 NO_DISK=1 ROOT_PARTUUID=01234567-89ab-cdef-0123-456789abcdef BA_rd= "$T" usb.img read:xrtC 2>&1)
+chk "USB persistent after reboot" "$o" "fill=0x59"
+reject "USB boot without the probe stays volatile" disk.img "in time" STARTUP_BUS=USB NO_DISK=1 BA_pectin_nv_wait=5
+reject "detached Apple USB storage rejected" disk.img "no live startup storage provider" STARTUP_BUS=USB DETACHED_PROVIDER=1
 reject "detached provider rejected" disk.img "no live startup storage provider" DETACHED_PROVIDER=1
 reject "late provider rejected" disk.img "no live startup storage provider" LATE_PROVIDER=1
 reject "invalid IOMedia UUID rejected" disk.img "valid GPT UUID" MEDIA_UUID=invalid

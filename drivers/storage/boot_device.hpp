@@ -52,6 +52,7 @@ uint32_t pcie1_link_speed() noexcept;
 /* True if cmdline.txt on the boot partition named the startup partition (root=PARTUUID=...). */
 bool has_recorded_root() noexcept;
 bool booted_from_sd() noexcept;
+bool booted_from_usb() noexcept;
 
 /* True if this 128-byte-or-larger GPT partition entry is the recorded startup partition
  * (same unique partition GUID, Apple APFS partition type). */
