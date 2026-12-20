@@ -12844,10 +12844,9 @@ static BOOL rv_ws_air_rx(PectinV3DRenderCommandEncoder *e, RvWsAir *w, PectinV3D
         if (!tx->handle) continue;
         /* a texture view of a host buffer reads its (stale) mirror: leave the draw to the V3D */
         PectinV3DTexture *tt = t < 16 ? e->_textures.fragment[t] : nil;
-        if (!tt || (tt->_parentBuf && tt->_parentBuf->_mirHandle && !(tt->_parentBuf->_boHandle && tt->_parentBuf->_gpuVa))) {
-            rv_air_v3d_note("texture view of a host buffer", dst);
-            return NO;
-        }
+        if (!tt) { rv_air_v3d_note("texture not bound", dst); return NO; }
+        PectinV3DBuffer *pb = tt->_parentBuf;
+        const BOOL hostView = pb && pb->_mirHandle && !(pb->_boHandle && pb->_gpuVa);
         a.texGen[t] = tx->gen;
         const uint32_t imgs = tx->layers > 1 ? tx->layers : 1;
         uint64_t end = (uint64_t)tx->pitch * tx->height * imgs;
@@ -12858,6 +12857,13 @@ static BOOL rv_ws_air_rx(PectinV3DRenderCommandEncoder *e, RvWsAir *w, PectinV3D
             if (e2 > end) end = e2;
         }
         a.texBytes[t] = end > 0xffffffffull ? 0xffffffffu : (uint32_t)end;
+        /* a texture view of a host buffer: the bytes it can reach go into the buffer's V3D mirror first (round
+         * AIR-9: 1267 draws left to the V3D) */
+        if (hostView && !rv_buf_upload_range(pb, tx->offset, a.texBytes[t])) {
+            rv_air_v3d_note("texture view of a host buffer", dst);
+            return NO;
+        }
+        if (hostView) a.texGen[t] = 0; /* in place: no VRAM copy of a mirror */
         sync[ns++] = tx->handle;
     }
     if (!mfws_rx_air(&a, sync, ns, rv_ws_air_rx_before, e)) { rv_air_v3d_note("card declined or compiling", dst); return NO; }
