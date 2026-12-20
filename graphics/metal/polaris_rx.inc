@@ -21,13 +21,12 @@ extern void *dlopen(const char *path, int mode);
 extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *pool);
 extern int mfws_rx_logf(const char *fmt, ...);
-extern int mach_timebase_info(void *info);
 /* mach ticks in ms: the Pi 5 under Pectin counts at 24 MHz (hw.tbfrequency), not the 54 MHz crystal */
 static double rx_ms(uint64_t ticks) {
     static double perMs;
     if (!perMs) {
-        uint32_t tb[2] = {0, 0};
-        perMs = (mach_timebase_info(tb) == 0 && tb[0] && tb[1]) ? 1e6 * tb[1] / tb[0] : 24e3;
+        struct PectinTimebase tb = {0, 0}; /* device.m */
+        perMs = (mach_timebase_info(&tb) == 0 && tb.numer && tb.denom) ? 1e6 * tb.denom / tb.numer : 24e3;
     }
     return ticks / perMs;
 }
