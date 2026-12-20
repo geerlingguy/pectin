@@ -166,6 +166,8 @@ void set_eth_medium_dict(void *service) noexcept {
         klog("[pectin:ethernet] TimeSync en0 stub: failed to set interface MAC\n");
     }
     kpi_IORegistryEntry_setPropBool(eth, "IOBuiltin", true);
+    // User space finds the machine's MAC by matching this property; isPrimary() alone isn't visible.
+    kpi_IORegistryEntry_setPropBool(eth, "IOPrimaryInterface", true);
     if (!kpi_IOService_attach(eth, ctrl)) {
         klog("[pectin:ethernet] TimeSync en0 stub: interface attach failed\n");
         return;

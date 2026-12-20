@@ -47,6 +47,7 @@ The Pi 5 took 481 ms and 2,458 ms to compile and draw two [offscreen test scenes
 - **Ethernet and USB.** All three boards negotiated gigabit Ethernet. On the Pi 5 a USB keyboard, mouse and second drive worked alongside the USB system disk.
 - **Wireless.** The Pi 5 Wi-Fi interface turns on and off in macOS. Bluetooth can take several attempts to turn on.
 - **microSD.** By default, data cards are read-only. The [driver](../drivers/storage/sdhci/sdhci_bcm2712.cpp) allows writes to a recognized startup card when the firmware boots from SD. Booting macOS from microSD remains unverified.
+- **Benchmark uploads.** en0 carries `IOPrimaryInterface`, so apps that hash the primary MAC (Geekbench's system ID) find it, and `/chosen` reports `effective-production-status-ap = 1` because the vma2 DeviceTree's 0 marks a dev-fused prototype that the Geekbench Browser drops. The boot argument `pectin_devfused=1` keeps the booted value.
 - **40-pin header.** GPIO17 passed input, output and interrupt checks. UART0 passed internal loopback at 115200 baud. I²C1 reported no device on an empty bus and SPI0 completed a four-byte transfer at 1 MHz. Tests did not include external serial, I²C or SPI peripherals.
 
 ## Compute Module 5 with NVMe
