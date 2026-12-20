@@ -453,6 +453,7 @@ _Static_assert(sizeof(PectinVertex) == offsetof(PectinMeshVertex, u), "Compact v
     NSString *_label;
     /* GPU mirror of a buffer without a BO of its own (see rv_buf_gpu) */
     uint32_t _mirHandle, _mirVa;
+    BOOL _mirGpu;   /* WindowServer drew into the mirror (AIR pass into a texture view; never written back) */
     void *_mirMap;
     mach_vm_size_t _mirMapLen;
     /* newBufferWithIOSurface: the surface's memory (locked while the buffer lives); _boHandle /
@@ -12810,6 +12811,7 @@ static BOOL rv_ws_air_rx(PectinV3DRenderCommandEncoder *e, RvWsAir *w, PectinV3D
              * mirrors -> black corners, no shadows): rx_air brings the range it reads up to date first
              * (rv_buf_upload_range), else the card takes the CPU bytes */
             if (o->_mirHandle && !(o->_boHandle && o->_gpuVa)) {
+                if (o->_mirGpu) { rv_air_v3d_note("host buffer drawn into", dst); return NO; }
                 if (s) continue;
                 a.mirBuf[i] = o;
                 a.mirOff[i] = (uint32_t)e->_voffs[i];
@@ -12859,6 +12861,10 @@ static BOOL rv_ws_air_rx(PectinV3DRenderCommandEncoder *e, RvWsAir *w, PectinV3D
         a.texBytes[t] = end > 0xffffffffull ? 0xffffffffu : (uint32_t)end;
         /* a texture view of a host buffer: the bytes it can reach go into the buffer's V3D mirror first (round
          * AIR-9: 1267 draws left to the V3D) */
+        if (hostView && pb->_mirGpu) { /* the CPU's bytes are stale: an upload would erase what was drawn (AIR-10) */
+            rv_air_v3d_note("texture view of a host buffer drawn into", dst);
+            return NO;
+        }
         if (hostView && !rv_buf_upload_range(pb, tx->offset, a.texBytes[t])) {
             rv_air_v3d_note("texture view of a host buffer", dst);
             return NO;
@@ -12892,6 +12898,9 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
     struct mfcs_texture mt;
     rv_app_tex(&mt, dst, &mir);
     if (!mt.handle) { rv_mirror_free(&mir); rv_ws_air_decline(pso, "target has no GPU memory"); return NO; }
+    if (gIsWindowServer && dst->_parentBuf && dst->_parentBuf->_mirHandle &&
+        !(dst->_parentBuf->_boHandle && dst->_parentBuf->_gpuVa))
+        dst->_parentBuf->_mirGpu = YES; /* its mirror holds what the CPU's bytes don't (rv_ws_air_rx) */
     /* A view can point into an imported output under another handle.
      * Only whole IOSurface stores have a tracked damage record. */
     if (mt.surface_id && (dst->_viewOf || dst->_parentBuf)) mfrp_desktop_barrier();
