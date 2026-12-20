@@ -1418,7 +1418,7 @@ mfws_set_rx(int (*fn)(const struct mfws_rx_draw *))
  * them (reads), the copies' contents are forgotten too: the writer changes Pi RAM before the surface's
  * generation changes. */
 static void
-rx_sync_locked(const uint32_t *handles, unsigned n, bool drop, int reads, const char *why)
+rx_sync_locked(const uint32_t *handles, unsigned n, bool drop, bool reads, const char *why)
 {
    if (!g_rx.any || !g_rx_fn)
       return;
@@ -2934,8 +2934,8 @@ mfws_flush_rw(const uint32_t *reads, unsigned nr, const uint32_t *writes, unsign
    if (g_rx.allsync) {
       rx_sync_locked(NULL, 0, false, false, "flush_rw allsync");
    } else {
-      if (nr == MFWS_RW_ALL || nr == MFWS_RW_ALL_DEFER)
-         rx_sync_locked(NULL, 0, false, nr == MFWS_RW_ALL_DEFER ? 2 : 1, "flush_rw read all");
+      if (nr == MFWS_RW_ALL)
+         rx_sync_locked(NULL, 0, false, true, "flush_rw read all");
       else if (nr)
          rx_sync_locked(reads, nr, false, true,
                         rx_why_at("flush_rw read", __builtin_extract_return_addr(__builtin_return_address(0))));
