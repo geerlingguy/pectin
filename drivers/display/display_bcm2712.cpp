@@ -97,6 +97,7 @@ struct DisplayState {
     uint8_t *gamma_table = nullptr;
     bool gamma_valid = false;
     bool hvs_cursor_ready = false;
+    bool cursor_soft = false;   /* no HVS output (headless): the cursor image is kept only for a mirror */
     uint32_t hvs_ch = 0u;
     uint32_t hvs_orig_dl = 0u;
     uint32_t hvs_active_slot = 0u;
@@ -309,9 +310,27 @@ void hvs_cursor_init(DisplayState &d) noexcept {
         }
         klog("[pectin:hvs] No active C0 channel matched FB pa=0x%llx; HW cursor disabled\n",
              static_cast<unsigned long long>(d.fb.phys_addr));
+        /* No HDMI output (headless): keep the cursor image anyway, for a mirror (scanout_view) */
+        if (!d.cursor_memory.valid() && !d.pointer.pixels) {
+            auto *pixels = static_cast<uint32_t *>(kpi_IOMallocData(cursor::source_bytes));
+            if (pixels && d.cursor_memory.alloc(cursor::banks * cursor::bank_bytes, kHostPageSize)) {
+                mem_zero(pixels, cursor::source_bytes);
+                d.pointer.pixels = pixels;
+                d.cursor_soft = true;
+                klog("[pectin:hvs] headless: cursor kept for mirrors only\n");
+            } else if (pixels) {
+                kpi_IOFreeData(pixels, cursor::source_bytes);
+            }
+        }
         return;
     }
     if (d.cursor_memory.valid()) {
+        if (d.cursor_soft) {
+            /* first real output after a headless start: its filter was never written */
+            for (unsigned i = 0; i < hvs::filter_words; ++i)
+                g_hvs.wr32(kHvs6DlistOff + 4 * (filter_address(d.secondary) + i), hvs::coefficient_word(i));
+            d.cursor_soft = false;
+        }
         /* hot-plug re-init: same cursor buffer and image, new channel / primary plane */
         if (d.fb_lock) kpi_IOLockLock(d.fb_lock);
         d.hvs_cursor_ready = true;
@@ -1320,9 +1339,14 @@ static void submit_cursor(MfbUcState &client, const cursor::Update &update) noex
         const auto change = d.pointer.refresh(update, image);
         if (change != cursor::Snapshot::unchanged)
             commit_planes_locked(d, change == cursor::Snapshot::bitmap);
+    } else if (visible && d.cursor_soft) {
+        /* headless: only a mirror shows it, from bank 0 */
+        if (d.pointer.refresh(update, image) == cursor::Snapshot::bitmap)
+            d.pointer.upload(d.cursor_memory.as<volatile uint32_t>());
+        d.cursor_storage.current = 0;
     } else if (d.pointer.rect.width) {
         d.pointer.rect = {};
-        commit_planes_locked(d);
+        if (d.hvs_cursor_ready) commit_planes_locked(d);
     }
     kpi_IOLockUnlock(d.fb_lock);
     if (map) kpi_OSObject_release(reinterpret_cast<const OSObject *>(map));
@@ -2838,7 +2862,7 @@ bool scanout_view(ScanoutView &out) noexcept {
     out.pitch = r.pitch;
     out.flip = d.scan_arm_frcnt;
     const auto &c = d.pointer.rect;
-    out.cursor = d.hvs_cursor_ready && d.cursor_memory.valid() && c.width > 0 && c.height > 0
+    out.cursor = (d.hvs_cursor_ready || d.cursor_soft) && d.cursor_memory.valid() && c.width > 0 && c.height > 0
                      ? d.cursor_memory.phys + d.cursor_storage.current * cursor::bank_bytes : 0u;
     out.cursor_x = c.x, out.cursor_y = c.y;
     out.cursor_w = uint32_t(c.width), out.cursor_h = uint32_t(c.height);
