@@ -2793,9 +2793,18 @@ void scanout_release(uintptr_t owner) noexcept {
     scanout_release_for_display(g_primary, owner);
 }
 
+/* Last time an external mirror (the AMD card's desktop copy) asked for the scanout. */
+static uint64_t g_mirror_seen_us = 0u;
+
+static bool mirror_active() noexcept {
+    const uint64_t seen = __atomic_load_n(&g_mirror_seen_us, __ATOMIC_ACQUIRE);
+    return seen != 0u && now_usec() - seen < 5000000ULL;   /* the mirror polls at least once a second */
+}
+
 bool scanout_view(ScanoutView &out) noexcept {
     DisplayState &d = g_primary;
     if (!d.fb.phys_addr) return false;
+    __atomic_store_n(&g_mirror_seen_us, now_usec(), __ATOMIC_RELEASE);
     if (d.fb_lock) kpi_IOLockLock(d.fb_lock);
     out.phys = d.scan_address && !d.scan_broken ? d.scan_address : d.fb.phys_addr;
     const Raster r = d.scan_layout.width ? d.scan_layout : Raster{d.fb.width, d.fb.height, d.fb.stride};
@@ -3232,6 +3241,7 @@ hotplug::Monitor g_mon{};
 uint32_t g_hp_port = 0u;          /* DDC port the monitor answered on last */
 bool g_hp_boot_port_known = false;
 uint32_t g_hp_quiet_logs = 0u;    /* rate limit for repeated "still no framebuffer" lines */
+bool g_hp_mirror_held = false;    /* no monitor, but kept connected because a mirror shows the desktop */
 uint32_t g_hp_mode_list_gen = 0u;
 bool g_edid_from_ddc = false;     /* the boot EDID came from the kext's own DDC read */
 
@@ -3680,6 +3690,19 @@ void hp_thread(void *) noexcept {
             poll_dual_connector(g_secondary, per_port[g_secondary.port], interval);
             continue;
         }
+        const bool connected_now = __atomic_load_n(&g_primary.digital_out_state, __ATOMIC_ACQUIRE) != 0u;
+        if (g_mon.state == hotplug::State::kAbsent) {
+            const bool mirror = mirror_active();
+            if (!connected_now && mirror) {
+                klog("[pectin:hotplug] no monitor, but a mirror shows the desktop: display connected\n");
+                g_hp_mirror_held = true;
+                hp_set_connection(1u);
+            } else if (connected_now && g_hp_mirror_held && !mirror) {
+                klog("[pectin:hotplug] mirror stopped and no monitor: display disconnected\n");
+                g_hp_mirror_held = false;
+                hp_set_connection(0u);
+            }
+        }
         hotplug::EdidId seen{};
         uint32_t port = g_hp_port;
         uint32_t st[2] = {0u, 0u};
@@ -3701,6 +3724,7 @@ void hp_thread(void *) noexcept {
                 g_hp_port = port;
                 if (hp_connect(ConnectKind::kFresh, port, id)) {
                     g_mon.connected(id);
+                    g_hp_mirror_held = false;
                     g_hp_quiet_logs = 0u;
                 } else {
                     g_mon.scanout_failed(id.valid ? id : seen);
@@ -3726,6 +3750,12 @@ void hp_thread(void *) noexcept {
                 break;
             }
             case hotplug::Event::kDisconnect:
+                if (mirror_active()) {
+                    /* the AMD card still shows the desktop: macOS must keep drawing */
+                    klog("[pectin:hotplug] monitor removed, but a mirror shows the desktop: staying connected\n");
+                    g_hp_mirror_held = true;
+                    break;
+                }
                 klog("[pectin:hotplug] monitor removed (DDC silent for %u polls): display disconnected\n",
                      hotplug::Monitor::kRemoveConfirm);
                 hp_set_connection(0u);
