@@ -51,7 +51,7 @@ SOURCES = [
     "sdhci_bcm2712.cpp",
     "nvme_bcm2712.cpp",
     "pcie1_devices.cpp",
-    "polaris_accel.cpp",
+    "windfall_accel.cpp",
     "atom_bios.cpp",
     "v3d71_hw.cpp",
     "v3d_service.cpp",
@@ -304,7 +304,9 @@ def main() -> None:
     objs: list[Path] = []
     root = here.parents[1]
     source_dirs = [here.parent / "runtime", root / "platform/bcm2712",
-                   *sorted(d for d in (root / "drivers").rglob("*") if d.is_dir())]
+                   *sorted(d for d in (root / "drivers").rglob("*") if d.is_dir()),
+                   # Windfall, the AMD GPU driver shared with macos-on-ampere: kernel module and its ABI header
+                   root / "windfall/kernel", root / "windfall/include"]
     units = {}
     for directory in source_dirs:
         for unit in directory.iterdir():
@@ -351,7 +353,7 @@ def main() -> None:
         "hdmi_audio_bcm2712.cpp", "hdmi_audio_iokit.cpp", "atom_bios.cpp",
         # Cold paths (boot, mode set, sensors, keystore) also use -Oz so the
         # AtomBIOS interpreter fits in the RX budget.
-        "pcie1_devices.cpp", "polaris_accel.cpp", "nvstore_ean.cpp", "smc_pi5.cpp", "hdmi_kms_bcm2712.cpp", "fan_rp1.cpp",
+        "pcie1_devices.cpp", "windfall_accel.cpp", "nvstore_ean.cpp", "smc_pi5.cpp", "hdmi_kms_bcm2712.cpp", "fan_rp1.cpp",
         "rtc_bcm2712.cpp",
     }
     size_opt_sources = {

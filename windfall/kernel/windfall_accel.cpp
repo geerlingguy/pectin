@@ -1,8 +1,12 @@
-#include "polaris_accel.hpp"
-#include "platform.hpp"
-#include "display_bcm2712.hpp"
+// SPDX-License-Identifier: MIT
+// PectinPolarisAccelerator for every Windfall host. Merged from pectin's
+// drivers/pci/polaris_accel.cpp (Pi 5, d3a6bc8) and macos-on-ampere's
+// malum/malum-kext/polaris_accel.cpp (Altra, after PR #59); host-specific
+// parts are behind WF_HOST_* (windfall_host.hpp).
+#include "windfall_accel.hpp"
+#include "windfall_abi.h"
 
-namespace pectin::pci::polaris {
+namespace windfall {
 namespace {
 
 // GFX8 register offsets (dword index) and packets, from amdgpu's VI headers
@@ -11,6 +15,13 @@ constexpr uint32_t kHdpDebug0 = 0xbcc;          // mmHDP_DEBUG0: invalidate the 
 constexpr uint32_t kHdpFlush = 0x1520;          // mmHDP_MEM_COHERENCY_FLUSH_CNTL
 constexpr uint32_t kRb0Rptr = 0x21c0;           // mmCP_RB0_RPTR
 constexpr uint32_t kRb0Wptr = 0x3045;           // mmCP_RB0_WPTR
+#if WF_HOST_LATE_POST
+constexpr uint32_t kConfigMemsize = 0x150a;     // mmCONFIG_MEMSIZE: VRAM MiB once posted
+#endif
+#if WF_HOST_PROGRAM_AGP
+constexpr uint32_t kAgpTop = 0x80a, kAgpBot = 0x80b, kAgpBase = 0x80c; // mmMC_VM_AGP_*, as gfx8.cpp has them
+constexpr uint32_t kApertureLow = 0x80d, kApertureHigh = 0x80e; // mmMC_VM_SYSTEM_APERTURE_LOW/HIGH_ADDR
+#endif
 constexpr uint32_t kIndirectBuffer = 0x3f, kEventWriteEop = 0x47, kNop = 0x10;
 constexpr uint32_t packet3(uint32_t op, uint32_t count) { return 3u << 30 | (count & 0x3fffu) << 16 | op << 8; }
 // gfx_v8_0_ring_emit_fence_gfx: flush and invalidate TC L1/L2, then write a
@@ -21,21 +32,23 @@ constexpr IOReturn kIOReturnTimeout = static_cast<IOReturn>(0xe00002d6U); // IOR
 constexpr unsigned kSvcBytes = 0x400, kClientBytes = 0x200;
 constexpr unsigned kClientRoot = 0x1f8; // after the IOUserClient fields
 
-// A VRAM range a client allocated (aperture offsets), kept sorted by offset.
+// A VRAM (or host window) range a client allocated, kept sorted by offset.
 struct Block {
     uint64_t offset, size;
     const void *owner; // the user client
 };
 constexpr unsigned kMaxBlocks = 4096; // every client together (WindowServer keeps hundreds of small buffers)
 
+#if WF_HOST_CAPS & WF_CAP_HOSTALLOC
 // Host memory a client got with HOSTALLOC: contiguous RAM the GPU reaches at its PCIe bus
-// address (gfx-init maps the inbound window 1:1 with the AGP aperture).
+// address (on the Pi gfx-init maps the inbound window 1:1 with the AGP aperture).
 struct Host {
-    platform::DeviceDmaRegion dma;
+    host::DmaRegion dma;
     const void *owner; // null: free slot
 };
 constexpr unsigned kMaxHosts = 16;
 constexpr uint64_t kHostMax = 32u << 20;
+#endif
 
 struct Accel {
     CustomMetaClass svc, client;
@@ -49,9 +62,28 @@ struct Accel {
     bool ready;
     uint32_t blockCount;
     Block *blocks; // kMaxBlocks
+#if WF_HOST_CAPS & WF_CAP_HOSTALLOC
     Host *hosts; // kMaxHosts
+#endif
+#if WF_HOST_CAPS & WF_CAP_IDS
+    uint64_t regsCpu;
+    uint32_t regsBytes, romBytes, subsystem;
+    uint16_t device;
+    uint8_t revision;
+    IOMemoryDescriptor *rom;
+#endif
+#if WF_HOST_CAPS & WF_CAP_HOST_WINDOW
+    uint64_t hostPa, hostBytes;
+#endif
+#if WF_HOST_LATE_POST
+    IOService *service, *nub;
+#endif
+#if WF_HOST_CAPS & WF_CAP_CURSOR_FLIP
+    MmioRegion cursor;
+    uint64_t cursorSum; // of the glyph in VRAM, so a move alone writes no pixels
+#endif
 };
-// The kext's RW section is full: state lives on the heap, reached through
+// The Pi kext's RW section is full: state lives on the heap, reached through
 // the cloned method tables' unused type slot.
 Accel *owner(const void *self) { return reinterpret_cast<Accel *>((*static_cast<const uint64_t *const *>(self))[-1]); }
 uint8_t &is_root(void *self) { return static_cast<uint8_t *>(self)[kClientRoot]; }
@@ -77,13 +109,17 @@ void client_dtor_d0(void *self) {
 }
 // VRAM the VBIOS may keep for itself at the top (ATOM firmware scratch).
 constexpr uint64_t kTopReserve = 16u << 20;
-// First fit in the client area, or with `high` in the VRAM above the CPU's
-// aperture (GPU-only); 64 KiB granules.
-IOReturn alloc(Accel *a, const void *client, uint64_t bytes, bool high, uint64_t *offset) {
+// First fit in the client area, with WF_ALLOC_HIGH in the VRAM above the CPU's aperture (GPU-only), or with
+// WF_ALLOC_HOST in the host window (offsets from WF_HOST_OFFSET); 64 KiB granules.
+IOReturn alloc(Accel *a, const void *client, uint64_t bytes, uint64_t flags, uint64_t *offset) {
     const uint64_t size = (bytes + 0xffff) & ~uint64_t(0xffff);
     const uint64_t vramEnd = uint64_t(a->vramMiB) << 20;
-    const uint64_t lo = high ? a->vramBytes : a->clientOffset;
-    const uint64_t hi = high ? (vramEnd > lo + kTopReserve ? vramEnd - kTopReserve : lo) : lo + a->clientBytes;
+    const bool high = flags & WF_ALLOC_HIGH;
+    uint64_t lo = high ? a->vramBytes : a->clientOffset;
+    uint64_t hi = high ? (vramEnd > lo + kTopReserve ? vramEnd - kTopReserve : lo) : lo + a->clientBytes;
+#if WF_HOST_CAPS & WF_CAP_HOST_WINDOW
+    if (flags & WF_ALLOC_HOST) lo = WF_HOST_OFFSET, hi = WF_HOST_OFFSET + a->hostBytes;
+#endif
     if (!bytes || size > hi - lo || a->blockCount == kMaxBlocks) return kIOReturnNoMemory;
     uint64_t at = lo;
     unsigned i = 0;
@@ -104,11 +140,12 @@ void release(Accel *a, const void *client, uint64_t offset, bool all) {
     a->blockCount = kept;
 }
 
+#if WF_HOST_CAPS & WF_CAP_HOSTALLOC
 // The RAM is never given back: once a client has mapped it uncached, macOS
-// reusing those pages hung the Pi (round 26). A freed slot keeps its region
-// for the next HOSTALLOC that fits, cleared first (no data between clients).
+// reusing those pages hung the Pi (pectin round 26). A freed slot keeps its
+// region for the next HOSTALLOC that fits, cleared first (no data between clients).
 void host_free(Host &h) { h.owner = nullptr; }
-// HOSTALLOC: out[0] GPU (bus) address, out[1] index (clientMemoryForType index + 1 maps it).
+// HOSTALLOC: out[0] GPU (bus) address, out[1] index (clientMemoryForType WF_MAP_HOSTALLOC + index maps it).
 IOReturn host_alloc(Accel *a, const void *client, uint64_t bytes, uint64_t *out) {
     if (!a->hosts || !bytes || bytes > kHostMax) return kIOReturnBadArgument;
     const uint64_t size = (bytes + 0xffff) & ~uint64_t(0xffff);
@@ -129,41 +166,72 @@ IOReturn host_alloc(Accel *a, const void *client, uint64_t bytes, uint64_t *out)
     } else {
         void *p = kpi_IOBufferMemoryDescriptor_getBytesNoCopy(h.dma.desc);
         mem_zero(p, h.dma.size_bytes);
-        cpu_cache_clean_inv(p, h.dma.size_bytes);
-        __asm__ volatile("dsb sy" ::: "memory");
+        host::clean_inv(p, h.dma.size_bytes);
     }
     h.owner = client;
-    out[0] = platform::phys_to_bcm2712_dma(h.dma.phys);
+    out[0] = host::bus_addr(h.dma.phys);
     out[1] = pick;
     return kIOReturnSuccess;
 }
+#endif
 
 IOReturn client_close(void *self) {
     Accel *a = owner(self);
     kpi_IOLockLock(a->lock);
     release(a, self, 0, true);
+#if WF_HOST_CAPS & WF_CAP_HOSTALLOC
     for (unsigned i = 0; a->hosts && i < kMaxHosts; ++i)
         if (a->hosts[i].owner == self) host_free(a->hosts[i]);
+#endif
     kpi_IOLockUnlock(a->lock);
     kpi_IOService_terminate(static_cast<IOService *>(self), 0);
     return kIOReturnSuccess;
 }
+
+constexpr IOOptionBits kMapDefault = 0, kMapWriteCombine = 0x400u; // IOTypes.h
+#if WF_HOST_CAPS & WF_CAP_IDS
+constexpr IOOptionBits kMapInhibit = 0x100u;
+#endif
 IOReturn client_memory(void *self, uint32_t type, IOOptionBits *options, IOMemoryDescriptor **memory) {
     Accel *a = owner(self);
-    const bool cached = type & 0x100u; // host memory only: a cacheable mapping (the client cleans)
-    type &= ~0x100u;
-    if (!memory || type > kMaxHosts || (cached && !type)) return kIOReturnBadArgument;
+    if (!memory) return kIOReturnBadArgument;
+    const bool cached = type & WF_MAP_CACHED; // host memory only
+    type &= ~WF_MAP_CACHED;
     uint64_t phys = a->vramCpu, bytes = a->vramBytes;
-    if (type) { // host memory from HOSTALLOC, index type - 1
-        if (!a->hosts || a->hosts[type - 1].owner != self) return kIOReturnBadArgument;
-        const Host &h = a->hosts[type - 1];
-        phys = h.dma.phys;
-        bytes = h.dma.size_bytes;
+    IOOptionBits cache = kMapWriteCombine;
+    if (type == WF_MAP_VRAM) {
+        if (cached) return kIOReturnBadArgument;
+#if WF_HOST_CAPS & WF_CAP_IDS
+    } else if (type == WF_MAP_REGS && !cached) {
+        if (!is_root(self)) return kIOReturnNotPrivileged;
+        phys = a->regsCpu, bytes = a->regsBytes, cache = kMapInhibit;
+    } else if (type == WF_MAP_ROM && !cached) {
+        if (!a->rom) return kIOReturnNotReady;
+        kpi_OSObject_retain(reinterpret_cast<const OSObject *>(a->rom)); // the caller releases it
+        *memory = a->rom;
+        return kIOReturnSuccess;
+#endif
+#if WF_HOST_CAPS & WF_CAP_HOST_WINDOW
+    } else if (type == WF_MAP_HOST_WINDOW) {
+        if (!a->hostBytes) return kIOReturnNotReady;
+        phys = a->hostPa, bytes = a->hostBytes;
+        // Altra: write-back, from pmap-io-ranges; the GPU's DMA snoops (macos-on-ampere boot 23).
+        cache = (cached || (WF_HOST_CAPS & WF_CAP_COHERENT)) ? kMapDefault : kMapWriteCombine;
+#endif
+#if WF_HOST_CAPS & WF_CAP_HOSTALLOC
+    } else if (type >= WF_MAP_HOSTALLOC && type < WF_MAP_HOSTALLOC + kMaxHosts) {
+        if (!a->hosts || a->hosts[type - WF_MAP_HOSTALLOC].owner != self) return kIOReturnBadArgument;
+        const Host &h = a->hosts[type - WF_MAP_HOSTALLOC];
+        phys = h.dma.phys, bytes = h.dma.size_bytes;
+        cache = cached ? kMapDefault : kMapWriteCombine; // cached: the client cleans and invalidates
+#endif
+    } else {
+        return kIOReturnBadArgument;
     }
     auto *md = kpi_IOMemoryDescriptor_withPhysicalAddress(phys, bytes, kIODirectionInOut);
     if (!md) return kIOReturnNoMemory;
     *memory = md;
-    if (options) *options = cached ? 0u : 0x400u; // kIOMapDefaultCache / kIOMapWriteCombineCache
+    if (options) *options = cache;
     return kIOReturnSuccess;
 }
 
@@ -188,6 +256,29 @@ IOReturn handoff(Accel *a, const uint64_t *in) {
     a->clientOffset = in[6];
     a->clientBytes = in[7];
     a->blockCount = 0; // a new GPU start: earlier allocations are gone
+#if WF_HOST_PROGRAM_AGP
+    if (a->hostBytes) {
+        // GPU address = host physical address in the window (address - BOT + BASE, 4 MiB units). The system
+        // aperture must cover it as well as VRAM, or the writes go nowhere (macos-on-ampere boot 22).
+        wr(a, kAgpBase, uint32_t(a->hostPa >> 22));
+        wr(a, kAgpBot, uint32_t(a->hostPa >> 22));
+        wr(a, kAgpTop, uint32_t((a->hostPa + a->hostBytes - 1) >> 22));
+    }
+    // VMID 0 has no page table: an access outside the system aperture goes out as a raw bus address and never
+    // completes, hanging the GPU (boots 27-28). Spanning all 40 bits sends every miss of VRAM and the window to
+    // the scratch page (MC_VM_SYSTEM_APERTURE_DEFAULT_ADDR) instead (boot 29).
+    wr(a, kApertureLow, 0);
+    wr(a, kApertureHigh, 0x0fffffffu);
+#endif
+#if WF_HOST_LATE_POST
+    // The card may have been posted after publish(): CONFIG_MEMSIZE is valid now.
+    const uint32_t mib = rd(a, kConfigMemsize);
+    if (mib && mib != 0xffffffffu && mib != a->vramMiB) {
+        a->vramMiB = mib;
+        kpi_IORegistryEntry_setPropU64(a->nub, "VRAM,totalMB", mib, 32);
+        kpi_IORegistryEntry_setPropU64(a->service, "VRAM,totalMB", mib, 32);
+    }
+#endif
     a->ready = true;
     return kIOReturnSuccess;
 }
@@ -230,22 +321,44 @@ IOReturn wait(Accel *a, uint32_t seq, uint64_t timeoutUs, uint64_t *last) {
     }
 }
 
+#if WF_HOST_CAPS & (WF_CAP_MIRROR | WF_CAP_CURSOR_FLIP)
+// Writes through the BAR wait in the HDP until this; the display engine reads VRAM behind it.
+void flush_hdp(void *ctx) {
+    auto *a = static_cast<Accel *>(ctx);
+    wr(a, kHdpFlush, 1);
+    (void)rd(a, kHdpFlush);
+}
+// The renderer's three scanout buffers (MALUM_GPU_SCANOUT=16), 8 MiB apart: below the cursor at 60 MiB.
+constexpr uint64_t kScanoutOffset = 16u << 20, kScanoutSlotBytes = 8u << 20;
+#endif
+
+// Inputs and outputs per selector (windfall_abi.h); INFO may return 9.
+constexpr uint8_t kIn[WF_SEL_COUNT] = {0, 2, 2, 8, 1, 1, 0, 4, 0, 1, 1, 0};
+constexpr uint8_t kOut[WF_SEL_COUNT] = {7, 1, 1, 0, 1, 0, 7, 0, 2, 2, 0, 4};
+constexpr uint32_t kSelMask = 0x3fu | (WF_HOST_CAPS & WF_CAP_IDS ? 1u << WF_SEL_IDS : 0) |
+                              (WF_HOST_CAPS & WF_CAP_MIRROR ? 1u << WF_SEL_MIRROR : 0) |
+                              (WF_HOST_CAPS & WF_CAP_HOST_WINDOW ? 1u << WF_SEL_HOST : 0) |
+                              (WF_HOST_CAPS & WF_CAP_HOSTALLOC ? 3u << WF_SEL_HOSTALLOC : 0) |
+                              (WF_HOST_CAPS & WF_CAP_SCANOUT ? 1u << WF_SEL_SCANOUT : 0);
+
 IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *,
                        OSObject *, void *) {
     Accel *a = owner(self);
-    static constexpr uint8_t kIn[] = {0, 2, 2, 8, 1, 1, 1, 1, 0}, kOut[] = {7, 1, 1, 0, 1, 0, 2, 0, 4};
-    if (!args || selector > 8 || args->scalarInputCount < kIn[selector] ||
+    if (!args || selector >= WF_SEL_COUNT || !(kSelMask >> selector & 1)) return kIOReturnBadArgument;
+    if (args->scalarInputCount < kIn[selector] ||
         (kOut[selector] && (!args->scalarOutput || args->scalarOutputCount < kOut[selector])))
         return kIOReturnBadArgument;
     const uint64_t *in = args->scalarInput;
     uint64_t *out = args->scalarOutput;
-    if ((selector == 3 || selector == 8) && !is_root(self)) return kIOReturnNotPrivileged;
-    if (selector == 8) { // the Pi's scanout, for a mirror that reads it over PCIe
-        display::ScanoutView v{};
-        if (!display::scanout_view(v)) return kIOReturnNotReady;
-        out[0] = platform::phys_to_bcm2712_dma(v.phys), out[1] = v.width | uint64_t(v.height) << 32, out[2] = v.pitch, out[3] = v.flip;
+    if ((selector == WF_SEL_HANDOFF || selector == WF_SEL_MIRROR || selector == WF_SEL_SCANOUT) && !is_root(self))
+        return kIOReturnNotPrivileged;
+#if WF_HOST_CAPS & WF_CAP_SCANOUT
+    if (selector == WF_SEL_SCANOUT) { // the host's scanout, for a mirror that reads it over PCIe
+        host::ScanoutView v{};
+        if (!host::scanout_view(v)) return kIOReturnNotReady;
+        out[0] = host::bus_addr(v.phys), out[1] = v.width | uint64_t(v.height) << 32, out[2] = v.pitch, out[3] = v.flip;
         if (args->scalarOutputCount >= 7) { // and the hardware cursor
-            out[4] = v.cursor ? platform::phys_to_bcm2712_dma(v.cursor) : 0;
+            out[4] = v.cursor ? host::bus_addr(v.cursor) : 0;
             out[5] = uint32_t(v.cursor_x) | uint64_t(uint32_t(v.cursor_y)) << 32;
             out[6] = v.cursor_w | uint64_t(v.cursor_h) << 16 | uint64_t(v.cursor_pitch) << 32;
             args->scalarOutputCount = 7;
@@ -254,25 +367,63 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
         }
         return kIOReturnSuccess;
     }
-    if (selector && selector != 3 && !a->ready) return kIOReturnNotReady;
+#endif
     args->scalarOutputCount = kOut[selector];
-    if (selector == 2) return wait(a, uint32_t(in[0]), in[1], out); // no lock: reads only
+#if WF_HOST_CAPS & WF_CAP_MIRROR
+    if (selector == WF_SEL_MIRROR) {
+        // The display needs no ring: pectin-amdgpu modeset programs it from user space.
+        uint64_t offset = in[0];
+        const uint64_t width = in[1], height = in[2], pitch = in[3];
+        // After GPU direct the CRTC may be on any scanout buffer; mirror() shows the first, so copy there.
+        if (offset > kScanoutOffset && offset < kScanoutOffset + 3 * kScanoutSlotBytes &&
+            (offset - kScanoutOffset) % kScanoutSlotBytes == 0)
+            offset = kScanoutOffset;
+        if (width && (offset % 8 || pitch % 8 || width > pitch / 4 || height > 4096 ||
+                      offset + pitch * height > a->vramBytes))
+            return kIOReturnBadArgument;
+        return host::mirror(width ? a->vramCpu + offset : 0, uint32_t(width), uint32_t(height), uint32_t(pitch),
+                            flush_hdp, a)
+                   ? kIOReturnSuccess
+                   : kIOReturnNoMemory;
+    }
+#endif
+#if WF_HOST_CAPS & WF_CAP_HOST_WINDOW
+    if (selector == WF_SEL_HOST) {
+        out[0] = host::bus_addr(a->hostPa);
+        out[1] = a->hostBytes;
+        return kIOReturnSuccess;
+    }
+#endif
+#if WF_HOST_CAPS & WF_CAP_IDS
+    if (selector == WF_SEL_IDS) {
+        const uint64_t ids[7] = {a->device, a->revision, a->subsystem & 0xffffu, a->subsystem >> 16, a->romBytes,
+                                 a->regsBytes, a->vramBytes};
+        for (unsigned i = 0; i < 7; ++i) out[i] = ids[i];
+        return kIOReturnSuccess;
+    }
+#endif
+    if (selector && selector != WF_SEL_HANDOFF && !a->ready) return kIOReturnNotReady;
+    if (selector == WF_SEL_WAIT) return wait(a, uint32_t(in[0]), in[1], out); // no lock: reads only
     kpi_IOLockLock(a->lock);
     IOReturn r = kIOReturnSuccess;
-    if (selector == 0) {
-        const uint64_t info[7] = {a->ready, a->vramBytes, a->vramMiB, a->fbMc,
-                                  a->clientOffset, a->clientBytes, a->ready ? fence_value(a) : 0};
-        for (unsigned i = 0; i < 7; ++i) out[i] = info[i];
-    } else if (selector == 1) {
+    if (selector == WF_SEL_INFO) {
+        const uint64_t info[9] = {a->ready, a->vramBytes, a->vramMiB, a->fbMc, a->clientOffset, a->clientBytes,
+                                  a->ready ? fence_value(a) : 0, WF_ABI_VERSION, WF_HOST_CAPS};
+        const unsigned n = args->scalarOutputCount >= 9 ? 9 : 7;
+        for (unsigned i = 0; i < n; ++i) out[i] = info[i];
+        args->scalarOutputCount = n;
+    } else if (selector == WF_SEL_SUBMIT) {
         r = submit(a, in[0], in[1], out);
-    } else if (selector == 4) {
-        r = alloc(a, self, in[0], args->scalarInputCount > 1 && (in[1] & 1), out);
-    } else if (selector == 5) {
+    } else if (selector == WF_SEL_ALLOC) {
+        r = alloc(a, self, in[0], args->scalarInputCount > 1 ? in[1] : 0, out);
+    } else if (selector == WF_SEL_FREE) {
         release(a, self, in[0], false);
-    } else if (selector == 6) {
+#if WF_HOST_CAPS & WF_CAP_HOSTALLOC
+    } else if (selector == WF_SEL_HOSTALLOC) {
         r = host_alloc(a, self, in[0], out);
-    } else if (selector == 7) {
+    } else if (selector == WF_SEL_HOSTFREE) {
         if (in[0] < kMaxHosts && a->hosts && a->hosts[in[0]].owner == self) host_free(a->hosts[in[0]]);
+#endif
     } else {
         r = handoff(a, in);
     }
@@ -328,11 +479,13 @@ void model_name(char *out, uint16_t device, uint8_t revision) {
 }
 
 bool prepare(Accel *a, bool gpu) {
+    if (!host::before_register()) return false;
+    [[maybe_unused]] host::RegisterGuard guard;
     auto *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
     if (!mod) return false;
-    const bool ok = a->svc.init("PectinPolarisAccelerator", gpu ? &kpi_gMetaClass_IOGPU : &kpi_gMetaClass_IOAccelerator,
+    const bool ok = a->svc.init(WF_SERVICE_CLASS, gpu ? &kpi_gMetaClass_IOGPU : &kpi_gMetaClass_IOAccelerator,
                                 kSvcBytes, no_factory) &&
-                    a->client.init("PectinPolarisUserClient", &kpi_gMetaClass_IOUserClient, kClientBytes, no_factory);
+                    a->client.init(WF_CLIENT_CLASS, &kpi_gMetaClass_IOUserClient, kClientBytes, no_factory);
     if (kpi_OSMetaClass_postModLoad(mod) || !ok) return false;
     auto *uc = clone_vtable(kpi_vtable_IOUserClient, kpi::kVtableSlotsIOUserClient);
     auto *sm = gpu ? clone_vtable(kpi_vtable_IOGPU, kpi::kVtableSlotsIOGPU)
@@ -356,28 +509,110 @@ bool prepare(Accel *a, bool gpu) {
     return true;
 }
 
+#if WF_HOST_CAPS & WF_CAP_CURSOR_FLIP
+// CRTC0's cursor (dce_11_2_d.h, dce_11_2_sh_mask.h, dce_11_2_enum.h: AMD, MIT).
+constexpr uint32_t kGrphEnable = 0x1a00, kCurControl = 0x1a66, kCurSurfaceAddress = 0x1a67, kCurSize = 0x1a68,
+                   kCurSurfaceAddressHigh = 0x1a69, kCurPosition = 0x1a6a, kCurHotSpot = 0x1a6b, kCurUpdate = 0x1a6e;
+constexpr uint32_t kCursorEn = 1u, kCursorPremultiplied = 2u << 8, kCursorUpdateLock = 1u << 16;
+// Between pectin-amdgpu's scanout (VRAM +16 MiB, under 38 MiB even at 4096x2304) and the clients (+64 MiB).
+constexpr uint64_t kCursorOffset = 60u << 20;
+constexpr uint32_t kCursorSide = 128u; // the largest cursor; always the whole square, so its pitch is never in doubt
+// CRTC0's surface: the address latches at the next vertical blank (GRPH_FLIP_CONTROL's H_RETRACE_EN is 0).
+constexpr uint32_t kGrphPrimarySurfaceAddress = 0x1a04, kGrphPrimarySurfaceAddressHigh = 0x1a07;
+#endif
+
 } // namespace
 
-void publish(IOService *nub, uint64_t vramCpu, uint64_t vramBytes, uint64_t regsCpu, uint32_t regsBytes,
-             uint32_t vramMiB, uint16_t device, uint8_t revision) noexcept {
+#if WF_HOST_CAPS & WF_CAP_CURSOR_FLIP
+void flip(void *ctx, uint32_t slot) noexcept {
+    auto *a = static_cast<Accel *>(ctx);
+    if (!a || !a->ready || slot > 2u || !(rd(a, kGrphEnable) & 1u)) return;
+    const uint64_t mc = a->fbMc + kScanoutOffset + slot * kScanoutSlotBytes;
+    if (rd(a, kGrphPrimarySurfaceAddress) == uint32_t(mc)) return;
+    wr(a, kGrphPrimarySurfaceAddressHigh, uint32_t(mc >> 32));
+    wr(a, kGrphPrimarySurfaceAddress, uint32_t(mc));
+}
+
+void hw_cursor(void *ctx, const uint8_t *px, uint32_t stride, uint32_t w, uint32_t h, int32_t x, int32_t y) noexcept {
+    auto *a = static_cast<Accel *>(ctx);
+    if (!a || !a->ready || !(rd(a, kGrphEnable) & 1u)) return; // nothing scanned out on CRTC0
+    wr(a, kCurUpdate, kCursorUpdateLock);                    // all of it takes effect at once
+    if (!px || !w || !h) {
+        wr(a, kCurControl, 0);
+    } else {
+        uint64_t mapped = ~0ull;
+        if (!a->cursor.valid() && !map(a, a->cursor, mapped, kCursorOffset, kCursorSide * kCursorSide * 4u)) {
+            wr(a, kCurUpdate, 0);
+            return;
+        }
+        uint64_t sum = 0xcbf29ce484222325ull ^ (uint64_t(w) << 32 | h); // FNV-1a over the glyph
+        for (uint32_t r = 0; r < h; ++r)
+            for (uint32_t c = 0; c < w; ++c)
+                sum = (sum ^ reinterpret_cast<const uint32_t *>(px + size_t(r) * stride)[c]) * 0x100000001b3ull;
+        if (sum != a->cursorSum) {
+            for (uint32_t r = 0; r < kCursorSide; ++r)
+                for (uint32_t c = 0; c < kCursorSide; ++c)
+                    a->cursor.wr32((r * kCursorSide + c) * 4u,
+                                   r < h && c < w ? reinterpret_cast<const uint32_t *>(px + size_t(r) * stride)[c] : 0u);
+            flush_hdp(a);
+            a->cursorSum = sum;
+        }
+        const uint64_t mc = a->fbMc + kCursorOffset;
+        // The position is unsigned: a cursor past the left or top edge moves its hot spot instead.
+        const uint32_t hx = x < 0 ? uint32_t(x < -127 ? 127 : -x) : 0u, hy = y < 0 ? uint32_t(y < -127 ? 127 : -y) : 0u;
+        wr(a, kCurSurfaceAddressHigh, uint32_t(mc >> 32));
+        wr(a, kCurSurfaceAddress, uint32_t(mc));
+        wr(a, kCurSize, (kCursorSide - 1u) << 16 | (kCursorSide - 1u));
+        wr(a, kCurPosition, uint32_t(x < 0 ? 0 : x) << 16 | uint32_t(y < 0 ? 0 : y));
+        wr(a, kCurHotSpot, hx << 16 | hy);
+        wr(a, kCurControl, kCursorEn | kCursorPremultiplied);
+    }
+    wr(a, kCurUpdate, 0);
+}
+#endif
+
+void publish(const Card &card) noexcept {
     auto *a = static_cast<Accel *>(kpi_IOMallocData(sizeof(Accel)));
     if (!a) return;
     mem_zero(a, sizeof(Accel));
+#if WF_HOST_IOGPU
     // Like PectinV3DAccelerator: an IOGPU when IOGPUFamily is available.
     const bool gpu = !kpi_OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily") &&
                      *reinterpret_cast<const volatile uint64_t *>(&kpi_gMetaClass_IOGPU);
+#else
+    // An IOAccelerator, never an IOGPU: the host's own IOGPU drives WindowServer (Malum).
+    const bool gpu = false;
+#endif
     a->lock = kpi_IOLockAlloc();
     a->blocks = static_cast<Block *>(kpi_IOMallocData(kMaxBlocks * sizeof(Block)));
+#if WF_HOST_CAPS & WF_CAP_HOSTALLOC
     a->hosts = static_cast<Host *>(kpi_IOMallocData(kMaxHosts * sizeof(Host)));
     if (a->hosts) mem_zero(a->hosts, kMaxHosts * sizeof(Host));
     // One 16 MiB region (the bundle's default) while RAM is still unfragmented:
-    // after a desktop login, contiguous blocks that big were gone (round 44).
+    // after a desktop login, contiguous blocks that big were gone (pectin round 44).
     if (a->hosts) (void)a->hosts[0].dma.alloc(16u << 20, 0x10000);
-    a->vramCpu = vramCpu;
-    a->vramBytes = vramBytes;
-    a->vramMiB = vramMiB;
-    if (!a->lock || !a->blocks || !a->regs.map(regsCpu, regsBytes) || !prepare(a, gpu)) {
-        klog("[pectin:pci] PectinPolarisAccelerator not published\n");
+#endif
+#if WF_HOST_CAPS & WF_CAP_IDS
+    a->regsCpu = card.regsCpu;
+    a->regsBytes = card.regsBytes;
+    a->device = card.device;
+    a->revision = card.revision;
+    a->subsystem = card.subsystem;
+    a->rom = card.rom;
+    a->romBytes = card.romBytes;
+#endif
+#if WF_HOST_CAPS & WF_CAP_HOST_WINDOW
+    a->hostPa = card.hostPa;
+    a->hostBytes = card.hostBytes;
+#endif
+#if WF_HOST_LATE_POST
+    a->nub = card.nub;
+#endif
+    a->vramCpu = card.vramCpu;
+    a->vramBytes = card.vramBytes;
+    a->vramMiB = card.vramMiB;
+    if (!a->lock || !a->blocks || !a->regs.map(card.regsCpu, card.regsBytes) || !prepare(a, gpu)) {
+        klog(WF_HOST_LOG "PectinPolarisAccelerator not published\n");
         return;
     }
     auto *svc = static_cast<IOService *>(kpi_IOMallocData(kSvcBytes));
@@ -387,33 +622,38 @@ void publish(IOService *nub, uint64_t vramCpu, uint64_t vramBytes, uint64_t regs
     install_vptr(svc, a->svcMethods);
     kpi_OSMetaClass_instanceConstructed(a->svc.as_meta());
     if (!kpi_IOService_init(svc, nullptr)) return;
-    kpi_IORegistryEntry_setName(svc, "PectinPolarisAccelerator", nullptr);
-    kpi_IORegistryEntry_setPropStr(svc, "IOClass", "PectinPolarisAccelerator");
-    kpi_IORegistryEntry_setPropStr(svc, "IOUserClientClass", "PectinPolarisUserClient");
+    kpi_IORegistryEntry_setName(svc, WF_SERVICE_CLASS, nullptr);
+    kpi_IORegistryEntry_setPropStr(svc, "IOClass", WF_SERVICE_CLASS);
+    kpi_IORegistryEntry_setPropStr(svc, "IOUserClientClass", WF_CLIENT_CLASS);
     kpi_IORegistryEntry_setPropStr(svc, "IOMatchCategory", "IOAccelerator");
     // Metal loads /Library/GPUBundles/PectinPolaris.bundle for this service.
     // The device it makes is headless and removable, so it is never the
     // system default, and it is nil until pectin-amdgpu gfx-init has run.
     kpi_IORegistryEntry_setPropStr(svc, "MetalPluginName", "PectinPolaris");
     kpi_IORegistryEntry_setPropStr(svc, "MetalPluginClassName", "PectinPolarisDevice");
+#if WF_HOST_LATE_POST
+    a->service = svc;
+#endif
     // System Information: the PCI list shows the nub's model; VRAM,totalMB is
     // what it reads for a discrete GPU's memory.
     char model[40];
-    model_name(model, device, revision);
+    model_name(model, card.device, card.revision);
     kpi_IORegistryEntry_setPropStr(svc, "model", model);
     unsigned length = 0;
     while (model[length++]) {}
     auto *value = reinterpret_cast<OSObject *>(kpi_OSData_withBytes(model, length));
     if (value) {
-        kpi_IORegistryEntry_setPropObj(nub, "model", value);
+        kpi_IORegistryEntry_setPropObj(card.nub, "model", value);
         kpi_OSObject_release(value);
     }
-    kpi_IORegistryEntry_setPropU64(nub, "VRAM,totalMB", vramMiB, 32);
-    kpi_IORegistryEntry_setPropU64(svc, "VRAM,totalMB", vramMiB, 32);
-    if (!kpi_IOService_attach(svc, nub)) return;
-    (void)kpi_IOService_start(svc, nub);
+    if (card.vramMiB) {
+        kpi_IORegistryEntry_setPropU64(card.nub, "VRAM,totalMB", card.vramMiB, 32);
+        kpi_IORegistryEntry_setPropU64(svc, "VRAM,totalMB", card.vramMiB, 32);
+    }
+    if (!kpi_IOService_attach(svc, card.nub)) return;
+    (void)kpi_IOService_start(svc, card.nub);
     kpi_IOService_registerService(svc, 0);
-    klog("[pectin:pci] PectinPolarisAccelerator published (%s)\n", gpu ? "IOGPU" : "IOAccelerator");
+    klog(WF_HOST_LOG "PectinPolarisAccelerator published (%s)\n", gpu ? "IOGPU" : "IOAccelerator");
 }
 
-} // namespace pectin::pci::polaris
+} // namespace windfall

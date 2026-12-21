@@ -1,6 +1,6 @@
 #include "pcie1_devices.hpp"
 #include "atom_bios.hpp"
-#include "polaris_accel.hpp"
+#include "windfall_accel.hpp"
 #include "pcie.hpp"
 #include "pcie_bars.hpp"
 #include "platform.hpp"
@@ -467,9 +467,9 @@ void probe_display(State *state, MmioRegion &rc, const Function &f, IOService *d
             if (bar.function == f.fn && bar.address && bar.prefetch && (!vram || bar.size > vram->size)) vram = &bar;
         }
         if (accel && vram && posted && posted != 0xffffffffu)
-            polaris::publish(dev, kWinCpu + (vram->address - kWinPci), vram->size,
-                             kWinCpu + (bar5->address - kWinPci), regs.size, posted, uint16_t(f.id >> 16),
-                             uint8_t(f.classRevision));
+            windfall::publish({dev, kWinCpu + (vram->address - kWinPci), vram->size, kWinCpu + (bar5->address - kWinPci),
+                               regs.size, posted, uint16_t(f.id >> 16), uint8_t(f.classRevision), f.subsystem,
+                               nullptr, 0, 0, 0});
     }
     if (rom) kpi_IOFreeData(rom, length);
 }
