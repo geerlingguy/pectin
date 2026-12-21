@@ -2431,6 +2431,27 @@ bool register_display() noexcept {
                 g_primary.kms_active = false;
             }
         }
+        /* No monitor and no firmware framebuffer: the desktop would be the bootloader's small
+         * console. Give it a 1920x1080 one in DRAM instead, which a mirror (the AMD card) can show. */
+        constexpr uint32_t kHeadlessW = 1920u, kHeadlessH = 1080u, kHeadlessStride = kHeadlessW * 4u;
+        if (!g_primary.has_edid && !g_primary.fb_is_firmware && g_kms_fb0.valid() &&
+            g_kms_fb0.size_bytes >= kHeadlessStride * kHeadlessH &&
+            (g_primary.fb.width < kHeadlessW || g_primary.fb.height < kHeadlessH)) {
+            klog("[pectin:display] headless: %ux%u console replaced by a %ux%u DRAM framebuffer at pa=0x%llx\n",
+                 g_primary.fb.width, g_primary.fb.height, kHeadlessW, kHeadlessH,
+                 static_cast<unsigned long long>(g_kms_fb0.phys));
+            if (g_primary.fb_md) kpi_OSObject_release(reinterpret_cast<const OSObject *>(g_primary.fb_md));
+            g_primary.fb = {g_kms_fb0.phys, kHeadlessW, kHeadlessH, kHeadlessStride,
+                            static_cast<uint32_t>(g_kms_fb0.size_bytes)};
+            g_primary.fb_md = reinterpret_cast<IOMemoryDescriptor *>(g_kms_fb0.desc);
+            kpi_OSObject_retain(reinterpret_cast<const OSObject *>(g_primary.fb_md));
+            g_primary.fb_frame_bytes = kHeadlessStride * kHeadlessH;
+            g_primary.fb_double_buffered = false;
+            g_primary.fb_back_idx = 0u;
+            g_primary.fb_dram = true;
+            g_primary.kms_active = false;
+            mem_zero(reinterpret_cast<void *>(g_kms_fb0.uncached_va), g_primary.fb_frame_bytes);
+        }
     }
 
     /* Native BCM2712 HDMI KMS boot modeset (primary HDMI, and secondary HDMI when dual-display):
@@ -3429,7 +3450,8 @@ bool hp_connect(ConnectKind kind, uint32_t port, hotplug::EdidId &out_id) noexce
              g_primary.fb.width, g_primary.fb.height);
         realloc = true;
     }
-    if (kind == ConnectKind::kSwap && __atomic_load_n(&g_primary.digital_out_state, __ATOMIC_ACQUIRE) != 0u) {
+    if ((kind == ConnectKind::kSwap || (kind == ConnectKind::kFresh && g_hp_mirror_held)) &&
+        __atomic_load_n(&g_primary.digital_out_state, __ATOMIC_ACQUIRE) != 0u) {
         /* another monitor replaced this one between two polls: macOS first sees the old one go,
          * as with a real unplug, and stops presenting before the framebuffer may change */
         klog("[pectin:hotplug] monitor replaced: reporting the old one removed first\n");
@@ -3567,6 +3589,15 @@ void poll_dual_connector(DisplayState &d, hotplug::Monitor &monitor, uint32_t in
         klog("[pectin:hotplug] HDMI%u monitor removed, but a mirror shows the desktop: staying connected\n", d.port);
         g_hp_mirror_held = true;
         return;
+    }
+    if (event == hotplug::Event::kConnect && !d.secondary &&
+        __atomic_load_n(&d.digital_out_state, __ATOMIC_ACQUIRE) != 0u) {
+        /* the mirror held a monitorless display: macOS sees it go first, as with a real unplug, so
+         * it resets the desktop and pointer bounds for the monitor's mode */
+        klog("[pectin:hotplug] monitor on HDMI%u replaces the mirror-held display: reporting it removed first\n", d.port);
+        g_hp_mirror_held = false;
+        hp_set_connection(0u);
+        kpi_IOSleep(1000u);
     }
     if (event == hotplug::Event::kDisconnect || event == hotplug::Event::kChanged) {
         __atomic_store_n(&d.digital_out_state, 0u, __ATOMIC_RELEASE);
@@ -3709,8 +3740,6 @@ void hp_thread(void *) noexcept {
                     klog("[pectin:hotplug] mirror stopped and no monitor: display disconnected\n");
                     g_hp_mirror_held = false;
                     hp_set_connection(0u);
-                } else if (!absent) {
-                    g_hp_mirror_held = false;
                 }
             }
             poll_dual_connector(g_primary, per_port[g_primary.port], interval);
