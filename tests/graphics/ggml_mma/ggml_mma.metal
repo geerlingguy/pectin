@@ -31,10 +31,8 @@ typedef struct {
 } ggml_metal_kargs_mul_mv_ext;
 
 #if MMA_EMULATE
-template<typename T> struct emu_8x8 {
-    T e[2];
-    thread T * thread_elements() { return e; }
-};
+template<typename T> struct emu_8x8 { T e[2]; };
+#define thread_elements() e
 template<typename T, int N> inline emu_8x8<T> emu_filled(T v) { emu_8x8<T> m; m.e[0] = v; m.e[1] = v; return m; }
 
 // lane l holds row ((l/4) & 4) + ((l/2) % 4), columns c and c + 1 with c = ((l/4) & 2)*2 + (l % 2)*2
@@ -60,10 +58,12 @@ inline void emu_mac(thread emu_8x8<float> & d, emu_8x8<half> a, emu_8x8<float> b
 #define make_filled_simdgroup_matrix emu_filled
 #define simdgroup_multiply_accumulate(d, a, b, c) emu_mac(d, a, b, c, emu_tg, tiisg)
 #define MMA_LANE_ARGS threadgroup float * emu_tg [[threadgroup(1)]], ushort tiitg [[thread_index_in_threadgroup]]
+#define MMA_SUFFIX "_emulated"
 #define MMA_LANE_VARS const ushort tiisg = tiitg % 32, sgitg = tiitg/32;
 #else
 #define MMA_LANE_ARGS ushort tiisg [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]]
 #define MMA_LANE_VARS
+#define MMA_SUFFIX ""
 #endif
 
 // ---------------------------------------------------------------- ggml from here
@@ -369,6 +369,6 @@ kernel void kernel_mul_mv_mma_blk(
 
 typedef decltype(kernel_mul_mv_mma_blk<4, 1, mul_mv_mma_q4_0>) mul_mv_mma_t;
 
-template [[host_name("kernel_mul_mv_mma_q4_0_f32_nt1_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_blk<1, 1, mul_mv_mma_q4_0>;
-template [[host_name("kernel_mul_mv_mma_q4_0_f32_nt4_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_blk<4, 2, mul_mv_mma_q4_0>;
-template [[host_name("kernel_mul_mv_mma_q8_0_f32_nt4_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_blk<4, 1, mul_mv_mma_q8_0>;
+template [[host_name("kernel_mul_mv_mma_q4_0_f32_nt1_rt1" MMA_SUFFIX)]] kernel mul_mv_mma_t kernel_mul_mv_mma_blk<1, 1, mul_mv_mma_q4_0>;
+template [[host_name("kernel_mul_mv_mma_q4_0_f32_nt4_rt2" MMA_SUFFIX)]] kernel mul_mv_mma_t kernel_mul_mv_mma_blk<4, 2, mul_mv_mma_q4_0>;
+template [[host_name("kernel_mul_mv_mma_q8_0_f32_nt4_rt1" MMA_SUFFIX)]] kernel mul_mv_mma_t kernel_mul_mv_mma_blk<4, 1, mul_mv_mma_q8_0>;

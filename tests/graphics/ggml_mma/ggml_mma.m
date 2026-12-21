@@ -60,7 +60,7 @@ int main(int argc, char **argv) { @autoreleasepool {
             for (int i = 0; i < 4; i++) [fc setConstantValue:&one16 type:MTLDataTypeShort atIndex:2300 + i]; /* nsg, ne12, r2, r3 */
             [fc setConstantValue:&ne00 type:MTLDataTypeInt atIndex:2304]; [fc setConstantValue:&no type:MTLDataTypeBool atIndex:2305];
             e = nil;
-            id<MTLFunction> f = [lib newFunctionWithName:@(tests[t].name) constantValues:fc error:&e];
+            id<MTLFunction> f = [lib newFunctionWithName:[@(tests[t].name) stringByAppendingString:emulate ? @"_emulated" : @""] constantValues:fc error:&e];
             id<MTLComputePipelineState> p = f ? [dev newComputePipelineStateWithFunction:f error:&e] : nil;
             if (!p) { printf("%s %s: no pipeline: %s\n", mode, tests[t].name, e.localizedDescription.UTF8String); bad = 1; continue; }
             if (!emulate && p.threadExecutionWidth != 32) { printf("%s %s: builds, not run (SIMD width %lu, needs 32)\n", mode, tests[t].name, (unsigned long)p.threadExecutionWidth); continue; }
