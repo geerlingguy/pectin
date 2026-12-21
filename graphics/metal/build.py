@@ -9,6 +9,7 @@ from notices import RESOURCE, runtime_notices
 
 PROJECT = Path(__file__).resolve().parents[2]
 SRC_M = Path(__file__).with_name("device.m")
+WINDFALL_M = PROJECT / "windfall/renderer/metal/MalumAltraMetal.m"
 GRAPHICS = PROJECT / "graphics"
 OUT = PROJECT / "build/graphics/out"
 NAME = "PectinMetal"
@@ -80,6 +81,8 @@ exports:
       - _objc_getClass
       - _class_getInstanceMethod
       - _method_getImplementation
+      - _method_setImplementation
+      - _sel_registerName
       - _objc_alloc
       - _objc_alloc_init
       - _objc_retain
@@ -139,6 +142,8 @@ install-name: '/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurfa
 exports:
   - targets: [ arm64-macos, arm64e-macos ]
     symbols:
+      - _IOSurfaceCreate
+      - _IOSurfaceSetValue
       - _IOSurfaceGetID
       - _IOSurfaceGetSeed
       - _IOSurfaceCopyValue
@@ -171,6 +176,25 @@ exports:
 ...
 """,
 }
+
+
+def desktop_renderer(res_inc: str) -> list[str]:
+    """Windfall's WindowServer device (the AMD card draws the desktop); used only while it is switched on."""
+    source = WINDFALL_M
+    if not source.is_file():
+        print("[METAL] no windfall submodule: building without the AMD desktop renderer")
+        return []
+    obj = WORK / "windfall_desktop.arm64.o"
+    subprocess.run([
+        CLANG, "-target", "arm64-apple-macos" + MACOS_MIN, "-mcpu=cortex-a76", "-x", "objective-c",
+        "-nostdinc", "-I", str(INC), "-I", str(source.parent), "-isystem", res_inc,
+        "-O2", "-fno-stack-protector", "-fno-builtin", "-fvisibility=hidden", "-w",
+        "-DTARGET_ALTRA=1", "-DWINDFALL_HOST_PECTIN=1",
+        "-fobjc-runtime=macosx-" + MACOS_MIN, "-fno-objc-arc",
+        "-fno-objc-msgsend-selector-stubs", "-fno-objc-msgsend-class-selector-stubs",
+        "-c", str(source), "-o", str(obj),
+    ], check=True)
+    return [str(obj)]
 
 
 def bundle_cdhash(arch: str) -> str:
@@ -236,6 +260,7 @@ size_t strlen(const char *s);
         "-I", str(OUT.parent / "mesa/src"),
         "-O2", "-fno-stack-protector", "-fno-builtin",
         "-DPECTIN_GRAPHICS_DIAGNOSTICS=" + os.environ.get("PECTIN_GRAPHICS_DIAGNOSTICS", "0"),
+        f"-DPECTIN_WINDFALL_DESKTOP={int(WINDFALL_M.is_file())}",
         "-fobjc-runtime=macosx-" + MACOS_MIN, "-fno-objc-arc", "-fobjc-weak",
         # LLVM 22+ emits objc_msgSend$sel / objc_msgSendClass$sel$cls stubs; lld can't
         # synthesize the class variant. Disable both to get plain objc_msgSend calls.
@@ -243,6 +268,7 @@ size_t strlen(const char *s);
         "-I", str(GRAPHICS / "compositor"), "-I", str(GRAPHICS / "compiler"),
         "-c", str(SRC_M), "-o", str(obj),
     ], check=True)
+    windfall_objs = desktop_renderer(res_inc)
     # Compile the same surface and buffer planner as the kernel driver.
     hevc_objs = []
     for c in [PROJECT / "drivers/video/hevc_layout.c",
@@ -278,7 +304,7 @@ size_t strlen(const char *s);
     subprocess.run([
         LD64_LLD, "-arch", "arm64", "-platform_version", "macos", MACOS_MIN, MACOS_MIN,
         "-fixup_chains", "-bundle", "-adhoc_codesign",
-        str(obj), *hevc_objs,
+        str(obj), *windfall_objs, *hevc_objs,
         *link_libs, "-framework", "CoreFoundation",
         "-o", str(arm64_bin),
     ], check=True)
