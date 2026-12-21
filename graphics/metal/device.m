@@ -12680,7 +12680,7 @@ static void rv_ws_air_census(const RvWsAir *w, PectinV3DTexture *dst, uint32_t v
  * --air-replay): while /private/tmp/pectin_ws_aircap holds "COUNT [STRIDE]", the next COUNT AIR draws
  * (every STRIDE-th) into RGBA16F / BGRA8 / RGBA8 targets are written to /private/tmp/air_cap, each drawn
  * in a pass of its own with the V3D idle before and after. Remove the flag file to capture again. */
-#include "../polaris/air_capture.h"
+#include "../../windfall/compositor/air_capture.h"
 extern int mkdir(const char *path, unsigned short mode);
 extern int unlink(const char *path);
 /* WindowServer can't remove the flag file (another user's file in sticky /private/tmp): after a capture the

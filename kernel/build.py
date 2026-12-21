@@ -23,7 +23,7 @@ OUTPUT = Path(os.environ["PECTIN_OUTPUT"]).resolve()
 BOOT = OUTPUT / "BOOT"
 WORK = OUTPUT / "work"
 BUNDLE = OUTPUT / "Library/GPUBundles/PectinMetal.bundle"
-# The RX 460 Metal device (graphics/polaris/build.sh), trusted when it was built.
+# The RX 460 Metal device (graphics/polaris/build.sh, from windfall/metal), trusted when it was built.
 POLARIS = ROOT / "build/polaris-metal/PectinPolaris.bundle/Contents/MacOS/PectinPolaris"
 CACHES = ("022-22150-178.dmg.aea", "141-12228-174.dmg.aea",
           "141-12293-176.dmg.aea", "141-12233-179.dmg")

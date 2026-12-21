@@ -305,8 +305,8 @@ def main() -> None:
     root = here.parents[1]
     source_dirs = [here.parent / "runtime", root / "platform/bcm2712",
                    *sorted(d for d in (root / "drivers").rglob("*") if d.is_dir()),
-                   # Windfall, the AMD GPU driver shared with macos-on-ampere: kernel module and its ABI header
-                   root / "windfall/kernel", root / "windfall/include"]
+                   # Windfall (submodule), the AMD GPU driver shared with Malum: kernel module, ABI, Pectin's glue
+                   root / "windfall/kernel", root / "windfall/include", root / "windfall/hosts/pectin"]
     units = {}
     for directory in source_dirs:
         for unit in directory.iterdir():

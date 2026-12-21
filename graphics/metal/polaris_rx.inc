@@ -809,7 +809,7 @@ static void rx_note(const struct mfws_rx_draw *r) {
  * draws stay on the V3D. Vertex data, constants and the index list are copied with the draw; textures are read
  * from their VRAM copy when it is whole and current, else in place by V3D address; the destination is drawn in
  * its VRAM copy (rx_dest, as for mfws draws) when that already holds the box, else in place (rx_air_dst_copy). */
-#include "../polaris/air_polaris.h"
+#include "../../windfall/compositor/air_polaris.h"
 
 enum { RX_AIR_VARIANTS = 24 };
 typedef struct {
