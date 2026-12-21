@@ -103,7 +103,8 @@ def main():
     run("interfaces/build.py", "--kc-ref", translated, "--kc-in", shim,
         "--kc-out", drivers, "--build-dir", WORK / "objects")
     patch.finish(drivers, WORK / "vma2_arm64_e.img", linked)
-    records = [] if os.environ.get("PECTIN_SETUP") == "1" else profile["records"]
+    # Only a private profile lists extra signatures; the one setup installs has none.
+    records = [] if os.environ.get("PECTIN_SETUP") == "1" else profile.get("records", [])
     caches = [APPLE / (name + ".trustcache") for name in CACHES]
     common = ["--extra-args", profile["arguments"], "--sip-config", profile["configuration"],
               "--mem-gb", "3", "--product-name", "Raspberry Pi 5", "--soc-name", "Broadcom BCM2712",
