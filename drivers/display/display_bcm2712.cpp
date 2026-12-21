@@ -145,6 +145,14 @@ task_t g_dual_task = nullptr;
 bool g_dual_published = false;
 bool g_secondary_prepared = false;
 
+/* Last time an external mirror (the AMD card's desktop copy) asked for the scanout. */
+uint64_t g_mirror_seen_us = 0u;
+
+bool mirror_active() noexcept {
+    const uint64_t seen = __atomic_load_n(&g_mirror_seen_us, __ATOMIC_ACQUIRE);
+    return seen != 0u && now_usec() - seen < 5000000ULL;   /* the mirror polls at least once a second */
+}
+
 bool dual_displays_published() noexcept {
     return __atomic_load_n(&g_dual_published, __ATOMIC_ACQUIRE);
 }
@@ -2227,9 +2235,13 @@ bool register_display() noexcept {
         (kr == kIOReturnSuccess && vid.v_baseAddr != 0ul && vid.v_baseAddr < 0x40000000ul &&
          vid.v_width >= 640ul && vid.v_height >= 480ul && vid.v_depth == 32ul &&
          vid.v_rowBytes >= vid.v_width * 4ul);
+    /* With no monitor the stage-1 console is a small placeholder: try a desktop-sized one first,
+     * which a mirror (the AMD card) can show. */
+    const bool headless_small = !g_primary.has_edid && !has_boot_res && stage1_valid &&
+                                (vid.v_width < req_w || vid.v_height < req_h);
     const bool stage1_matches =
-        stage1_valid && ((vid.v_width == req_w && vid.v_height == req_h) ||
-                         g_display_count >= 2u || hdmi_kms::is_supported());
+        stage1_valid && !headless_small &&
+        ((vid.v_width == req_w && vid.v_height == req_h) || g_display_count >= 2u || hdmi_kms::is_supported());
 
     mbox::FramebufferInfo fbi{};
     if (stage1_matches) {
@@ -2791,14 +2803,6 @@ ScanoutResult scanout_flip(uintptr_t owner, uint32_t index, uint32_t *out_frame)
 
 void scanout_release(uintptr_t owner) noexcept {
     scanout_release_for_display(g_primary, owner);
-}
-
-/* Last time an external mirror (the AMD card's desktop copy) asked for the scanout. */
-static uint64_t g_mirror_seen_us = 0u;
-
-static bool mirror_active() noexcept {
-    const uint64_t seen = __atomic_load_n(&g_mirror_seen_us, __ATOMIC_ACQUIRE);
-    return seen != 0u && now_usec() - seen < 5000000ULL;   /* the mirror polls at least once a second */
 }
 
 bool scanout_view(ScanoutView &out) noexcept {
@@ -3558,6 +3562,12 @@ void poll_dual_connector(DisplayState &d, hotplug::Monitor &monitor, uint32_t in
     const auto event = monitor.on_probe(present, id, interval);
     if (event == hotplug::Event::kNone) return;
     auto *service = static_cast<IOService *>(d.mfb_instance);
+    if (event == hotplug::Event::kDisconnect && !d.secondary && mirror_active()) {
+        /* the AMD card still shows the desktop: macOS must keep drawing */
+        klog("[pectin:hotplug] HDMI%u monitor removed, but a mirror shows the desktop: staying connected\n", d.port);
+        g_hp_mirror_held = true;
+        return;
+    }
     if (event == hotplug::Event::kDisconnect || event == hotplug::Event::kChanged) {
         __atomic_store_n(&d.digital_out_state, 0u, __ATOMIC_RELEASE);
         kpi_IORegistryEntry_setPropBool(service, "PectinDisplayConnected", false);
@@ -3685,6 +3695,23 @@ void hp_thread(void *) noexcept {
                     sec_conn, g_secondary.has_edid,
                     g_secondary.has_edid ? hotplug::edid_id_from(g_secondary.edid_raw, g_secondary.port) : hotplug::EdidId{});
                 dual_started = true;
+            }
+            {
+                const bool pri_conn = __atomic_load_n(&g_primary.digital_out_state, __ATOMIC_ACQUIRE) != 0u;
+                const bool mirror = mirror_active();
+                const bool absent = per_port[g_primary.port].state == hotplug::State::kAbsent;
+                if (absent && !pri_conn && mirror) {
+                    klog("[pectin:hotplug] no monitor on HDMI%u, but a mirror shows the desktop: display connected\n",
+                         g_primary.port);
+                    g_hp_mirror_held = true;
+                    hp_set_connection(1u);
+                } else if (absent && pri_conn && g_hp_mirror_held && !mirror) {
+                    klog("[pectin:hotplug] mirror stopped and no monitor: display disconnected\n");
+                    g_hp_mirror_held = false;
+                    hp_set_connection(0u);
+                } else if (!absent) {
+                    g_hp_mirror_held = false;
+                }
             }
             poll_dual_connector(g_primary, per_port[g_primary.port], interval);
             poll_dual_connector(g_secondary, per_port[g_secondary.port], interval);
