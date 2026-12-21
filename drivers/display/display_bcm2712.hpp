@@ -99,6 +99,7 @@ struct ScanoutView {
     uint64_t cursor;          /* the hardware cursor's image (0: none), BGRA rows of cursor_pitch bytes */
     int32_t cursor_x, cursor_y; /* its top left on the output, may be negative */
     uint32_t cursor_w, cursor_h, cursor_pitch;
+    uint64_t swap;            /* the primary display's newest desktop swap: surface ID | swap count << 32 */
 };
 bool scanout_view(ScanoutView &out) noexcept;
 

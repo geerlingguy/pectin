@@ -1353,6 +1353,8 @@ static void submit_cursor(MfbUcState &client, const cursor::Update &update) noex
     if (surface) kpi_OSObject_release(reinterpret_cast<const OSObject *>(surface));
 }
 
+static uint64_t g_desktop_swap; // ScanoutView::swap: tells a mirror which surface WindowServer has finished
+
 IOReturn handle_swap_submit(MfbUcState *st, const uint32_t *in, uint32_t in_size) noexcept {
     auto &d = *st->display;
     if (!in || in_size < 0x108u) return kIOReturnBadArgument;
@@ -1381,6 +1383,10 @@ IOReturn handle_swap_submit(MfbUcState *st, const uint32_t *in, uint32_t in_size
                 const IOReturn ret = present_display_swap(st, sids[0]);
                 if (ret != kIOReturnSuccess) return ret;
             }
+        }
+        if ((updates & ~disabled & 1u) && sids[0] && !d.secondary) {
+            const uint64_t count = (__atomic_load_n(&g_desktop_swap, __ATOMIC_RELAXED) >> 32) + 1u;
+            __atomic_store_n(&g_desktop_swap, count << 32 | sids[0], __ATOMIC_RELEASE);
         }
         if (updates & cursor::mask) submit_cursor(*st, cursor::Update::read(in));
         for (uint32_t i = 0; i < 4u; ++i) {
@@ -2867,6 +2873,7 @@ bool scanout_view(ScanoutView &out) noexcept {
     out.cursor_x = c.x, out.cursor_y = c.y;
     out.cursor_w = uint32_t(c.width), out.cursor_h = uint32_t(c.height);
     out.cursor_pitch = cursor::row_bytes(uint32_t(c.width));
+    out.swap = __atomic_load_n(&g_desktop_swap, __ATOMIC_ACQUIRE);
     if (d.fb_lock) kpi_IOLockUnlock(d.fb_lock);
     return true;
 }
