@@ -3873,4 +3873,26 @@ void start_hotplug_monitor(uint32_t mode_arg, bool edid_from_ddc, uint32_t ddc_p
     }
 }
 
+ScanoutResult scanout_mirror_target(uintptr_t owner, ScanoutView &out) noexcept {
+    DisplayState &d = g_primary;
+    if (__atomic_load_n(&g_hp_mirror_held, __ATOMIC_ACQUIRE) || !__atomic_load_n(&d.digital_out_state, __ATOMIC_ACQUIRE))
+        return ScanoutResult::kUnavailable;
+    /* not scanout_setup() without an output: it would give up on two buffers for good */
+    if (dual_swaps_active() || !d.hvs_cursor_ready || !scanout_setup(d)) return ScanoutResult::kBusy;
+    ScanoutResult r = ScanoutResult::kBusy;
+    kpi_IOLockLock(d.fb_lock);
+    if (d.hvs_cursor_ready && !d.scan_broken && d.scan1.valid() && (!d.scan_owner || d.scan_owner == owner)) {
+        d.scan_owner = owner;
+        r = ScanoutResult::kBadState;
+        if (scanout_latched_locked(d)) {
+            out.flip = d.scan_front ^ 1u;
+            out.phys = scan_phys(d, out.flip);
+            out.width = d.fb.width, out.height = d.fb.height, out.pitch = d.fb.stride;
+            r = ScanoutResult::kOk;
+        }
+    }
+    kpi_IOLockUnlock(d.fb_lock);
+    return r;
+}
+
 }  // namespace pectin::display

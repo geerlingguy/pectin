@@ -102,5 +102,9 @@ struct ScanoutView {
     uint64_t swap;            /* the primary display's newest desktop swap: surface ID | swap count << 32 */
 };
 bool scanout_view(ScanoutView &out) noexcept;
+/* A mirror that writes its picture back to this display: the hidden buffer (`out.phys`, its index in `out.flip`),
+ * shown with scanout_flip(), given up with scanout_release(). Never waits. kUnavailable: no monitor to draw for;
+ * kBadState: the last flip is still armed, ask again; kBusy: no second buffer for this caller. */
+ScanoutResult scanout_mirror_target(uintptr_t owner, ScanoutView &out) noexcept;
 
 }  // namespace pectin::display
