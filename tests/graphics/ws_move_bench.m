@@ -16,7 +16,8 @@
 // Writes one result line to /tmp/ws_move_bench.txt: moves done, moves/s, and
 // the gaps between consecutive moves (median, 95th/99th percentile, worst):
 // a move waits for WindowServer, so long gaps are the hitches a person sees
-// while dragging. The CPU time WindowServer used is measured outside (top, sample).
+// while dragging. Then one line per gap over 50 ms, with when it ended.
+// The CPU time WindowServer used is measured outside (top, sample).
 #import <Cocoa/Cocoa.h>
 
 @interface BenchView : NSView
@@ -42,6 +43,7 @@
 @property long steps;
 @property double last;
 @property NSMutableData *gaps; // double ms between moves
+@property NSMutableData *longGaps; // double[3] per gap over 50 ms: s into the run, wall clock, ms
 @end
 static int cmp_double(const void *a, const void *b) {
     const double x = *(const double *)a, y = *(const double *)b;
@@ -82,6 +84,7 @@ static int cmp_double(const void *a, const void *b) {
     self.start = CACurrentMediaTime();
     self.last = 0;
     self.gaps = [NSMutableData data];
+    self.longGaps = [NSMutableData data];
     self.timer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 240 target:self selector:@selector(step)
                                                 userInfo:nil repeats:YES];
 }
@@ -104,6 +107,16 @@ static int cmp_double(const void *a, const void *b) {
                        "gap ms p50 %.1f p95 %.1f p99 %.1f max %.1f, %ld gaps > 50 ms\n", t,
                     self.window.frame.size.width, self.window.frame.size.height, self.steps, self.steps / t,
                     p50, p95, p99, worst, over50);
+            // When each long gap ended: seconds into the run and the wall clock, to match against logs.
+            const size_t nl = self.longGaps.length / sizeof(double[3]);
+            const double(*l)[3] = (const double(*)[3])self.longGaps.bytes;
+            for (size_t i = 0; i < nl; ++i) {
+                const time_t sec = (time_t)l[i][1];
+                struct tm tm;
+                localtime_r(&sec, &tm);
+                fprintf(f, "gap %.1f ms ending at %.2f s (%02d:%02d:%06.3f)\n", l[i][2], l[i][0], tm.tm_hour,
+                        tm.tm_min, tm.tm_sec + (l[i][1] - (double)sec));
+            }
             fclose(f);
         }
         [NSApp terminate:nil];
@@ -117,6 +130,10 @@ static int cmp_double(const void *a, const void *b) {
     if (self.last > 0) {
         const double ms = (now - self.last) * 1000.0;
         [self.gaps appendBytes:&ms length:sizeof(ms)];
+        if (ms > 50.0) {
+            const double rec[3] = {now - self.start, NSDate.date.timeIntervalSince1970, ms};
+            [self.longGaps appendBytes:rec length:sizeof(rec)];
+        }
     }
     self.last = now;
     self.steps++;
