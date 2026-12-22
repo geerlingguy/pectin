@@ -31,15 +31,37 @@ extern "C" const volatile addon_slot pectin_addon_slot;
 namespace pectin {
 namespace {
 
+// The display's own type has the add-on interface's layout.
+static_assert(sizeof(addon_scanout) == sizeof(display::ScanoutView) &&
+              __builtin_offsetof(addon_scanout, cursor) == __builtin_offsetof(display::ScanoutView, cursor) &&
+              __builtin_offsetof(addon_scanout, swap) == __builtin_offsetof(display::ScanoutView, swap));
+
+int addon_scanout_view(addon_scanout *out) {
+    return display::scanout_view(*reinterpret_cast<display::ScanoutView *>(out));
+}
+
+int32_t addon_scanout_target(uintptr_t owner, addon_scanout *out) {
+    switch (display::scanout_mirror_target(owner, *reinterpret_cast<display::ScanoutView *>(out))) {
+        case display::ScanoutResult::kOk: return kIOReturnSuccess;
+        case display::ScanoutResult::kUnavailable: return kIOReturnNotReady;
+        case display::ScanoutResult::kBadState: return kIOReturnBusy;
+        default: return kIOReturnError;
+    }
+}
+
+int addon_scanout_flip(uintptr_t owner, uint32_t index) {
+    return display::scanout_flip(owner, index, nullptr) == display::ScanoutResult::kOk;
+}
+
 const addon_host kAddonHost = {
     .bytes = sizeof(addon_host),
     .reserved = 0,
     .name = "pectin",
     .kext_lock = reinterpret_cast<void *const *>(&kpi_OSKext_sKextLock),
-    .scanout_view = nullptr,
-    .scanout_target = nullptr,
-    .scanout_flip = nullptr,
-    .scanout_release = nullptr,
+    .scanout_view = addon_scanout_view,
+    .scanout_target = addon_scanout_target,
+    .scanout_flip = addon_scanout_flip,
+    .scanout_release = display::scanout_release,
 };
 
 void start_addon() {

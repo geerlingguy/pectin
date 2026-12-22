@@ -1,4 +1,0 @@
-[submodule "windfall"]
-	path = windfall
-	url = https://github.com/geerlingguy/windfall.git
-	branch = master
