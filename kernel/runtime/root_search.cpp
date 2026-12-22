@@ -31,15 +31,30 @@ extern "C" const volatile addon_slot pectin_addon_slot;
 namespace pectin {
 namespace {
 
+int addon_view(addon_scanout *out) { return display::addon_view(*out); }
+
+int32_t addon_target(uintptr_t owner, addon_scanout *out) {
+    switch (display::addon_target(owner, *out)) {
+        case display::ScanoutResult::kOk: return kIOReturnSuccess;
+        case display::ScanoutResult::kUnavailable: return kIOReturnNotReady;
+        case display::ScanoutResult::kBadState: return kIOReturnBusy;
+        default: return kIOReturnError;
+    }
+}
+
+int addon_flip(uintptr_t owner, uint32_t index) {
+    return display::scanout_flip(owner, index, nullptr) == display::ScanoutResult::kOk;
+}
+
 const addon_host kAddonHost = {
     .bytes = sizeof(addon_host),
     .reserved = 0,
     .name = "pectin",
     .kext_lock = reinterpret_cast<void *const *>(&kpi_OSKext_sKextLock),
-    .scanout_view = nullptr,
-    .scanout_target = nullptr,
-    .scanout_flip = nullptr,
-    .scanout_release = nullptr,
+    .scanout_view = addon_view,
+    .scanout_target = addon_target,
+    .scanout_flip = addon_flip,
+    .scanout_release = display::scanout_release,
 };
 
 void start_addon() {

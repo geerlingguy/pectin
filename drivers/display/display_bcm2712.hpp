@@ -8,6 +8,8 @@ namespace pectin {
 struct IOMemoryDescriptor;
 }
 
+struct addon_scanout;
+
 namespace pectin::display {
 
 struct FramebufferDesc {
@@ -100,5 +102,12 @@ bool direct_finish(void *task, uintptr_t owner, uint32_t display, uint32_t sid, 
 /* the GPU queue: job 'seqno' is over. A picture swapped before that is shown now. */
 void direct_job_done(uint64_t seqno, bool ok) noexcept;
 IOMemoryDescriptor *retain_scanout_memory(uint32_t index, uint32_t display = 0u) noexcept;
+
+/* The primary output for an add-on (addon_slot.h): its picture and cursor as scanned out now. */
+bool addon_view(addon_scanout &out) noexcept;
+/* The hidden buffer, for an add-on that writes a picture back. Shown with scanout_flip(), given up with
+ * scanout_release(). Never waits. kUnavailable: no monitor; kBadState: the last flip is still pending;
+ * kBusy: there is no second buffer, or WindowServer uses it. */
+ScanoutResult addon_target(uintptr_t owner, addon_scanout &out) noexcept;
 
 }  // namespace pectin::display

@@ -51,10 +51,19 @@ extern "C" { pectin::IORecursiveLock *kpi_OSKext_sKextLock; }
 asm(".text\n.globl _pectin_addon_slot\n.p2align 12\n_pectin_addon_slot:\n"
     ".ascii \"" ADDON_SLOT_MAGIC "\"\n.long 0x10000, " SLOT_ENTRY ", 0, 0\n"
     "1: b _addon_entry\n");
+static uintptr_t released;
 extern "C" __attribute__((used)) void addon_entry(const addon_host *host) {
     assert(host->bytes == sizeof(addon_host) && strcmp(host->name, "pectin") == 0);
     assert(host->kext_lock == reinterpret_cast<void *const *>(&kpi_OSKext_sKextLock));
-    assert(!host->scanout_view && !host->scanout_target && !host->scanout_flip && !host->scanout_release);
+    addon_scanout screen{};
+    assert(host->scanout_view(&screen) == 1 && screen.width == 1920);
+    assert(host->scanout_target(1, &screen) == pectin::kIOReturnSuccess && screen.flip == 1);
+    assert(host->scanout_target(2, &screen) == pectin::kIOReturnNotReady);
+    assert(host->scanout_target(3, &screen) == pectin::kIOReturnBusy);
+    assert(host->scanout_target(4, &screen) == pectin::kIOReturnError);
+    assert(host->scanout_flip(1, 1) == 1 && host->scanout_flip(1, 0) == 0);
+    host->scanout_release(1);
+    assert(released == 1);
     record("add-on");
 }
 
@@ -82,6 +91,20 @@ bool nvme::register_nvme() noexcept { return record("nvme"); }
 bool v3d::init() noexcept { return record("gpu"); }
 bool v3d_svc::register_service() noexcept { return record("accelerator"); }
 bool display::register_display() noexcept { return record("display"); }
+bool display::addon_view(addon_scanout &out) noexcept {
+    out.width = 1920;
+    return true;
+}
+display::ScanoutResult display::addon_target(uintptr_t owner, addon_scanout &out) noexcept {
+    out.flip = 1;
+    constexpr ScanoutResult results[] = {ScanoutResult::kOk, ScanoutResult::kUnavailable, ScanoutResult::kBadState,
+                                         ScanoutResult::kBusy};
+    return results[owner - 1];
+}
+display::ScanoutResult display::scanout_flip(uintptr_t, uint32_t index, uint32_t *) noexcept {
+    return index ? ScanoutResult::kOk : ScanoutResult::kBadState;
+}
+void display::scanout_release(uintptr_t owner) noexcept { released = owner; }
 bool eth::register_ethernet() noexcept { return record("ethernet"); }
 bool fan::init() noexcept { return record("fan"); }
 void wifi::probe() noexcept { record("wifi"); }

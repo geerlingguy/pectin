@@ -189,6 +189,8 @@ macOS 26B131 loads no kernel extensions here, so a driver for external PCIe hard
 - **Trust cache entries.** 32 spare entries match no program. An installer swaps them for the hashes of its own programs. AMFI enforcement stays as it is. Writing to BOOT already requires administrator rights and already decides what the kernel trusts, so this grants nothing new.
 - **Desktop.** WindowServer’s Metal driver asks `/Library/GPUBundles/AddonDesktop.bundle` for a device first, if that bundle is installed.
 
+- **Display sharing.** An add-on can read the primary output’s picture and cursor, for example to show the desktop on another card. It can also draw into the hidden one of the two screen buffers and flip to it, so a card that draws the desktop needs no copy by the CPU. Only one client at a time can flip, WindowServer or an add-on: whoever asks first, until it lets go. An add-on is never made to wait. The desktop still belongs to a display on the Pi’s HDMI ports: without one, macOS stops drawing.
+
 Loading a driver from a separate file on BOOT was the alternative. It needs memory, mappings and a loader before the root volume is available. The slot costs 64 KiB of an unused region and limits an add-on to that size. A new `kernel_2712.img` has an empty slot, so install the add-on again after each update.
 
 ## Common build problems
