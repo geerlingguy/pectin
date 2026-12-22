@@ -480,6 +480,7 @@ struct mf_job {
    /* mf_job_copy: a surface of RT0's format that receives every tile RT0 stores */
    struct mf_surface copy;
    bool has_copy, copy_only;   /* copy_only: RT0 itself is only read */
+   uint32_t draws_at;             /* where the draws begin in the binning list */
    /* Depth (or packed D24S8) and optional separate stencil. */
    struct mf_zs_target zs[2];
    bool has_zs;
@@ -543,8 +544,17 @@ bool mf_job_begin(struct mf_device *dev, struct mf_job *job, const struct mf_sur
 bool mf_job_copy(struct mf_job *job, const struct mf_surface *copy, const struct mf_rect *rects, uint32_t n);
 /* The same for a job without draws that loads RT0. It leaves RT0 as it is and writes only the copy. */
 bool mf_job_copy_only(struct mf_job *job, const struct mf_surface *copy, const struct mf_rect *rects, uint32_t n);
+/* Runs the draws of 'part' after those of 'job', which renders to the same surface. 'part' is a general job that
+ * loads and stores its only target. It must not be ended or submitted itself, and its memory must stay until 'job'
+ * is done. Its store_bounds receive what its draws can change. False: not possible, nothing has changed. */
+bool mf_job_call(struct mf_job *job, struct mf_job *part);
+/* What a job's submission tells the owner of a part: 0 not submitted yet, a queue number, or one of these. */
+#define MF_PART_DONE 1ull
+#define MF_PART_FAILED UINT64_MAX
 /* pixel rectangles (x1, y1 exclusive) of the draw just encoded. 'touch' holds every pixel the draw can
  * write; each 'full' rectangle is written completely, with every channel, whatever was there before. */
+/* Whether the draws so far can have changed a pixel of 'r' (a supertile around it, or true when unknown) */
+bool mf_job_touches(const struct mf_job *job, const struct mf_rect *r);
 void mf_job_cover(struct mf_job *job, const struct mf_rect *touch, uint32_t ntouch,
                   const struct mf_rect *full, uint32_t nfull);
 /* pixels of the target the job will load or store, as encoded so far */
@@ -813,6 +823,7 @@ void mf_clif_dump(struct mf_device *dev, const struct mf_submit_cl *submit,
 struct mf_cl_stats {
    uint32_t bcl_packets, rcl_packets, gtl_packets;
    uint32_t draws, supertiles, shader_records, gs_records;
+   uint64_t called;   /* bit n: draw n comes from a list the binning list calls */
    uint32_t errors;
    /* the last SAMPLER_STATE a shader's TMU config P1 points at */
    uint32_t samplers;

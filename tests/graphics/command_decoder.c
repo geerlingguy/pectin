@@ -346,7 +346,7 @@ walk_cl(struct vctx *v, const char *what, uint32_t start, uint32_t end, int term
         struct walk *w, uint32_t *gtl_start, uint32_t *gtl_end, uint32_t *ngtl)
 {
    memset(w, 0, sizeof(*w));
-   uint32_t addr = start;
+   uint32_t addr = start, back = 0;   /* back: where a called list returns to */
    for (;;) {
       if (end && addr == end)
          break;
@@ -409,12 +409,30 @@ walk_cl(struct vctx *v, const char *what, uint32_t start, uint32_t end, int term
       } else if (op == V3D71_VERTEX_ARRAY_PRIMS_opcode || op == V3D71_INDEXED_PRIM_LIST_opcode ||
                  op == V3D71_VERTEX_ARRAY_INSTANCED_PRIMS_opcode ||
                  op == V3D71_INDEXED_INSTANCED_PRIM_LIST_opcode) {
+         if (back && v->st->draws < 64)
+            v->st->called |= 1ull << v->st->draws;
          v->st->draws++;
          if (v->depth_bounds_on) {
             v->st->depth_bounds_draws++;
             if (!v->depth_bounds_set)
                ERR(v, "%s @0x%08x: a draw with the depth bounds test on and no DEPTH_BOUNDS_TEST_LIMITS", what, addr);
          }
+      }
+      if (op == V3D71_BRANCH_TO_SUB_LIST_opcode) {
+         struct V3D71_BRANCH_TO_SUB_LIST b;
+         V3D71_BRANCH_TO_SUB_LIST_unpack(p, &b);
+         if (back) {
+            ERR(v, "%s @0x%08x: a called list calls another one", what, addr);
+            return false;
+         }
+         back = addr + (uint32_t)len;
+         addr = b.address;
+         continue;
+      }
+      if (back && op == V3D71_RETURN_FROM_SUB_LIST_opcode) {
+         addr = back;
+         back = 0;
+         continue;
       }
       addr += len;
       if (terminator >= 0 && op == terminator)

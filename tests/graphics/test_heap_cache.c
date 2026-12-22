@@ -26,17 +26,17 @@ int main(void) {
 
     /* the memory and its cache state come back once */
     struct rv_heap_mem m = {.bytes = 4 * page, .map = 0x2000, .handle = 7, .va = 0x1000, .cpu_dirty = 1};
-    assert(!rv_heap_cache_take(&c, page, &got));
+    assert(!rv_heap_cache_take(&c, page, 1, 1, 1, &got));
     assert(keep(&c, m, limit, &kept) == 0 && kept && c.bytes == m.bytes);
-    assert(rv_heap_cache_take(&c, 4 * page, &got));
+    assert(rv_heap_cache_take(&c, 4 * page, 1, 1, 1, &got));
     assert(got.handle == 7 && got.va == 0x1000 && got.map == 0x2000 && got.bytes == 4 * page);
     assert(got.cpu_dirty && !got.needs_cpu_sync && c.count == 0 && c.bytes == 0);
-    assert(!rv_heap_cache_take(&c, 4 * page, &got));
+    assert(!rv_heap_cache_take(&c, 4 * page, 1, 1, 1, &got));
 
     /* never too small, never far too large */
     assert(keep(&c, m, limit, &kept) == 0 && kept);
-    assert(!rv_heap_cache_take(&c, 4 * page + 1, &got) && !rv_heap_cache_take(&c, page, &got));
-    assert(rv_heap_cache_take(&c, 4 * page - 100, &got) && got.handle == 7);
+    assert(!rv_heap_cache_take(&c, 4 * page + 1, 1, 1, 1, &got) && !rv_heap_cache_take(&c, page, 1, 1, 1, &got));
+    assert(rv_heap_cache_take(&c, 4 * page - 100, 1, 1, 1, &got) && got.handle == 7);
 
     /* the smallest that fits, and the oldest of those */
     const uint32_t pages[] = {6, 5, 5, 4};
@@ -44,9 +44,9 @@ int main(void) {
         m.handle = i + 1; m.bytes = pages[i] * page;
         assert(keep(&c, m, limit, &kept) == 0 && kept);
     }
-    assert(rv_heap_cache_take(&c, 5 * page - 1, &got) && got.handle == 2);
-    assert(rv_heap_cache_take(&c, 5 * page - 1, &got) && got.handle == 3);
-    assert(rv_heap_cache_take(&c, 5 * page - 1, &got) && got.handle == 1);
+    assert(rv_heap_cache_take(&c, 5 * page - 1, 1, 1, 1, &got) && got.handle == 2);
+    assert(rv_heap_cache_take(&c, 5 * page - 1, 1, 1, 1, &got) && got.handle == 3);
+    assert(rv_heap_cache_take(&c, 5 * page - 1, 1, 1, 1, &got) && got.handle == 1);
     assert(c.count == 1 && c.entry[0].handle == 4 && c.bytes == 4 * page);
 
     /* a surface that grows and shrinks a little reuses the same memory */
@@ -55,7 +55,7 @@ int main(void) {
     for (uint32_t i = 0; i < 200; ++i) {
         const uint64_t need = (700 + i % 40) * 4 * (450 + i % 30);
         struct rv_heap_mem t = {0};
-        if (!rv_heap_cache_take(&c, need, &t)) { ++fresh; t.bytes = rv_heap_alloc_bytes(need); }
+        if (!rv_heap_cache_take(&c, need, 1, 1, 1, &t)) { ++fresh; t.bytes = rv_heap_alloc_bytes(need); }
         assert(t.bytes >= need);
         keep(&c, t, 8u << 20, &kept);
         assert(kept);
@@ -77,7 +77,7 @@ int main(void) {
         struct rv_heap_mem used[14];
         for (uint32_t i = 0; i < 14; ++i) {
             const uint64_t need = (i % 3 ? 80 : 20) * page;
-            if (!rv_heap_cache_take(&c, need, &used[i])) {
+            if (!rv_heap_cache_take(&c, need, 1, 1, 1, &used[i])) {
                 ++fresh;
                 used[i] = (struct rv_heap_mem){.bytes = rv_heap_alloc_bytes(need)};
             }
@@ -99,6 +99,29 @@ int main(void) {
     assert(keep(&c, m, ~0ull, &kept) == 1 && kept && c.count == rv_heap_cache_max);
     assert(c.entry[0].handle == 1 && c.entry[rv_heap_cache_max - 1].handle == 99);
     assert(c.bytes == rv_heap_cache_max * page);
+    /* frames with the same textures get the same memory again, also when two frames overlap */
+    c = (struct rv_heap_cache){0};
+    const uint32_t shapes[] = {24, 20, 24, 90, 24, 20, 128, 24};
+    enum { nshapes = 8 };
+    struct rv_heap_mem at[2][nshapes];
+    uint32_t next = 1, moved = 0;
+    uint32_t was[2][nshapes] = {0};
+    memset(at, 0, sizeof(at));
+    for (int frame = 0; frame < 12; ++frame) {
+        struct rv_heap_mem *f = at[frame % 2];
+        for (uint32_t i = 0; i < nshapes; ++i) {
+            const uint32_t before = c.last;
+            if (!rv_heap_cache_take(&c, page, shapes[i], 20, 80, &f[i]))
+                f[i] = (struct rv_heap_mem){.bytes = page, .handle = next++};
+            f[i].width = shapes[i]; f[i].height = 20; f[i].format = 80; f[i].before = before;
+            c.last = f[i].handle;
+            if (frame >= 4 && f[i].handle != was[frame % 2][i]) ++moved;
+            was[frame % 2][i] = f[i].handle;
+        }
+        if (frame)   /* the frame before is on the display now */
+            for (uint32_t i = 0; i < nshapes; ++i) assert(keep(&c, at[1 - frame % 2][i], limit, &kept) == 0 && kept);
+    }
+    assert(next == 2 * nshapes + 1 && !moved);
     puts("PASS heap memory reuse");
     return 0;
 }

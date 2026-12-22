@@ -63,6 +63,12 @@ for check in thread address,undefined; do
         -I"$ROOT/compositor" "$root/tests/graphics/test_stream.c" "$ROOT/compositor/stream.c" -o stream
     TSAN_OPTIONS=halt_on_error=1 ./stream
 done
+# Both renderers against a simulated kernel.
+xcrun clang $CFLAGS -mmacosx-version-min="$(sw_vers -productVersion)" -Wl,-dead_strip -fsanitize=address,undefined \
+    -fno-sanitize-recover=all "$root/tests/graphics/test_shared_jobs.c" "$ROOT/compositor/mfws.c" "$ROOT/v3d/mfv3d_job.c" -o shared_jobs \
+    "$out/lib/libair2nir.a" "$out/lib/libmfv3d.a" libdiagnostics.a "$out/lib/libpectin_mesa.a" \
+    "$out/obj/mfcs_zstd_stubs.o" -L"$("$llvm_config" --libdir)" "${llvm_libs[@]}" "${libs[@]}" -framework IOKit
+ASAN_OPTIONS=detect_container_overflow=0 ./shared_jobs
 
 for name in register_intervals byte_dot v3d71_cl mfws; do
     xcrun clang $CFLAGS -fsanitize=address,undefined -fno-sanitize-recover=all "$root/tests/graphics/test_$name.c" -o "$name" \

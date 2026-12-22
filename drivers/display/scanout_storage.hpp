@@ -8,6 +8,7 @@ namespace pectin::display {
 
 // Value-initialize with {}. The descriptor owns the only CPU mapping.
 // Stop scanout before release() and never copy live storage.
+// clear() may run during scanout. The screen then turns black early.
 struct ScanoutStorage {
     IOBufferMemoryDescriptor *desc;
     uint64_t phys;
@@ -71,6 +72,14 @@ struct ScanoutStorage {
 
     bool valid() const noexcept {
         return desc && phys && pixels && size_bytes;
+    }
+
+    bool fits(size_t bytes) const noexcept { return valid() && bytes && bytes <= size_bytes; }
+
+    void clear(size_t bytes) const noexcept {
+        if (!fits(bytes)) return;
+        mem_zero(reinterpret_cast<void *>(pixels), bytes);
+        platform::dsb_sy();
     }
 };
 

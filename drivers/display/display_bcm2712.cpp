@@ -94,7 +94,7 @@ struct DisplayState {
     bool fb_is_firmware = false;
     bool fb_dram = false;
     bool kms_active = false;
-    bool unused_boot_target = false;
+    uint32_t clear_bytes = 0u;     /* part of the reused buffer to blank before a mode change */
     bool mode_busy = false;
     bool kms_uncertain = false;
     bool blocked() const noexcept { return __atomic_load_n(&kms_uncertain, __ATOMIC_ACQUIRE); }
@@ -999,6 +999,16 @@ struct DisplayChange {
 
 enum class ModeChange { Runtime, Boot, AdoptStage1, Hotplug };
 
+// These run once the request is accepted, right before the old output stops.
+// The old picture has another row length and would show as noise at the new size.
+void before_primary_mode() noexcept {
+    hdmi_audio::invalidate_link();
+    if (g_primary.clear_bytes) g_kms_fb0.clear(g_primary.clear_bytes);
+}
+void before_secondary_mode() noexcept {
+    if (g_secondary.clear_bytes) g_kms_fb1.clear(g_secondary.clear_bytes);
+}
+
 /* Native BCM2712 HDMI0/HDMI1 KMS mode switch: allocates/reuses a contiguous XNU DRAM
  * framebuffer (supporting up to 4K 3840x2160 / 4096x2160 without VideoCore's 16 MiB FB cap),
  * reprograms PHY/PLL/SCDC/PV/HVS6 directly, re-arms the hardware cursor & two-buffer scanout,
@@ -1032,22 +1042,9 @@ bool kms_apply_mode(DisplayState &d, const mbox::EdidTiming &timing,
     size_t target_size = 0u;
     IOBufferMemoryDescriptor *target_desc = nullptr;
 
-    // The secondary can reuse its boot buffer until the first native scanout.
-    // A live resize needs a separate target until the old scanout stops.
-    const bool standby = change == ModeChange::Hotplug && incoming && d.secondary &&
-        !d.kms_active && !d.has_edid && !d.fixed_timing &&
-        __atomic_load_n(&d.fb_dram, __ATOMIC_ACQUIRE) &&
-        !__atomic_load_n(&d.digital_out_state, __ATOMIC_ACQUIRE) &&
-        d.fb.phys_addr == kms_fb.phys && d.fb_md == reinterpret_cast<IOMemoryDescriptor *>(kms_fb.desc) &&
-        d.fb_pixels == reinterpret_cast<uint8_t *>(kms_fb.pixels);
-    // Reuse a rejected boot allocation only while the live scanout still uses a different buffer.
-    const bool retry = change == ModeChange::Runtime && !d.secondary && d.unused_boot_target &&
-        !d.kms_active && d.fb_is_firmware && !d.fb_dram && !d.held_candidate.valid() &&
-        !kms_fb_retired.valid() && d.fb.phys_addr != kms_fb.phys &&
-        d.fb_md != reinterpret_cast<IOMemoryDescriptor *>(kms_fb.desc) &&
-        d.fb_pixels != reinterpret_cast<uint8_t *>(kms_fb.pixels);
-    const bool same_layout = timing.width == d.fb.width && timing.height == d.fb.height;
-    if (kms_fb.valid() && kms_fb.size_bytes >= frame_bytes && (is_boot || same_layout || standby || retry)) {
+    // Contiguous memory for a 4K picture is rarely left once macOS runs, so
+    // every size that fits uses the buffer reserved at startup.
+    if (kms_fb.fits(frame_bytes)) {
         target_pa = kms_fb.phys;
         target_va = kms_fb.pixels;
         target_size = kms_fb.size_bytes;
@@ -1073,7 +1070,17 @@ bool kms_apply_mode(DisplayState &d, const mbox::EdidTiming &timing,
              d.fb.width, d.fb.height, timing.width, timing.height, copied ? 1u : 0u);
     }
 
-    if (d.present_lock) kpi_IOLockLock(d.present_lock);
+    if (d.present_lock) {
+        kpi_IOLockLock(d.present_lock);
+        // A GPU job may still draw the old size into this buffer.
+        const uint64_t drawing = !is_boot && d.direct_state ? d.direct_seq : 0ULL;
+        if (drawing) {
+            kpi_IOLockUnlock(d.present_lock);
+            v3d::QueueStatus st;
+            (void)v3d::wait_seqno(drawing, 1000000ULL, st);
+            kpi_IOLockLock(d.present_lock);
+        }
+    }
     bool cursor_was_ready = false;
     bool was_broken = false;
     if (d.fb_lock) {
@@ -1087,8 +1094,11 @@ bool kms_apply_mode(DisplayState &d, const mbox::EdidTiming &timing,
 
     const uint32_t dlist_slot = list_base(d.secondary);
     hdmi_kms::ModeSetResult res{};
-    // A rejected request leaves the previous primary link usable.
-    const auto notify = !is_boot && !d.secondary ? hdmi_audio::invalidate_link : nullptr;
+    // A rejected request leaves the previous picture and primary link usable.
+    const bool keeps_picture = d.fb.phys_addr == target_pa && d.fb.width == timing.width &&
+                               d.fb.height == timing.height;
+    d.clear_bytes = is_boot || allocated_new || keeps_picture ? 0u : frame_bytes;
+    const auto notify = is_boot ? nullptr : d.secondary ? before_secondary_mode : before_primary_mode;
     if (completed) res = *completed;
     const bool started = completed || hdmi_kms::set_mode(d.port, timing, target_pa, stride, dlist_slot,
                                             is_hdmi, scdc_ok, res, notify);
@@ -1096,8 +1106,6 @@ bool kms_apply_mode(DisplayState &d, const mbox::EdidTiming &timing,
         // Once programming may have started, pin both buffers and block retries.
         const bool uncertain = started || res.waits.checked || res.waits.expired || res.ok;
         if (d.fb_lock) kpi_IOLockLock(d.fb_lock);
-        if (is_boot && !d.secondary)
-            d.unused_boot_target = !uncertain && !allocated_new;
         if (uncertain) {
             if (allocated_new) d.held_candidate = next_fb;
             d.hvs_cursor_ready = false;
@@ -1145,7 +1153,6 @@ bool kms_apply_mode(DisplayState &d, const mbox::EdidTiming &timing,
     d.fb_back_idx = 0u;
     d.fb_is_firmware = true;
     __atomic_store_n(&d.fb_dram, true, __ATOMIC_RELEASE);
-    d.unused_boot_target = false;
     d.kms_active = true;
     d.active_kms_timing = timing;
     d.active_refresh_mhz = timing.refresh_mhz;
@@ -2501,9 +2508,6 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
             !display_guard::permits(t.pclk_hz, d.edid_mode.max_tmds_mhz, d.edid_mode.scdc_supported)) return false;
         if (!d.fb_lock) d.fb_lock = kpi_IOLockAlloc();
         if (!d.fb_lock) return false;
-        // The primary reservation remains unused if the peer or console
-        // fails preparation. Recheck all live ownership at runtime.
-        if (!i) d.unused_boot_target = true;
         targets[i] = {t, storage.phys, stride, list_base(i != 0),
                       d.edid_mode.is_hdmi, d.edid_mode.scdc_supported};
     }
@@ -2514,7 +2518,6 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
         cpu_cache_clean_inv(pixels, targets[0].stride * first.height);
     }
     hdmi_kms::ModeSetResult results[2]{};
-    g_primary.unused_boot_target = false;
     const bool began = hdmi_kms::set_boot_pair(g_primary.port, targets, results);
     if (!began || !results[0].ok || !results[1].ok) {
         if (began) {
@@ -2524,7 +2527,6 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
                 __atomic_store_n(&d->kms_uncertain, true, __ATOMIC_RELEASE);
             }
         }
-        g_primary.unused_boot_target = !began;
         return false;
     }
     // Both ports are already programmed. Publish the descriptors without restarting either output.
@@ -3129,6 +3131,7 @@ static ScanoutResult scanout_acquire_for_display(DisplayState &d, uintptr_t owne
     const uint32_t generation = d.fb_phys_gen;
     const uint64_t start = now_usec();
     bool waited = false;
+    FlipWait wait;
     while (!scanout_latched_locked(d)) {
         if (now_usec() - start >= timeout_us) {
             if (dual_displays_published()) {
@@ -3158,17 +3161,16 @@ static ScanoutResult scanout_acquire_for_display(DisplayState &d, uintptr_t owne
         if (g_hvs_irq_enabled) {
             const uint64_t elapsed = now_usec() - start;
             const uint64_t rem_us = (elapsed < timeout_us) ? (timeout_us - elapsed) : 1u;
-            const uint64_t cap_us = (rem_us < 20000u) ? rem_us : 20000u;
             const uint32_t eof_bit = hvs_eof_bit(d.hvs_ch);
             g_hvs_intc.wr32(kL2CpuClear, eof_bit);
             if (scanout_latched_locked(d)) break;
             uint64_t now_abs = 0, delta_abs = 0;
             kpi_clock_get_uptime(&now_abs);
-            kpi_nanoseconds_to_absolutetime(cap_us * 1000ull, &delta_abs);
+            kpi_nanoseconds_to_absolutetime(wait.sleep_us(rem_us) * 1000ull, &delta_abs);
             const int wres = kpi_assert_wait_deadline(&d.scan_pending, 0, now_abs + delta_abs);
             g_hvs_intc.wr32(kL2CpuMaskClear, eof_bit);
             kpi_IOLockUnlock(d.fb_lock);
-            if (wres == kThreadWaiting) (void)kpi_thread_block(nullptr);
+            wait.woke(wres == kThreadWaiting && kpi_thread_block(nullptr) == kThreadAwakened);
             if ((__atomic_load_n(&g_vsync_eof_mask, __ATOMIC_ACQUIRE) & eof_bit) == 0u)
                 g_hvs_intc.wr32(kL2CpuMaskSet, eof_bit);
         } else {

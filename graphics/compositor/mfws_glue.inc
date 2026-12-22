@@ -97,6 +97,7 @@ static int rv_gpu_describe(struct mfws_surface *s, PectinV3DTexture *t, int isDs
     s->pitch = (uint32_t)t->_pitch;
     s->bpp = bpp;
     s->fmt = fmt;
+    s->surface_id = rv_ws_surface_id(t);
     if (t->_parentBuf) {
         if (isDst) { if (why) *why = 6u; return 0; }
         PectinV3DBuffer *pb = t->_parentBuf;
@@ -600,6 +601,7 @@ static BOOL rv_gpu_try(PectinV3DTexture *dstTex, const RvRaster *R, const RvVert
         ++gRvStatDraws;
         rv_cs_mark(dstTex->_contents, 0);
         rv_tex_mark_gpu_drew(dstTex, gIsWindowServer ? 1 : 0);
+        if (dstTex->_rvHeap) mfws_wrote(d.dst.handle, dstTex->_contentGen);
         rv_gpu_note(RVG_OK, 0, rv_gpu_area(R, verts, vok, cnt));
         return YES;
     }
@@ -620,6 +622,7 @@ static BOOL rv_gpu_clear(PectinV3DTexture *dstTex, float r, float g, float b, fl
     float rgba[4] = { r, g, b, a };
     if (mfws_clear((uint32_t)gDev.conn, &dst, rgba)) {
         rv_tex_mark_gpu_wrote(dstTex, gIsWindowServer ? 1 : 0);
+        if (dstTex->_rvHeap) mfws_wrote(dst.handle, dstTex->_contentGen);
         return YES;
     }
     return NO;

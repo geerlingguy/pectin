@@ -55,6 +55,7 @@ struct mfcs_buffer {
    uint32_t attr_stride;
    uint32_t surface_id;  /* nonzero for IOSurface-backed storage */
    uint8_t owned_bo;     /* direct allocation with one handle, no heap, mirror or import */
+   const void *contents; /* what the CPU has written at 'offset', if it may be read ('size' bytes): see fs_values */
 };
 
 struct mfcs_texture {
@@ -375,6 +376,9 @@ struct mfrp_draw_state {
    /* The contents of fragment buffer 0 from its start, compiled in (mfrp_pipeline_desc.fs_config). */
    uint8_t fs_config_size;
    uint8_t fs_config[MFRP_MAX_CONFIG];
+   /* A large fragment function may use a version of itself in which the values that are 0 or 1 in this draw's buffers
+    * are compiled in. It draws the same, and until such a version is ready the draw uses the general one. */
+   uint8_t fs_values;
 };
 
 struct mfrp_draw {
@@ -398,6 +402,14 @@ struct mfrp_output {
 };
 void mfrp_track_output(struct mfrp_pass *pass, struct mfrp_output output);
 
+/* Lets a pass join the compositor's open job on the same surface instead of running as its own job. 'call' takes the
+ * pass's recorded job (mfws_call); 'submit' sends off whatever the compositor holds. Both are called under the
+ * compiler lock, so they must not enter this backend. mfrp_pass_share names the surface for 'call' and promises that
+ * the compositor's open job writes nothing the pass reads; 'surface' stays valid until the pass ends. */
+struct mf_job;
+void mfrp_set_shared_jobs(int (*call)(const void *surface, struct mf_job *part, uint64_t *receipt),
+                          void (*submit)(void));
+void mfrp_pass_share(struct mfrp_pass *pass, const void *surface);
 /* Set on the owning encoder thread before drawing. The pass calls prepare(ctx)
  * synchronously before each intermediate job's texture copies and submit, with
  * the backend mutex held. The callback must not re-enter this backend. The
@@ -455,6 +467,7 @@ int mfrp_pass_end_mip(struct mfrp_pass *pass, const struct mfcs_texture *root, u
 /* Drop a pass without running it. */
 /* Whether a draw so far used a pipeline that stores to memory other than the attachments. */
 int mfrp_pass_writes_memory(const struct mfrp_pass *pass);
+int mfrp_pipeline_writes_memory(const struct mfrp_pipeline *p);   /* its shaders store to buffers or textures */
 void mfrp_pass_abort(struct mfrp_pass *pass);
 /* For tests: the vertex stride the last mfrp_draw put in its first vertex buffer's
  * attribute records. */

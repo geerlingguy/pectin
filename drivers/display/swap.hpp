@@ -72,6 +72,27 @@ struct ConversionHistory {
     }
 };
 
+// How long to sleep while an armed display list is not active yet. The HVS
+// reports the end of a frame and switches lists shortly after that, without
+// an event of its own. A check at the interrupt is too early, and waiting for
+// the next one would lose a whole frame. After an interrupt, look again in
+// short steps until the vertical blank must be over.
+struct FlipWait {
+    static constexpr uint32_t step_us = 200, steps = 10;
+    static constexpr uint64_t frame_us = 20000;
+    uint32_t left = 0;
+
+    uint64_t sleep_us(uint64_t remaining) const noexcept {
+        const uint64_t cap = left ? step_us : frame_us;
+        return remaining < cap ? remaining : cap;
+    }
+
+    void woke(bool interrupt) noexcept {
+        if (interrupt) left = steps;
+        else if (left) --left;
+    }
+};
+
 // The framebuffer client serializes begin, submit, poll and cancellation.
 // These are submission receipts. Hardware scanout has a separate lifetime.
 // Each new request ages the history, including requests later cancelled.

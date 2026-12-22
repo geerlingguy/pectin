@@ -8,7 +8,7 @@ typedef struct {
 
 typedef struct {
     PectinDisplayMode mode;
-    uint8_t *cpu[2], *retired[2];
+    uint8_t *cpu[2];
     uint32_t handle, gpuVa;
     int flipState;  // 0 before negotiation, 1 while flipping, -1 for a single buffer
     double nextCheck;
@@ -32,11 +32,11 @@ static inline bool pectin_same_mode(PectinDisplayMode a, PectinDisplayMode b) {
            a.pitch == b.pitch && a.size == b.size;
 }
 
-static inline void pectin_unmap_plane(mach_port_t connection, unsigned plane, uint8_t *cpu) {
-    if (cpu) IOConnectUnmapMemory64(connection, plane ? PECTIN_FB_BACK : PECTIN_FB_PRIMARY,
-                                    mach_task_self(), (mach_vm_address_t)(uintptr_t)cpu);
-}
-
+// The driver keeps its buffers when the mode changes, and mapping a buffer again returns the mapping
+// it already has. The kernel finds a mapping to end by memory type and ignores the address, so an unmap
+// here would end the one in use. Every buffer therefore stays mapped, also for presenters that still
+// write to the previous pair. At most one mapping exists for each buffer.
+//
 // The display can change between the metadata query and a CPU or GPU map.
 // Publish only mappings bracketed by matching snapshots.
 static inline uint8_t *pectin_map_plane(mach_port_t connection, unsigned plane, PectinDisplayMode mode) {
@@ -45,9 +45,7 @@ static inline uint8_t *pectin_map_plane(mach_port_t connection, unsigned plane, 
     const int status = IOConnectMapMemory64(connection, plane ? PECTIN_FB_BACK : PECTIN_FB_PRIMARY,
                                              mach_task_self(), &address, &size, kIOMapAnywhere);
     uint8_t *cpu = (uint8_t *)(uintptr_t)address;
-    if (status == KERN_SUCCESS && cpu && size >= (uint64_t)mode.pitch * mode.height) return cpu;
-    pectin_unmap_plane(connection, plane, cpu);
-    return NULL;
+    return status == KERN_SUCCESS && size >= (uint64_t)mode.pitch * mode.height ? cpu : NULL;
 }
 
 static inline void pectin_display_back(PectinDisplay *display, mach_port_t connection) {
@@ -57,8 +55,6 @@ static inline void pectin_display_back(PectinDisplay *display, mach_port_t conne
     PectinDisplayMode observed;
     if (pectin_display_mode(connection, &observed) && pectin_same_mode(observed, display->mode))
         display->cpu[1] = back;
-    else
-        pectin_unmap_plane(connection, 1, back);
 }
 
 typedef enum { PectinDisplayRetry, PectinDisplayCurrent, PectinDisplayReplaced } PectinDisplayChange;
@@ -76,16 +72,9 @@ static inline PectinDisplayChange pectin_refresh_display(PectinDisplay *display,
                                                   gpu, &count) == KERN_SUCCESS && count == 3 &&
                         gpu[0] && gpu[0] <= UINT32_MAX && gpu[1] && gpu[1] <= UINT32_MAX &&
                         gpu[2] >= (uint64_t)next.pitch * next.height;
-    if (!pectin_display_mode(connection, &observed) || !pectin_same_mode(observed, next)) {
-        pectin_unmap_plane(connection, 0, cpu);
+    if (!pectin_display_mode(connection, &observed) || !pectin_same_mode(observed, next))
         return PectinDisplayRetry;
-    }
 
-    // Presenters can still be writing to the previous pair during a mode change.
-    for (unsigned i = 0; i < 2; ++i) {
-        pectin_unmap_plane(connection, i, display->retired[i]);
-        display->retired[i] = display->cpu[i];
-    }
     display->cpu[0] = cpu;
     display->cpu[1] = NULL;
     display->mode = next;

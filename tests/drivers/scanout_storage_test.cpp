@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstddef>
 #include <cstring>
 #include <string>
 #include <type_traits>
@@ -22,6 +23,7 @@ struct Mock {
     pectin::IOBufferMemoryDescriptor desc;
     std::vector<uint8_t> bytes;
     std::string calls;
+    size_t zeroed{};
 } mock;
 
 void check_empty(const ScanoutStorage &storage) {
@@ -38,6 +40,7 @@ IOBufferMemoryDescriptor *kpi_IOBufferMemoryDescriptor_withOptions(
     assert(requested_alignment == alignment);
     if (mock.failure == Failure::allocation) return nullptr;
     mock.bytes.assign(capacity, 0x7f);
+    mock.zeroed = capacity;
     return &mock.desc;
 }
 
@@ -66,13 +69,14 @@ void *kpi_IOBufferMemoryDescriptor_getBytesNoCopy(IOBufferMemoryDescriptor *desc
 }
 
 void mem_zero(void *address, size_t count) {
-    assert(address == mock.bytes.data() && count == mock.bytes.size());
+    assert(address == mock.bytes.data() && count == mock.zeroed);
     mock.calls += "zero ";
     std::memset(address, 0, count);
 }
 
 void platform::dsb_sy() {
-    assert(std::all_of(mock.bytes.begin(), mock.bytes.end(), [](auto byte) { return !byte; }));
+    const auto end = mock.bytes.begin() + static_cast<std::ptrdiff_t>(mock.zeroed);
+    assert(std::all_of(mock.bytes.begin(), end, [](auto byte) { return !byte; }));
     mock.calls += "barrier ";
 }
 
@@ -137,4 +141,31 @@ int main() {
     check_success(16384, 16384);
     check_success(16385, 32768);
     check_success(limit, limit);
+
+    // The startup reservation holds every picture up to 4096x2160 and is only
+    // blanked, never moved, when a mode changes.
+    constexpr size_t largest = 4096u * 2160u * 4u;
+    mock.failure = Failure::none;
+    assert(!storage.fits(1));
+    storage.clear(1);
+    assert(storage.alloc(largest, alignment));
+    const auto reserved = storage;
+    for (const size_t bytes : {size_t{2560u * 1080u * 4u}, size_t{3840u * 2160u * 4u}, largest,
+                               size_t{1920u * 1080u * 4u}}) {
+        assert(storage.fits(bytes));
+        std::fill(mock.bytes.begin(), mock.bytes.end(), uint8_t{0x7f});
+        mock.calls.clear();
+        mock.zeroed = bytes;
+        storage.clear(bytes);
+        assert(mock.calls == "zero barrier ");
+        assert(bytes == mock.bytes.size() || mock.bytes[bytes] == 0x7f);
+        assert(storage.desc == reserved.desc && storage.phys == reserved.phys &&
+               storage.pixels == reserved.pixels && storage.size_bytes == reserved.size_bytes);
+    }
+    mock.calls.clear();
+    assert(!storage.fits(0) && !storage.fits(storage.size_bytes + 1));
+    storage.clear(0);
+    storage.clear(storage.size_bytes + 1);
+    assert(mock.calls.empty());
+    storage.release();
 }

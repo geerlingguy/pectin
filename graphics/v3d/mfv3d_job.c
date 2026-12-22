@@ -811,6 +811,7 @@ job_begin_cfg(struct mf_device *dev, struct mf_job *job, struct mf_job_pool *job
    /* "Binning mode lists must have a Start Tile Binning item (6) after any
     *  prefix state data before the binning list proper starts." */
    mf_cl_emit(&job->bcl, START_TILE_BINNING, bin);
+   job->draws_at = mf_cl_offset(&job->bcl);
    return !job->failed;
 }
 
@@ -2054,6 +2055,26 @@ rect_clip(const struct mf_job *job, const struct mf_rect *r, struct mf_rect *o)
    return o->x0 < o->x1 && o->y0 < o->y1;
 }
 
+bool
+mf_job_touches(const struct mf_job *job, const struct mf_rect *rect)
+{
+   struct mf_rect r;
+   if (!cover_usable(job))
+      return true;
+   if (!rect_clip(job, rect, &r))
+      return false;
+   uint32_t st_w, st_h, fw, fh;
+   supertile_grid(job, &st_w, &st_h, &fw, &fh);
+   const int sw = (int)(st_w * job->tile_w), sh = (int)(st_h * job->tile_h);
+   for (int y = r.y0 / sh; y <= (r.y1 - 1) / sh; y++)
+      for (int x = r.x0 / sw; x <= (r.x1 - 1) / sw; x++) {
+         const uint32_t b = (uint32_t)y * fw + (uint32_t)x;
+         if (job->cover_touch[b / 32] & (1u << (b % 32)))
+            return true;
+      }
+   return false;
+}
+
 static void
 touch_supertiles(struct mf_job *job, const struct mf_rect *touch, uint32_t ntouch)
 {
@@ -2111,6 +2132,89 @@ mf_job_copy_only(struct mf_job *job, const struct mf_surface *copy, const struct
       return false;
    job->copy_only = true;
    return true;
+}
+
+static bool
+part_memory(const struct mf_job *part, const struct mf_bo *bo)
+{
+   return bo == part->rcl_bo || bo == part->tile_alloc || bo == part->tile_state;
+}
+
+bool
+mf_job_call(struct mf_job *job, struct mf_job *part)
+{
+   const struct mf_rt_target *rt = &part->rt[0];
+   const struct mf_surface *a = &job->color, *b = &rt->surf;
+   if (job->failed || job->general || !job->has_color || job->has_color1 || job->has_copy || job->has_zs ||
+       part->failed || !part->general || part->nrt != 1 || part->layers != 1 || part->msaa || part->has_zs ||
+       !part->draw_count || !part->render_bbox_only || rt->load != MF_LOAD_LOAD || !rt->store || rt->resolve.bo ||
+       !b->bo || a->bo->handle != b->bo->handle || a->format != b->format ||
+       (a->format != MF_FORMAT_RGBA8_UNORM && a->format != MF_FORMAT_BGRA8_UNORM && a->format != MF_FORMAT_RGBA16F) ||
+       a->offset != b->offset || a->stride != b->stride || a->tiling != b->tiling ||
+       job->width != part->width || job->height != part->height || job->tile_w != part->tile_w ||
+       job->tile_h != part->tile_h || part->bb_x1 <= part->bb_x0 || part->bb_y1 <= part->bb_y0 ||
+       !mf_job_has_room(job, 1024, 4096) || !mf_job_has_room(part, 64, 0))
+      return false;
+   uint32_t fresh = 0;
+   for (uint32_t i = 0; i < part->bo_count; i++) {
+      bool known = part_memory(part, part->bos[i]);
+      for (uint32_t k = 0; k < job->bo_count && !known; k++)
+         known = job->bos[k] == part->bos[i] || (part->bos[i]->handle && job->bos[k]->handle == part->bos[i]->handle);
+      fresh += !known;
+   }
+   if (job->bo_count + fresh > MF_MAX_JOB_BOS)
+      return false;
+   for (uint32_t i = 0; i < part->bo_count; i++) {
+      struct mf_bo *bo = part->bos[i];
+      if (part_memory(part, bo))
+         continue;
+      for (uint32_t k = 0; k < job->bo_count; k++)
+         if (job->bos[k]->handle == bo->handle && !bo->no_sync)
+            job->bos[k]->no_sync = false;
+      mf_job_add_bo(job, bo);
+   }
+   mf_cl_emit(&part->bcl, RETURN_FROM_SUB_LIST, ret);
+   mf_bo_wrote(part->bcl_bo, mf_cl_offset(&part->bcl));
+   mf_bo_wrote(part->indirect_bo, mf_cl_offset(&part->indirect));
+   mf_cl_emit(&job->bcl, BRANCH_TO_SUB_LIST, branch) {
+      branch.address = mf_addr(part->bcl_bo, part->draws_at);
+   }
+
+   uint32_t st_w, st_h, fw, fh;
+   supertile_grid(job, &st_w, &st_h, &fw, &fh);
+   const uint32_t sw = st_w * job->tile_w, sh = st_h * job->tile_h;
+   struct mf_rect s = { (int)(part->bb_x0 / sw), (int)(part->bb_y0 / sh), (int)((part->bb_x1 - 1) / sw + 1),
+                        (int)((part->bb_y1 - 1) / sh + 1) };
+   if (part->tile_cover && part->cover_draws == part->draw_count) {
+      struct mf_rect t = { (int)fw, (int)fh, 0, 0 };
+      for (uint32_t i = 0; i < 8; i++)
+         job->cover_touch[i] |= part->cover_touch[i];
+      for (int y = s.y0; y < s.y1; y++)
+         for (int x = s.x0; x < s.x1; x++) {
+            const uint32_t bit = (uint32_t)y * fw + (uint32_t)x;
+            if (!(part->cover_touch[bit / 32] & (1u << (bit % 32))))
+               continue;
+            t = (struct mf_rect){ x < t.x0 ? x : t.x0, y < t.y0 ? y : t.y0,
+                                  x + 1 > t.x1 ? x + 1 : t.x1, y + 1 > t.y1 ? y + 1 : t.y1 };
+         }
+      if (t.x0 < t.x1)
+         s = t;
+      job->cover_draws += part->cover_draws;
+   } else {
+      const struct mf_rect box = { (int)part->bb_x0, (int)part->bb_y0, (int)part->bb_x1, (int)part->bb_y1 };
+      touch_supertiles(job, &box, 1);
+      job->cover_draws += part->draw_count;
+   }
+   s = (struct mf_rect){ s.x0 * (int)sw, s.y0 * (int)sh, s.x1 * (int)sw, s.y1 * (int)sh };
+   rect_clip(job, &s, &part->store_bounds);
+
+   const bool empty = job->bb_x1 <= job->bb_x0 || job->bb_y1 <= job->bb_y0;
+   if (empty || part->bb_x0 < job->bb_x0) job->bb_x0 = part->bb_x0;
+   if (empty || part->bb_y0 < job->bb_y0) job->bb_y0 = part->bb_y0;
+   if (empty || part->bb_x1 > job->bb_x1) job->bb_x1 = part->bb_x1;
+   if (empty || part->bb_y1 > job->bb_y1) job->bb_y1 = part->bb_y1;
+   job->draw_count += part->draw_count;
+   return !job->failed;
 }
 
 void

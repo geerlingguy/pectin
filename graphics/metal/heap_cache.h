@@ -7,12 +7,15 @@
 /* Memory of released textures that a heap keeps for its next ones. QuartzCore sizes a surface by
  * the area it redraws, so sizes change from frame to frame. Memory is therefore allocated in
  * steps, and kept memory serves any texture that fits without wasting much of it. */
-enum { rv_heap_cache_max = 128 };
+enum { rv_heap_cache_max = 256 };
 
 struct rv_heap_mem {
     uint64_t bytes, map;               /* allocated size and CPU address */
     uint32_t handle, va;
     uint8_t cpu_dirty, needs_cpu_sync; /* cache state of the memory */
+    uint32_t width, height, format;    /* the last texture in it */
+    uint64_t gen;                      /* and its content generation */
+    uint32_t before;                   /* the handle that the heap gave out just before this one */
 };
 
 struct rv_heap_cache {
@@ -20,6 +23,7 @@ struct rv_heap_cache {
     uint32_t count;
     uint64_t bytes;
     uint64_t used, peak;               /* bytes in textures now, and the most at one time */
+    uint32_t last;                     /* the handle given out last */
 };
 
 static inline void rv_heap_cache_use(struct rv_heap_cache *c, uint64_t bytes) {
@@ -49,10 +53,23 @@ static inline struct rv_heap_mem rv_heap_cache_remove(struct rv_heap_cache *c, u
     return m;
 }
 
-/* The smallest memory that fits, and of those the oldest, which the GPU has most likely finished with. */
-static inline bool rv_heap_cache_take(struct rv_heap_cache *c, uint64_t need, struct rv_heap_mem *out) {
+/* The memory of a texture of the same shape. A frame asks for the same textures in the same order as the one before,
+ * so the one that followed the last given out will probably get the same picture, which the compositor then need not
+ * draw. Otherwise the smallest memory that fits. Among equals the oldest, which the GPU has most likely finished with. */
+static inline bool rv_heap_cache_take(struct rv_heap_cache *c, uint64_t need, uint32_t width, uint32_t height,
+                                      uint32_t format, struct rv_heap_mem *out) {
     const uint64_t most = rv_heap_alloc_bytes(need) + need / 2;
-    uint32_t best = c->count;
+    uint32_t best = c->count, same = c->count;
+    for (uint32_t i = 0; i < c->count; ++i) {
+        const struct rv_heap_mem *e = &c->entry[i];
+        if (e->width != width || e->height != height || e->format != format || e->bytes < need || e->bytes > most) continue;
+        if (e->before == c->last) { same = i; break; }
+        if (same == c->count) same = i;
+    }
+    if (same != c->count) {
+        *out = rv_heap_cache_remove(c, same);
+        return true;
+    }
     for (uint32_t i = 0; i < c->count; ++i) {
         const uint64_t bytes = c->entry[i].bytes;
         if (bytes >= need && bytes <= most && (best == c->count || bytes < c->entry[best].bytes)) best = i;

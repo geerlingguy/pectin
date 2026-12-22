@@ -11,6 +11,38 @@
 
 using namespace pectin::display::scanout;
 
+static void flip_wait() {
+    using pectin::display::FlipWait;
+    // The list switches `lag` after the end of the frame. Returns when the wait notices.
+    const auto finish = [](uint64_t frame, uint64_t start, uint64_t lag) {
+        FlipWait wait;
+        uint64_t now = start;
+        while (now < frame + lag) {
+            const uint64_t interrupt = (now / frame + 1) * frame;
+            const uint64_t timeout = now + wait.sleep_us(45000 - (now - start));
+            const bool woken = interrupt <= timeout;
+            now = woken ? interrupt : timeout;
+            wait.woke(woken);
+        }
+        return now;
+    };
+    for (uint64_t frame : {6944u, 8333u, 16667u}) {
+        for (uint64_t lag : {1u, 300u, 1500u}) {
+            const uint64_t seen = finish(frame, 1000, lag);
+            assert(seen >= frame + lag && seen < frame + lag + FlipWait::step_us);
+        }
+    }
+    FlipWait wait;
+    assert(wait.sleep_us(45000) == FlipWait::frame_us && wait.sleep_us(50) == 50);
+    wait.woke(true);
+    for (unsigned i = 0; i < FlipWait::steps; ++i) {
+        assert(wait.sleep_us(45000) == FlipWait::step_us && wait.sleep_us(50) == 50);
+        wait.woke(false);
+    }
+    assert(wait.sleep_us(45000) == FlipWait::frame_us);
+    puts("PASS a flip is noticed in the vertical blank after its frame");
+}
+
 static void display_scaling() {
     using namespace pectin::display;
     constexpr Raster hd{1920, 1080, 7680}, qhd{2560, 1440, 10240};
@@ -502,6 +534,7 @@ int main() {
     underscan();
     cursor_scaling();
     cursor_plane();
+    flip_wait();
     swap_timing();
     software_frame();
     observations();
