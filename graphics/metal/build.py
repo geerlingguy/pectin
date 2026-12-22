@@ -144,6 +144,7 @@ exports:
     symbols:
       - _IOSurfaceCreate
       - _IOSurfaceSetValue
+      - _IOSurfaceRemoveValue
       - _IOSurfaceGetID
       - _IOSurfaceGetSeed
       - _IOSurfaceCopyValue
