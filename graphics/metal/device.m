@@ -11890,6 +11890,11 @@ extern id dispatch_data_create(const void *buffer, size_t size, id queue, id des
 }
 @end
 
+#if PECTIN_WINDFALL_DESKTOP
+/* windfall/renderer/metal/windfall_desktop.h, linked in by build.py; nil: keep this device */
+extern id windfall_desktop_device(mach_port_t port);
+#endif
+
 @implementation PectinV3DDevice
 PECTIN_RESOLVE_FALLBACK
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port { return [self initWithAcceleratorPort:port options:0]; }
@@ -11898,6 +11903,11 @@ PECTIN_RESOLVE_FALLBACK
     const char *prog = getprogname();
     if (prog && strcmp(prog, "WindowServer") == 0) {
         if (getenv("PECTIN_NO_METAL_WS")) { return nil; }
+        /* Windfall's desktop renderer, when it is switched on and running, draws on the AMD card instead. */
+#if PECTIN_WINDFALL_DESKTOP
+        id renderer = windfall_desktop_device(port);
+        if (renderer) return renderer;
+#endif
         gDev.isWindowServer = 1;
         gIsWindowServer = 1;
         /* One pipeline compile can use three cores. Leave time for WindowServer to render. */

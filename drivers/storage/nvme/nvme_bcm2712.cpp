@@ -19,6 +19,7 @@
 #include "power_plane.hpp"
 #include "media.hpp"
 #include "rp1_msi.hpp"
+#include "pcie1_devices.hpp"
 
 namespace pectin::nvme {
 
@@ -1598,6 +1599,11 @@ bool register_nvme() noexcept {
     if (id == 0xFFFFFFFFu || id == 0u || ((cls >> 8) & 0xFFFFFFu) != 0x010802u) {
         klog("[pectin:nvme] PCIe1 Gen%u x%u endpoint id=0x%08x class=0x%06x is not NVMe\n", link_gen, link_width,
              id, (cls >> 8) & 0xFFFFFFu);
+        if (id != 0xFFFFFFFFu && id != 0u) {
+            /* Firmware may have trained the link without programming window 0. */
+            pcie1_set_outbound_win(rc, 0u, kPcie1Win0CpuBase, kPcie1Win0PciBase, kPcie1Win0Size);
+            pci::publish_pcie1(rc, link_gen, link_width);
+        }
         return false;
     }
     const uint8_t rev_id = static_cast<uint8_t>(cls & 0xFFu);

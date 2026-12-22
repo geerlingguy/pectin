@@ -9,6 +9,7 @@ from notices import RESOURCE, runtime_notices
 
 PROJECT = Path(__file__).resolve().parents[2]
 SRC_M = Path(__file__).with_name("device.m")
+WINDFALL_M = PROJECT / "windfall/renderer/metal/MalumAltraMetal.m"
 GRAPHICS = PROJECT / "graphics"
 OUT = PROJECT / "build/graphics/out"
 NAME = "PectinMetal"
@@ -24,6 +25,10 @@ MFCS_LIB = OUT / "lib/libair2nir.a"
 MFCS_ZSTD = OUT / "obj/mfcs_zstd_stubs.o"
 MFCS_LLVM_LIST = OUT / "llvm-static.libs"
 LLVM_CONFIG = os.environ.get("LLVM_CONFIG", "/opt/homebrew/opt/llvm/bin/llvm-config")
+# Minimum macOS: 26, the version Homebrew's static LLVM libraries are built
+# for (with 15 here, ld64.lld warned once per LLVM object file). The code may
+# well run on older macOS versions, but it is only tested on macOS 27.
+MACOS_MIN = "26.0"
 for required in [*MFWS_LIBS, MFCS_LIB, MFCS_ZSTD, MFCS_LLVM_LIST]:
     if not required.is_file():
         raise FileNotFoundError(required)
@@ -76,6 +81,8 @@ exports:
       - _objc_getClass
       - _class_getInstanceMethod
       - _method_getImplementation
+      - _method_setImplementation
+      - _sel_registerName
       - _objc_alloc
       - _objc_alloc_init
       - _objc_retain
@@ -135,6 +142,9 @@ install-name: '/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurfa
 exports:
   - targets: [ arm64-macos, arm64e-macos ]
     symbols:
+      - _IOSurfaceCreate
+      - _IOSurfaceSetValue
+      - _IOSurfaceRemoveValue
       - _IOSurfaceGetID
       - _IOSurfaceGetSeed
       - _IOSurfaceIncrementUseCount
@@ -169,6 +179,25 @@ exports:
 ...
 """,
 }
+
+
+def desktop_renderer(res_inc: str) -> list[str]:
+    """Windfall's WindowServer device (the AMD card draws the desktop); used only while it is switched on."""
+    source = WINDFALL_M
+    if not source.is_file():
+        print("[METAL] no windfall submodule: building without the AMD desktop renderer")
+        return []
+    obj = WORK / "windfall_desktop.arm64.o"
+    subprocess.run([
+        CLANG, "-target", "arm64-apple-macos" + MACOS_MIN, "-mcpu=cortex-a76", "-x", "objective-c",
+        "-nostdinc", "-I", str(INC), "-I", str(source.parent), "-isystem", res_inc,
+        "-O2", "-fno-stack-protector", "-fno-builtin", "-fvisibility=hidden", "-w",
+        "-DTARGET_ALTRA=1", "-DWINDFALL_HOST_PECTIN=1",
+        "-fobjc-runtime=macosx-" + MACOS_MIN, "-fno-objc-arc",
+        "-fno-objc-msgsend-selector-stubs", "-fno-objc-msgsend-class-selector-stubs",
+        "-c", str(source), "-o", str(obj),
+    ], check=True)
+    return [str(obj)]
 
 
 def bundle_cdhash(arch: str) -> str:
@@ -226,7 +255,7 @@ size_t strlen(const char *s);
     arm64_bin = WORK / "device.arm64"
 
     subprocess.run([
-        CLANG, "-target", "arm64-apple-macos15.0", "-mcpu=cortex-a76", "-x", "objective-c",
+        CLANG, "-target", "arm64-apple-macos" + MACOS_MIN, "-mcpu=cortex-a76", "-x", "objective-c",
         "-nostdinc", "-I", str(INC), "-I", str(SRC_M.parent), "-isystem", res_inc,
         "-I", str(SRC_M.parent / "freestanding"),
         "-I", str(OUT / "generated"),
@@ -234,20 +263,22 @@ size_t strlen(const char *s);
         "-I", str(OUT.parent / "mesa/src"),
         "-O2", "-fno-stack-protector", "-fno-builtin",
         "-DPECTIN_GRAPHICS_DIAGNOSTICS=" + os.environ.get("PECTIN_GRAPHICS_DIAGNOSTICS", "0"),
-        "-fobjc-runtime=macosx-15.0", "-fno-objc-arc", "-fobjc-weak",
+        f"-DPECTIN_WINDFALL_DESKTOP={int(WINDFALL_M.is_file())}",
+        "-fobjc-runtime=macosx-" + MACOS_MIN, "-fno-objc-arc", "-fobjc-weak",
         # LLVM 22+ emits objc_msgSend$sel / objc_msgSendClass$sel$cls stubs; lld can't
         # synthesize the class variant. Disable both to get plain objc_msgSend calls.
         "-fno-objc-msgsend-selector-stubs", "-fno-objc-msgsend-class-selector-stubs",
         "-I", str(GRAPHICS / "compositor"), "-I", str(GRAPHICS / "compiler"),
         "-c", str(SRC_M), "-o", str(obj),
     ], check=True)
+    windfall_objs = desktop_renderer(res_inc)
     # Compile the same surface and buffer planner as the kernel driver.
     hevc_objs = []
     for c in [PROJECT / "drivers/video/hevc_layout.c",
               hevc / "plugin" / "hook.c", *(hevc / "src" / (n + ".c") for n in ("provider", "engine", "kept", "software", "sand", "kern_v3d")),
               *(hevc / "lib" / (n + ".c") for n in ("params", "slice", "decoder", "emit"))]:
         o = WORK / f"hevc_{c.stem}.arm64.o"
-        subprocess.run(["xcrun", "clang", "-std=gnu11", "-target", "arm64-apple-macos15.0", "-mcpu=cortex-a76", "-O2",
+        subprocess.run(["xcrun", "clang", "-std=gnu11", "-target", "arm64-apple-macos" + MACOS_MIN, "-mcpu=cortex-a76", "-O2",
             "-I", str(webkit),
             "-Wall", "-Wextra", "-Werror", "-fvisibility=hidden", "-fno-stack-protector", "-c", str(c), "-o", str(o)], check=True)
         hevc_objs.append(str(o))
@@ -272,9 +303,9 @@ size_t strlen(const char *s);
         str(rt / "lib" / "darwin" / "libclang_rt.osx.a")]
     print(f"[METAL] linking the V3D back end from {GRAPHICS}")
     subprocess.run([
-        LD64_LLD, "-arch", "arm64", "-platform_version", "macos", "15.0", "15.0",
+        LD64_LLD, "-arch", "arm64", "-platform_version", "macos", MACOS_MIN, MACOS_MIN,
         "-fixup_chains", "-bundle", "-adhoc_codesign",
-        str(obj), *hevc_objs,
+        str(obj), *windfall_objs, *hevc_objs,
         *link_libs, "-framework", "CoreFoundation",
         "-o", str(arm64_bin),
     ], check=True)
@@ -288,6 +319,17 @@ size_t strlen(const char *s);
     notices.parent.mkdir(exist_ok=True)
     notices.write_bytes(runtime_notices())
     exe = macos_dir / NAME
+    # Keep the binary this build replaces (the one a device may still have
+    # installed): kernel/build.py trusts these too, so a kernel rebuilt for
+    # another reason doesn't make the installed bundle untrusted (WindowServer
+    # refuses an untrusted PectinMetal and aborts at boot).
+    if exe.is_file():
+        previous = SCRATCH / "previous"
+        previous.mkdir(exist_ok=True)
+        old = exe.read_bytes()
+        (previous / f"{NAME}-{hashlib.sha256(old).hexdigest()[:12]}").write_bytes(old)
+        for stale in sorted(previous.glob(NAME + "-*"), key=lambda p: p.stat().st_mtime)[:-3]:
+            stale.unlink()
     build_slices(arm64_bin, exe)
     exe.chmod(0o755)
     subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none",

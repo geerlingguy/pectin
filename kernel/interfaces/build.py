@@ -52,6 +52,9 @@ SOURCES = [
     "act_led.cpp",
     "sdhci_bcm2712.cpp",
     "nvme_bcm2712.cpp",
+    "pcie1_devices.cpp",
+    "windfall_accel.cpp",
+    "atom_bios.cpp",
     "v3d71_hw.cpp",
     "v3d_service.cpp",
     "display_bcm2712.cpp",
@@ -299,7 +302,9 @@ def main() -> None:
     objs: list[Path] = []
     root = here.parents[1]
     source_dirs = [here.parent / "runtime", root / "platform/bcm2712",
-                   *sorted(d for d in (root / "drivers").rglob("*") if d.is_dir())]
+                   *sorted(d for d in (root / "drivers").rglob("*") if d.is_dir()),
+                   # Windfall (submodule), the AMD GPU driver shared with Malum: kernel module, ABI, Pectin's glue
+                   root / "windfall/kernel", root / "windfall/include", root / "windfall/hosts/pectin"]
     units = {}
     for directory in source_dirs:
         for unit in directory.iterdir():
@@ -343,15 +348,18 @@ def main() -> None:
     compact = {
         "header.cpp", "rp1.cpp", "registry.cpp", "rp1_msi.cpp", "pl011.cpp", "boot_device.cpp", "cam_rp1_csi.cpp", "cam_uvc_bridge.cpp",
         "vc_mailbox.cpp", "sysinfo_pi5.cpp", "bluetooth_cyw43455.cpp",
-        "hdmi_audio_bcm2712.cpp", "hdmi_audio_iokit.cpp",
+        "hdmi_audio_bcm2712.cpp", "hdmi_audio_iokit.cpp", "atom_bios.cpp",
         "pwrbtn_bcm2712.cpp", "rtc_bcm2712.cpp", "fan_rp1.cpp", "smc_pi5.cpp", "nvram_controller.cpp",
         "keystore_identity.cpp", "nvstore_ean.cpp",
+        # Cold paths also use -Oz so the AtomBIOS interpreter fits in the RX budget.
+        "pcie1_devices.cpp", "windfall_accel.cpp", "hdmi_kms_bcm2712.cpp",
+        "cyw43455_firmware.cpp", "cyw43455_link.cpp", "hevc_check.c", "hevc_regs.c", "hevc_layout.c",
     }
     size_opt_sources = {
-        "v3d_service.cpp", "v3d71_hw.cpp",
-        "cyw43455_firmware.cpp", "wifi_native_registry.cpp",
+        "v3d_service.cpp", "v3d71_hw.cpp", "sdhci_bcm2712.cpp", "sdio_bcm2712.cpp",
+        "wifi_native_registry.cpp",
         "wifi_native_join_worker.cpp", "wifi_native_wpa2.cpp",
-        "hevc_engine.cpp", "hevc_service.cpp", "hevc_check.c", "hevc_regs.c", "hevc_layout.c",
+        "hevc_engine.cpp", "hevc_service.cpp",
     }
     active_sources = [s for s in SOURCES if not (native_wifi and s == "cyw43455_debug.cpp")]
     for src_name in (*active_sources, *(NATIVE_WIFI_SOURCES if native_wifi else ())):
