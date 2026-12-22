@@ -98,5 +98,20 @@ bool direct_finish(void *task, uintptr_t owner, uint32_t sid, uint32_t index, bo
 /* the GPU queue: job 'seqno' is over. A picture swapped before that is shown now. */
 void direct_job_done(uint64_t seqno, bool ok) noexcept;
 IOMemoryDescriptor *retain_scanout_memory(uint32_t index) noexcept;
+/* The primary output's picture as scanned out now: physical address, raster and the frame its flip
+ * was armed in (changes with every flip). For root-only readers such as an external GPU mirror. */
+struct ScanoutView {
+    uint64_t phys;
+    uint32_t width, height, pitch, flip;
+    uint64_t cursor;          /* the hardware cursor's image (0: none), BGRA rows of cursor_pitch bytes */
+    int32_t cursor_x, cursor_y; /* its top left on the output, may be negative */
+    uint32_t cursor_w, cursor_h, cursor_pitch;
+    uint64_t swap;            /* the primary display's newest desktop swap: surface ID | swap count << 32 */
+};
+bool scanout_view(ScanoutView &out) noexcept;
+/* A mirror that writes its picture back to this display: the hidden buffer (`out.phys`, its index in `out.flip`),
+ * shown with scanout_flip(), given up with scanout_release(). Never waits. kUnavailable: no monitor to draw for;
+ * kBadState: the last flip is still armed, ask again; kBusy: no second buffer for this caller. */
+ScanoutResult scanout_mirror_target(uintptr_t owner, ScanoutView &out) noexcept;
 
 }  // namespace pectin::display

@@ -113,6 +113,7 @@ struct DisplayState {
     bool gamma_valid = false;
     bool hvs_cursor_ready = false;
     bool blanked = false;
+    bool cursor_soft = false;   /* no HVS output (headless): the cursor image is kept only for a mirror */
     uint32_t hvs_ch = 0u;
     uint32_t hvs_orig_dl = 0u;
     uint32_t hvs_active_slot = 0u;
@@ -167,6 +168,14 @@ uintptr_t g_dual_owner = 0;
 task_t g_dual_task = nullptr;
 bool g_dual_published = false;
 bool g_secondary_prepared = false;
+
+/* Last time an external mirror (the AMD card's desktop copy) asked for the scanout. */
+uint64_t g_mirror_seen_us = 0u;
+
+bool mirror_active() noexcept {
+    const uint64_t seen = __atomic_load_n(&g_mirror_seen_us, __ATOMIC_ACQUIRE);
+    return seen != 0u && now_usec() - seen < 5000000ULL;   /* the mirror polls at least once a second */
+}
 
 bool dual_displays_published() noexcept {
     return __atomic_load_n(&g_dual_published, __ATOMIC_ACQUIRE);
@@ -465,9 +474,27 @@ void hvs_cursor_init(DisplayState &d) noexcept {
         }
         klog("[pectin:hvs] No active C0 channel matched FB pa=0x%llx; HW cursor disabled\n",
              static_cast<unsigned long long>(d.fb.phys_addr));
+        /* No HDMI output (headless): keep the cursor image anyway, for a mirror (scanout_view) */
+        if (!d.cursor_memory.valid() && !d.pointer.pixels) {
+            auto *pixels = static_cast<uint32_t *>(kpi_IOMallocData(cursor::source_bytes));
+            if (pixels && d.cursor_memory.alloc(cursor::banks * cursor::bank_bytes, kHostPageSize)) {
+                mem_zero(pixels, cursor::source_bytes);
+                d.pointer.pixels = pixels;
+                d.cursor_soft = true;
+                klog("[pectin:hvs] headless: cursor kept for mirrors only\n");
+            } else if (pixels) {
+                kpi_IOFreeData(pixels, cursor::source_bytes);
+            }
+        }
         return;
     }
     if (d.cursor_memory.valid()) {
+        if (d.cursor_soft) {
+            /* first real output after a headless start: its filter was never written */
+            for (unsigned i = 0; i < hvs::filter_words; ++i)
+                g_hvs.wr32(kHvs6DlistOff + 4 * (filter_address(d.secondary) + i), hvs::coefficient_word(i));
+            d.cursor_soft = false;
+        }
         /* hot-plug re-init: same cursor buffer and image, new channel / primary plane */
         if (d.fb_lock) kpi_IOLockLock(d.fb_lock);
         d.hvs_cursor_ready = true;
@@ -1656,14 +1683,21 @@ static void submit_cursor(MfbUcState &client, const cursor::Update &update) noex
         const auto change = d.pointer.refresh(update, image);
         if (change != cursor::Snapshot::unchanged)
             commit_planes_locked(d, change == cursor::Snapshot::bitmap);
+    } else if (visible && d.cursor_soft) {
+        /* headless: only a mirror shows it, from bank 0 */
+        if (d.pointer.refresh(update, image) == cursor::Snapshot::bitmap)
+            d.pointer.upload(d.cursor_memory.as<volatile uint32_t>());
+        d.cursor_storage.current = 0;
     } else if (d.pointer.rect.width) {
         d.pointer.rect = {};
-        commit_planes_locked(d);
+        if (d.hvs_cursor_ready) commit_planes_locked(d);
     }
     kpi_IOLockUnlock(d.fb_lock);
     if (map) kpi_OSObject_release(reinterpret_cast<const OSObject *>(map));
     if (surface) kpi_OSObject_release(reinterpret_cast<const OSObject *>(surface));
 }
+
+static uint64_t g_desktop_swap; // ScanoutView::swap: tells a mirror which surface WindowServer has finished
 
 // macOS keeps the desktop's size for underscan and leaves the scaling to the display.
 static void place_desktop(DisplayState &d, scanout::Rect area) noexcept {
@@ -1706,6 +1740,10 @@ IOReturn handle_swap_submit(MfbUcState *st, const uint32_t *in, uint32_t in_size
             for (uint32_t layer = 1u; layer < cursor::layer; ++layer) {
                 if ((updates & ~disabled & (1u << layer)) && sids[layer]) return kIOReturnUnsupported;
             }
+        }
+        if ((updates & ~disabled & 1u) && sids[0] && !d.secondary) {
+            const uint64_t count = (__atomic_load_n(&g_desktop_swap, __ATOMIC_RELAXED) >> 32) + 1u;
+            __atomic_store_n(&g_desktop_swap, count << 32 | sids[0], __ATOMIC_RELEASE);
         }
         if ((updates & ~disabled & 1u) != 0u && sids[0] != 0u) place_desktop(d, scanout::destination(in, 0u));
         // Commit the hardware cursor plane before any blocking desktop VBlank/GPU wait
@@ -2585,9 +2623,13 @@ bool register_display() noexcept {
         (kr == kIOReturnSuccess && vid.v_baseAddr != 0ul && vid.v_baseAddr < 0x40000000ul &&
          vid.v_width >= 640ul && vid.v_height >= 480ul && vid.v_depth == 32ul &&
          vid.v_rowBytes >= vid.v_width * 4ul);
+    /* With no monitor the stage-1 console is a small placeholder: try a desktop-sized one first,
+     * which a mirror (the AMD card) can show. */
+    const bool headless_small = !g_primary.has_edid && !has_boot_res && stage1_valid &&
+                                (vid.v_width < req_w || vid.v_height < req_h);
     const bool stage1_matches =
-        stage1_valid && ((vid.v_width == req_w && vid.v_height == req_h) ||
-                         g_display_count >= 2u || hdmi_kms::is_supported());
+        stage1_valid && !headless_small &&
+        ((vid.v_width == req_w && vid.v_height == req_h) || g_display_count >= 2u || hdmi_kms::is_supported());
 
     mbox::FramebufferInfo fbi{};
     if (stage1_matches) {
@@ -2776,6 +2818,27 @@ bool register_display() noexcept {
                 g_primary.fb_dram = true;
                 g_primary.kms_active = false;
             }
+        }
+        /* No monitor and no firmware framebuffer: the desktop would be the bootloader's small
+         * console. Give it a 1920x1080 one in DRAM instead, which a mirror (the AMD card) can show. */
+        constexpr uint32_t kHeadlessW = 1920u, kHeadlessH = 1080u, kHeadlessStride = kHeadlessW * 4u;
+        if (!g_primary.has_edid && !g_primary.fb_is_firmware && g_kms_fb0.valid() &&
+            g_kms_fb0.size_bytes >= kHeadlessStride * kHeadlessH &&
+            (g_primary.fb.width < kHeadlessW || g_primary.fb.height < kHeadlessH)) {
+            klog("[pectin:display] headless: %ux%u console replaced by a %ux%u DRAM framebuffer at pa=0x%llx\n",
+                 g_primary.fb.width, g_primary.fb.height, kHeadlessW, kHeadlessH,
+                 static_cast<unsigned long long>(g_kms_fb0.phys));
+            if (g_primary.fb_md) kpi_OSObject_release(reinterpret_cast<const OSObject *>(g_primary.fb_md));
+            g_primary.fb = {g_kms_fb0.phys, kHeadlessW, kHeadlessH, kHeadlessStride,
+                            static_cast<uint32_t>(g_kms_fb0.size_bytes)};
+            g_primary.fb_md = reinterpret_cast<IOMemoryDescriptor *>(g_kms_fb0.desc);
+            kpi_OSObject_retain(reinterpret_cast<const OSObject *>(g_primary.fb_md));
+            g_primary.fb_frame_bytes = kHeadlessStride * kHeadlessH;
+            g_primary.fb_double_buffered = false;
+            g_primary.fb_back_idx = 0u;
+            g_primary.fb_dram = true;
+            g_primary.kms_active = false;
+            mem_zero(reinterpret_cast<void *>(g_kms_fb0.pixels), g_primary.fb_frame_bytes);
         }
     }
 
@@ -3198,6 +3261,28 @@ ScanoutResult scanout_flip(uintptr_t owner, uint32_t index, uint32_t *out_frame)
 
 void scanout_release(uintptr_t owner) noexcept {
     scanout_release_for_display(g_primary, owner);
+}
+
+bool scanout_view(ScanoutView &out) noexcept {
+    DisplayState &d = g_primary;
+    if (!d.fb.phys_addr) return false;
+    __atomic_store_n(&g_mirror_seen_us, now_usec(), __ATOMIC_RELEASE);
+    if (d.fb_lock) kpi_IOLockLock(d.fb_lock);
+    out.phys = d.scan_address && !d.scan_broken ? d.scan_address : d.fb.phys_addr;
+    const Raster r = d.scan_layout.width ? d.scan_layout : Raster{d.fb.width, d.fb.height, d.fb.stride};
+    out.width = r.width;
+    out.height = r.height;
+    out.pitch = r.pitch;
+    out.flip = d.scan_arm_frcnt;
+    const auto &c = d.pointer.rect;
+    out.cursor = (d.hvs_cursor_ready || d.cursor_soft) && d.cursor_memory.valid() && c.width > 0 && c.height > 0
+                     ? d.cursor_memory.phys + d.cursor_storage.current * cursor::bank_bytes : 0u;
+    out.cursor_x = c.x, out.cursor_y = c.y;
+    out.cursor_w = uint32_t(c.width), out.cursor_h = uint32_t(c.height);
+    out.cursor_pitch = cursor::row_bytes(uint32_t(c.width));
+    out.swap = __atomic_load_n(&g_desktop_swap, __ATOMIC_ACQUIRE);
+    if (d.fb_lock) kpi_IOLockUnlock(d.fb_lock);
+    return true;
 }
 
 IOMemoryDescriptor *retain_scanout_memory(uint32_t index) noexcept {
@@ -3692,6 +3777,7 @@ hotplug::Monitor g_mon{};
 uint32_t g_hp_port = 0u;          /* DDC port the monitor answered on last */
 bool g_hp_boot_port_known = false;
 uint32_t g_hp_quiet_logs = 0u;    /* rate limit for repeated "still no framebuffer" lines */
+bool g_hp_mirror_held = false;    /* no monitor, but kept connected because a mirror shows the desktop */
 uint32_t g_hp_mode_list_gen = 0u;
 bool g_edid_from_ddc = false;     /* the boot EDID came from the kext's own DDC read */
 
@@ -3887,7 +3973,8 @@ bool hp_connect(ConnectKind kind, uint32_t port, hotplug::EdidId &out_id) noexce
              g_primary.fb.width, g_primary.fb.height);
         realloc = true;
     }
-    if (kind == ConnectKind::kSwap && __atomic_load_n(&g_primary.digital_out_state, __ATOMIC_ACQUIRE) != 0u) {
+    if ((kind == ConnectKind::kSwap || (kind == ConnectKind::kFresh && g_hp_mirror_held)) &&
+        __atomic_load_n(&g_primary.digital_out_state, __ATOMIC_ACQUIRE) != 0u) {
         /* another monitor replaced this one between two polls: macOS first sees the old one go,
          * as with a real unplug, and stops presenting before the framebuffer may change */
         klog("[pectin:hotplug] monitor replaced: reporting the old one removed first\n");
@@ -4045,6 +4132,21 @@ void poll_dual_connector(DisplayState &d, hotplug::Monitor &monitor, uint32_t in
                               monitor.ok_streak >= hotplug::Monitor::kConnectConfirm;
     if (event == hotplug::Event::kNone && !confirm_base) return;
     auto *service = static_cast<IOService *>(d.mfb_instance);
+    if (event == hotplug::Event::kDisconnect && !d.secondary && mirror_active()) {
+        /* the AMD card still shows the desktop: macOS must keep drawing */
+        klog("[pectin:hotplug] HDMI%u monitor removed, but a mirror shows the desktop: staying connected\n", d.port);
+        g_hp_mirror_held = true;
+        return;
+    }
+    if (event == hotplug::Event::kConnect && !d.secondary &&
+        __atomic_load_n(&d.digital_out_state, __ATOMIC_ACQUIRE) != 0u) {
+        /* the mirror held a monitorless display: macOS sees it go first, as with a real unplug, so
+         * it resets the desktop and pointer bounds for the monitor's mode */
+        klog("[pectin:hotplug] monitor on HDMI%u replaces the mirror-held display: reporting it removed first\n", d.port);
+        g_hp_mirror_held = false;
+        hp_set_connection(0u);
+        kpi_IOSleep(1000u);
+    }
     uint8_t raw[256];
     uint32_t len = 0u;
     mbox::EdidMode mode;
@@ -4249,9 +4351,37 @@ void hp_thread(void *) noexcept {
                     g_secondary.has_edid ? hotplug::edid_id_from(g_secondary.edid_raw, g_secondary.port) : hotplug::EdidId{});
                 dual_started = true;
             }
+            {
+                const bool pri_conn = __atomic_load_n(&g_primary.digital_out_state, __ATOMIC_ACQUIRE) != 0u;
+                const bool mirror = mirror_active();
+                const bool absent = per_port[g_primary.port].state == hotplug::State::kAbsent;
+                if (absent && !pri_conn && mirror) {
+                    klog("[pectin:hotplug] no monitor on HDMI%u, but a mirror shows the desktop: display connected\n",
+                         g_primary.port);
+                    g_hp_mirror_held = true;
+                    hp_set_connection(1u);
+                } else if (absent && pri_conn && g_hp_mirror_held && !mirror) {
+                    klog("[pectin:hotplug] mirror stopped and no monitor: display disconnected\n");
+                    g_hp_mirror_held = false;
+                    hp_set_connection(0u);
+                }
+            }
             poll_dual_connector(g_primary, per_port[g_primary.port], elapsed);
             poll_dual_connector(g_secondary, per_port[g_secondary.port], elapsed);
             continue;
+        }
+        const bool connected_now = __atomic_load_n(&g_primary.digital_out_state, __ATOMIC_ACQUIRE) != 0u;
+        if (g_mon.state == hotplug::State::kAbsent) {
+            const bool mirror = mirror_active();
+            if (!connected_now && mirror) {
+                klog("[pectin:hotplug] no monitor, but a mirror shows the desktop: display connected\n");
+                g_hp_mirror_held = true;
+                hp_set_connection(1u);
+            } else if (connected_now && g_hp_mirror_held && !mirror) {
+                klog("[pectin:hotplug] mirror stopped and no monitor: display disconnected\n");
+                g_hp_mirror_held = false;
+                hp_set_connection(0u);
+            }
         }
         hotplug::EdidId seen{};
         uint32_t port = g_hp_port;
@@ -4276,6 +4406,7 @@ void hp_thread(void *) noexcept {
                 g_hp_port = port;
                 if (hp_connect(ConnectKind::kFresh, port, id)) {
                     g_mon.connected(id);
+                    g_hp_mirror_held = false;
                     g_hp_quiet_logs = 0u;
                 } else {
                     g_mon.scanout_failed(id.valid ? id : seen);
@@ -4302,6 +4433,12 @@ void hp_thread(void *) noexcept {
                 break;
             }
             case hotplug::Event::kDisconnect:
+                if (mirror_active()) {
+                    /* the AMD card still shows the desktop: macOS must keep drawing */
+                    klog("[pectin:hotplug] monitor removed, but a mirror shows the desktop: staying connected\n");
+                    g_hp_mirror_held = true;
+                    break;
+                }
                 hdmi_kms::receiver_detached(g_primary.port);
                 klog("[pectin:hotplug] monitor removed (DDC silent for %u polls): display disconnected\n",
                      hotplug::Monitor::kRemoveConfirm);
@@ -4331,6 +4468,28 @@ void start_hotplug_monitor(uint32_t mode_arg, bool edid_from_ddc, uint32_t ddc_p
     if (!mbox::is_ready() || !kpi_IOCreateThread(hp_thread, nullptr)) {
         klog("[pectin:hotplug] monitor watch thread not started (mailbox ready=%u)\n", mbox::is_ready() ? 1u : 0u);
     }
+}
+
+ScanoutResult scanout_mirror_target(uintptr_t owner, ScanoutView &out) noexcept {
+    DisplayState &d = g_primary;
+    if (__atomic_load_n(&g_hp_mirror_held, __ATOMIC_ACQUIRE) || !__atomic_load_n(&d.digital_out_state, __ATOMIC_ACQUIRE))
+        return ScanoutResult::kUnavailable;
+    /* not scanout_setup() without an output: it would give up on two buffers for good */
+    if (dual_swaps_active() || !d.hvs_cursor_ready || !scanout_setup(d)) return ScanoutResult::kBusy;
+    ScanoutResult r = ScanoutResult::kBusy;
+    kpi_IOLockLock(d.fb_lock);
+    if (d.hvs_cursor_ready && !d.scan_broken && d.scan1.valid() && (!d.scan_owner || d.scan_owner == owner)) {
+        d.scan_owner = owner;
+        r = ScanoutResult::kBadState;
+        if (scanout_latched_locked(d)) {
+            out.flip = d.scan_front ^ 1u;
+            out.phys = scan_phys(d, out.flip);
+            out.width = d.fb.width, out.height = d.fb.height, out.pitch = d.fb.stride;
+            r = ScanoutResult::kOk;
+        }
+    }
+    kpi_IOLockUnlock(d.fb_lock);
+    return r;
 }
 
 }  // namespace pectin::display

@@ -23,6 +23,8 @@ OUTPUT = Path(os.environ["PECTIN_OUTPUT"]).resolve()
 BOOT = OUTPUT / "BOOT"
 WORK = OUTPUT / "work"
 BUNDLE = OUTPUT / "Library/GPUBundles/PectinMetal.bundle"
+# The RX 460 Metal device (graphics/polaris/build.sh, from windfall/metal), trusted when it was built.
+POLARIS = ROOT / "build/polaris-metal/PectinPolaris.bundle/Contents/MacOS/PectinPolaris"
 CACHES = ("022-22150-178.dmg.aea", "141-12228-174.dmg.aea",
           "141-12293-176.dmg.aea", "141-12233-179.dmg")
 
@@ -83,7 +85,8 @@ def main():
     run("interfaces/build.py", "--kc-ref", translated, "--kc-in", shim,
         "--kc-out", drivers, "--build-dir", WORK / "objects")
     patch.finish(drivers, WORK / "vma2_arm64_e.img", linked)
-    records = [] if os.environ.get("PECTIN_SETUP") == "1" else profile["records"]
+    # Only a private profile lists extra signatures; the one setup installs has none.
+    records = [] if os.environ.get("PECTIN_SETUP") == "1" else profile.get("records", [])
     caches = [APPLE / (name + ".trustcache") for name in CACHES]
     common = ["--extra-args", profile["arguments"], "--sip-config", profile["configuration"],
               "--mem-gb", "3", "--product-name", "Raspberry Pi 5", "--soc-name", "Broadcom BCM2712",
@@ -91,7 +94,8 @@ def main():
     # Prepared disks carry their own GPT selector, independent of discovery order.
     run("pack.py", *common,
         "--trustcaches", ",".join(map(str, caches)),
-        "--extra-bins", BUNDLE / "Contents/MacOS/PectinMetal",
+        "--extra-bins", ",".join([str(BUNDLE / "Contents/MacOS/PectinMetal")] + ([str(POLARIS)] if POLARIS.is_file() else [])
+                                 + sorted(str(p) for p in (BUNDLE.parent / "previous").glob("PectinMetal-*"))),
         "--extra-cdhashes", ",".join(records), "--out", BOOT / "kernel_2712.img")
     shutil.copyfile(ROOT / "config/config.txt", BOOT / "config.txt")
     # Older builds staged a drive-specific command line here.

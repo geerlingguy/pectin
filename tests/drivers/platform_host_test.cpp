@@ -1,4 +1,5 @@
 #include "platform.hpp"
+#include "pcie_bars.hpp"
 
 #include <cassert>
 #include <cstdio>
@@ -121,6 +122,27 @@ static void verify_buffers() {
     }
 }
 
+static void verify_pcie_bars() {
+    using namespace pectin::platform::pcie;
+    // RX 460: BAR0 256 MiB 64-bit prefetch, BAR2 2 MiB 64-bit prefetch, BAR4 I/O, BAR5 256 KiB.
+    static_assert(decode_bar(0, 0, 0xc, 0xf000000c, 0xffffffff).size == 256ull << 20);
+    static_assert(decode_bar(0, 0, 0xc, 0xf000000c, 0xffffffff).wide);
+    static_assert(decode_bar(0, 0, 0xc, 0xf000000c, 0xffffffff).prefetch);
+    static_assert(decode_bar(0, 4, 0x1, 0xffffff01, 0).size == 0);
+    static_assert(decode_bar(0, 5, 0x0, 0xfffc0000, 0).size == 256u << 10);
+    static_assert(decode_bar(0, 1, 0x0, 0, 0).size == 0);
+    static_assert(bridge_memory_window(0x80000000, 0xffffffff) == 0xfff08000u);
+    Bar bars[] = {decode_bar(0, 5, 0, 0xfffc0000, 0), decode_bar(0, 2, 0xc, 0xffe0000c, 0xffffffff),
+                  decode_bar(0, 0, 0xc, 0xf000000c, 0xffffffff)};
+    const uint64_t end = assign_bars(bars, 3, 0x80000000, 0xffffffff);
+    assert(bars[0].index == 0 && bars[0].address == 0x80000000);
+    assert(bars[1].index == 2 && bars[1].address == 0x90000000);
+    assert(bars[2].index == 5 && bars[2].address == 0x90200000);
+    assert(end == 0x90240000);
+    Bar big[] = {decode_bar(0, 0, 0, 0x80000000, 0), decode_bar(0, 1, 0, 0x80000000, 0)};
+    assert(!assign_bars(big, 2, 0x80000000, 0xffffffff));
+}
+
 int main() {
     static_assert(!is_bcm2712_d0(0xd04170) && is_bcm2712_d0(0xd04171));
     static_assert(is_bcm2712_d0(0x180) && is_bcm2712_d0(0x1a0));
@@ -135,6 +157,7 @@ int main() {
         static_assert(pcie::link_speed_limit(nullptr, 0) == 2);
     }
     verify_windows();
+    verify_pcie_bars();
     verify_buffers();
     IOLock lock;
     { ScopedIoLock guard(&lock); ScopedIoLock empty(nullptr); assert(locks == 1); }

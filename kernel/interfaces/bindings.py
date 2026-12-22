@@ -140,6 +140,7 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     # IOUserClient, IOAccelerator, IOGPU, IOMobileFramebuffer, IOEthernetInterface
     ("kpi_IOUserClient_ctor", "__ZN12IOUserClientC2EPK11OSMetaClass"),
     ("kpi_IOUserClient_initWithTask4", "__ZN12IOUserClient12initWithTaskEP4taskPvjP12OSDictionary"),
+    ("kpi_IOUserClient_clientHasPrivilege", "__ZN12IOUserClient18clientHasPrivilegeEPvPKc"),
     ("kpi_IOUserClient_setAsyncReference64", "__ZN12IOUserClient19setAsyncReference64EPyP8ipc_portyyP4task"),
     ("kpi_IOUserClient_sendAsyncResult64WithOptions", "__ZN12IOUserClient28sendAsyncResult64WithOptionsEPyiS0_jj"),
     ("kpi_ipc_port_release_send", "_ipc_port_release_send"),
