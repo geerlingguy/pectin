@@ -344,7 +344,8 @@ def main() -> None:
         f"-I{build}",
     ]
     # Fit the drivers in the fixed image budget. Header and discovery code
-    # use -Oz, the V3D queue and service use -Os, and block I/O keeps -O2.
+    # use -Oz, the V3D queue and service use -Os. With the AMD driver built in,
+    # block I/O and the display have to use -Oz too.
     compact = {
         "header.cpp", "rp1.cpp", "registry.cpp", "rp1_msi.cpp", "pl011.cpp", "boot_device.cpp", "cam_rp1_csi.cpp", "cam_uvc_bridge.cpp",
         "vc_mailbox.cpp", "sysinfo_pi5.cpp", "bluetooth_cyw43455.cpp",
@@ -354,12 +355,13 @@ def main() -> None:
         # Cold paths also use -Oz so the AtomBIOS interpreter fits in the RX budget.
         "pcie1_devices.cpp", "windfall_accel.cpp", "hdmi_kms_bcm2712.cpp",
         "cyw43455_firmware.cpp", "cyw43455_link.cpp", "hevc_check.c", "hevc_regs.c", "hevc_layout.c",
+        "display_bcm2712.cpp", "nvme_bcm2712.cpp", "sdhci_bcm2712.cpp", "sdio_bcm2712.cpp",
+        "wifi_native_boot.cpp", "wifi_native_wpa2.cpp", "hevc_engine.cpp", "hevc_service.cpp",
     }
     size_opt_sources = {
-        "v3d_service.cpp", "v3d71_hw.cpp", "sdhci_bcm2712.cpp", "sdio_bcm2712.cpp",
+        "v3d_service.cpp", "v3d71_hw.cpp",
         "wifi_native_registry.cpp",
-        "wifi_native_join_worker.cpp", "wifi_native_wpa2.cpp",
-        "hevc_engine.cpp", "hevc_service.cpp",
+        "wifi_native_join_worker.cpp",
     }
     active_sources = [s for s in SOURCES if not (native_wifi and s == "cyw43455_debug.cpp")]
     for src_name in (*active_sources, *(NATIVE_WIFI_SOURCES if native_wifi else ())):
