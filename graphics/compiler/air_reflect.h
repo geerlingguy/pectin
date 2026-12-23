@@ -29,6 +29,7 @@ struct mf_air_type {
 struct mf_air_member {
    const char *name;
    uint32_t offset;
+   uint32_t id;                         /* in an argument buffer: [[id(n)]] */
    struct mf_air_type type;
 };
 

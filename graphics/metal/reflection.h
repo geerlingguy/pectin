@@ -51,7 +51,7 @@ static id reflect_struct(const struct mf_air_type *type) {
         id details = reflect_type(&member->type);
         members[i] = [[objc_getClass("MTLStructMemberInternal") alloc]
             initWithName:reflect_string(member->name) offset:member->offset dataType:member->type.data_type pixelFormat:0
-            aluType:0 indirectArgumentIndex:0 render_target:0 raster_order_group:0 details:details];
+            aluType:0 indirectArgumentIndex:member->id render_target:0 raster_order_group:0 details:details];
         [details release];
     }
     id result = [[objc_getClass("MTLStructTypeInternal") alloc] initWithMembers:members count:type->member_count

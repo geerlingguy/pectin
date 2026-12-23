@@ -1,6 +1,8 @@
 /* Shaders follow buffer addresses they read from an argument buffer, and a job lists the buffers that
- * useResource: named, as nothing else tells it what those addresses reach. */
+ * useResource: named, as nothing else tells it what those addresses reach. Textures and samplers in one
+ * get slots of their own, for the caller to bind. */
 #include "mfcs.c"
+#include "air_reflect.h"
 #include "mfv3d_offline.h"
 
 static struct mf_offline gpu;
@@ -111,11 +113,33 @@ main(void)
    }
 
    d.fs_name = "texture_fragment";
-   err[0] = 0;
    p = mfrp_pipeline_create(&d, err, sizeof(err));
-   CHECK(!p && strstr(err, "texture read from an argument buffer"), "texture in an argument buffer: %s", err);
+   CHECK(p, "textures: %s", err);
+   if (p) {
+      static const struct mfcs_arg_resource want[] = { { 24, 2, 0, 1 }, { 32, 2, 1, 0 }, { 48, 2, 2, 0 } };
+      struct mfcs_arg_resource r;
+      for (uint32_t i = 0; i < ARRAY_SIZE(want); i++)
+         CHECK(mfrp_pipeline_arg_resource(p, 1, i, &r) && r.offset == want[i].offset && r.buffer == want[i].buffer &&
+               r.slot == want[i].slot && r.sampler == want[i].sampler, "resource %u: offset %u, slot %u", i, r.offset, r.slot);
+      CHECK(!mfrp_pipeline_arg_resource(p, 1, ARRAY_SIZE(want), &r) && !mfrp_pipeline_arg_resource(p, 0, 0, &r),
+            "more resources than the function reads");
+      CHECK(p->fs.tex_mask == 7 && p->fs.smp_mask == 1, "textures 0x%x, samplers 0x%x", p->fs.tex_mask, p->fs.smp_mask);
+      struct rp_key key = {0};
+      CHECK(rp_get_variant(p, &key, err, sizeof(err)), "textures: %s", err);
+      mfrp_pipeline_destroy(p);
+   }
+   d.fs_name = "indexed_fragment";
+   p = mfrp_pipeline_create(&d, err, sizeof(err));
+   CHECK(!p && strstr(err, "not at a fixed place"), "a texture chosen by the draw: %s", err);
+
+   struct mf_air_reflection *rf = mf_air_reflect(bc, size, "texture_fragment", err, sizeof(err));
+   const struct mf_air_type *t = rf && rf->count ? &rf->bindings[0].type : NULL;
+   CHECK(t && t->member_count == 4 && t->members[1].id == 1 && t->members[2].id == 200 &&
+         t->members[2].type.data_type == 59 && t->members[3].id == 201 && t->members[3].type.member_count == 1 &&
+         t->members[3].type.members[0].type.data_type == 58, "reflection of an argument buffer: %s", err);
+   mf_air_reflection_free(rf);
 
    if (!failures)
-      puts("PASS buffer addresses in argument buffers, in kernels and vertex functions");
+      puts("PASS buffer addresses, textures and samplers in argument buffers");
    return failures != 0;
 }

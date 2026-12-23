@@ -3,7 +3,8 @@
  * !air.vertex, !air.fragment and !air.kernel hold { function, outputs, inputs }. An input is
  * { argument, kind, key, values, ... }. "air.location_index" has two values, index and count.
  * "air.struct_type_info" has a node with { offset, size, array length, type, name } for every field.
- * A field that is a struct has the same key and its node in front of it. */
+ * A field that is a struct has the same key and its node in front of it. A field of an argument buffer has
+ * "air.indirect_argument" behind it: with its [[id(n)]] if it is a struct, else with a node like an input's. */
 #include "air_reflect.h"
 #include "air_metadata.h"
 
@@ -83,6 +84,23 @@ describe_value(struct reflection *r, struct mf_air_type *type, const char *name,
 }
 
 static void
+describe_argument(struct mf_air_member *m, LLVMValueRef node)
+{
+   LLVMValueRef ops[MAX_OPS];
+   const unsigned n = LLVMIsAMDNode(node) ? md_ops(node, ops) : 0;
+   m->id = n ? 0 : (uint32_t)md_int(node, 0);
+   for (unsigned i = 2; i + 1 < n; i++) {
+      if (md_is(ops[i], "air.location_index")) {
+         m->id = (uint32_t)md_int(ops[i + 1], 0);
+         break;
+      }
+   }
+   if (n > 1 && m->type.data_type == DT_NONE)
+      m->type.data_type = md_is(ops[1], "air.texture") ? DT_TEXTURE : md_is(ops[1], "air.sampler") ? DT_SAMPLER
+                          : md_is(ops[1], "air.buffer") ? DT_POINTER : DT_NONE;
+}
+
+static void
 describe_struct(struct reflection *r, struct mf_air_type *type, const char *name, LLVMValueRef node, int depth)
 {
    type->data_type = DT_STRUCT;
@@ -120,6 +138,10 @@ describe_struct(struct reflection *r, struct mf_air_type *type, const char *name
          m->type.element = element->data_type == DT_STRUCT ? element : NULL;
       } else {
          describe_value(r, &m->type, tname, fields, depth + 1);
+      }
+      if (i + 1 < n && md_is(ops[i], "air.indirect_argument")) {
+         describe_argument(m, ops[i + 1]);
+         i += 2;
       }
    }
    type->members = members;

@@ -626,6 +626,22 @@ mfcs_pipeline_reads_addresses(const struct mfcs_pipeline *p)
    return p && p->info.reads_addresses;
 }
 
+static int
+arg_resource(const struct mf_air_info *info, uint32_t i, struct mfcs_arg_resource *out)
+{
+   if (i >= info->arg_resource_count)
+      return 0;
+   const struct mf_air_arg_resource *r = &info->arg_resources[i];
+   *out = (struct mfcs_arg_resource){ .offset = r->offset, .buffer = r->buffer, .slot = r->slot, .sampler = r->sampler };
+   return 1;
+}
+
+int
+mfcs_pipeline_arg_resource(const struct mfcs_pipeline *p, uint32_t i, struct mfcs_arg_resource *out)
+{
+   return arg_resource(&p->info, i, out);
+}
+
 void
 mfcs_pipeline_set_exact_sampling(struct mfcs_pipeline *p, uint32_t tex_mask)
 {
@@ -5144,6 +5160,12 @@ rp_clone_template(const struct rp_stage *stage)
    return nir_deserialize(NULL, stage->options, &reader);
 }
 
+int
+mfrp_pipeline_arg_resource(const struct mfrp_pipeline *p, int stage, uint32_t i, struct mfcs_arg_resource *out)
+{
+   return arg_resource(stage ? &p->fs.info : &p->vs.info, i, out);
+}
+
 static void
 rp_destroy_locked(struct mfrp_pipeline *p)
 {
@@ -5342,6 +5364,11 @@ rp_translate(struct mfrp_pipeline *p, const struct mfrp_pipeline_desc *d, char *
       return false;
    if (p->vs.info.stage != MESA_SHADER_VERTEX || p->fs.info.stage != MESA_SHADER_FRAGMENT) {
       snprintf(err, err_size, "%s / %s are not a vertex and a fragment function", d->vs_name, d->fs_name);
+      return false;
+   }
+   if (d->defer_translation && (p->vs.info.arg_resource_count || p->fs.info.arg_resource_count)) {
+      /* the compositor's draws do not look them up */
+      snprintf(err, err_size, "%s: textures in an argument buffer", p->name);
       return false;
    }
    for (unsigned i = 0; i < 8; i++) {

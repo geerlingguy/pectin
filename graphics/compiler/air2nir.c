@@ -50,7 +50,8 @@ struct aval {
    unsigned res;          /* buffer / texture / sampler slot */
    nir_def *offset;       /* AV_PTR_* byte offset (32-bit) */
    nir_def *nn;           /* AV_PTR_* that may be null (a select / phi with a null side): 1-bit
-                           * "not null"; loads through it read 0 when null. NULL = never null */
+                           * "not null"; loads through it read 0 when null. NULL = never null.
+                           * AV_TEXTURE from an argument buffer: always set */
    nir_variable *priv;    /* AV_PTR_PRIV: the uint[] variable backing the alloca */
    uint64_t cand;         /* AV_PTR_SSBO: the buffers (bits) a run-time choice (select / phi of pointers
                            * into different buffers) can point into; 0 = always 'res' */
@@ -3908,6 +3909,10 @@ emit_call(struct ctx *c, LLVMValueRef inst)
    }
    if (starts(name, "air.is_null_texture_") || starts(name, "air.is_null_depth_")) {
       struct aval *tex = get(c, LLVMGetOperand(inst, 0));
+      if (tex && tex->kind == AV_TEXTURE && tex->nn) {   /* in an argument buffer */
+         set_def(c, inst, nir_inot(b, tex->nn));
+         return;
+      }
       set_def(c, inst, nir_imm_bool(b, !tex || tex->kind == AV_NULL_PTR ||
                                        tex->kind != AV_TEXTURE || tex->res == ~0u));
       return;
@@ -4373,6 +4378,58 @@ opaque_use(LLVMValueRef v, unsigned depth)
    return NULL;
 }
 
+/* The value of an address computed from constants only. */
+static bool
+constant_offset(nir_scalar s, uint32_t *value)
+{
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_is_const(s)) {
+      *value = nir_scalar_as_uint(s);
+      return true;
+   }
+   uint32_t x, y;
+   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_iadd ||
+       !constant_offset(nir_scalar_chase_alu_src(s, 0), &x) || !constant_offset(nir_scalar_chase_alu_src(s, 1), &y))
+      return false;
+   *value = x + y;
+   return true;
+}
+
+/* A texture or sampler in an argument buffer gets a slot of its own (mf_air_info.arg_resources). */
+static void
+load_resource(struct ctx *c, LLVMValueRef inst, const struct aval *p, bool sampler)
+{
+   struct mf_air_info *info = c->info;
+   const char *what = sampler ? "sampler" : "texture";
+   uint32_t offset;
+   if ((p->kind != AV_PTR_UBO && p->kind != AV_PTR_SSBO) || p->cand || p->res >= 31 ||
+       !constant_offset(nir_get_scalar(p->offset, 0), &offset)) {
+      fail(c, "%s read from an argument buffer that is not at a fixed place", what);
+      return;
+   }
+   uint32_t slot = ~0u;
+   for (uint32_t i = 0; i < info->arg_resource_count; i++) {
+      const struct mf_air_arg_resource *r = &info->arg_resources[i];
+      if (r->sampler == sampler && r->buffer == p->res && r->offset == offset)
+         slot = r->slot;
+   }
+   if (slot == ~0u) {
+      uint32_t *mask = sampler ? &info->sampler_mask : &info->texture_mask;
+      if ((*mask & 0xffff) == 0xffff) {
+         fail(c, "more than 16 %ss, with those in argument buffers", what);
+         return;
+      }
+      slot = ffs(~*mask) - 1;
+      *mask |= 1u << slot;
+      info->arg_resources[info->arg_resource_count++] =
+         (struct mf_air_arg_resource){ .offset = offset, .buffer = p->res, .slot = slot, .sampler = sampler };
+   }
+   struct aval *a = new_val(c, inst, sampler ? AV_SAMPLER : AV_TEXTURE);
+   a->res = slot;
+   if (!sampler)
+      a->nn = nir_ine_imm(&c->b, load_ptr(c, p, 1, 32, 4), 0);
+}
+
 static void
 emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
 {
@@ -4729,7 +4786,7 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
       if (is_mem_ptr(p) && LLVMGetTypeKind(LLVMTypeOf(inst)) == LLVMPointerTypeKind) {
          const char *what = opaque_use(inst, 0);
          if (what) {
-            fail(c, "%s read from an argument buffer not supported yet", what);
+            load_resource(c, inst, p, !strcmp(what, "sampler"));
             break;
          }
          /* the high word of an address is always 0 */

@@ -167,6 +167,13 @@ uint32_t mfcs_pipeline_tile_rt_mask(const struct mfcs_pipeline *p);
 uint32_t mfcs_pipeline_tex_write_mask(const struct mfcs_pipeline *p);
 /* its kernel reads pointers from an argument buffer: mfcs_bindings.used matters */
 int mfcs_pipeline_reads_addresses(const struct mfcs_pipeline *p);
+/* Texture or sampler number i that the function reads from the argument buffer bound at 'buffer', 'offset' bytes
+ * into the binding: the caller looks it up there and binds it at 'slot', which no argument uses. 0: there is no i. */
+struct mfcs_arg_resource {
+   uint32_t offset;
+   uint8_t buffer, slot, sampler;
+};
+int mfcs_pipeline_arg_resource(const struct mfcs_pipeline *p, uint32_t i, struct mfcs_arg_resource *out);
 /* Texture slots (bit t = texture(t)) this pipeline must read at full precision: a sampled
  * format whose TMU result is not exact - RGB10A2 and the 16-bit float formats come back as fp16
  * values, filtered in fp16 - is read and filtered in the shader in fp32 instead (the path
@@ -405,6 +412,9 @@ struct mfrp_draw {
    struct mfcs_buffer index;  /* index buffer (handle/va/offset) */
    int32_t base_vertex;
 };
+
+/* as mfcs_pipeline_arg_resource, for a stage: 0 vertex, 1 fragment */
+int mfrp_pipeline_arg_resource(const struct mfrp_pipeline *p, int stage, uint32_t i, struct mfcs_arg_resource *out);
 
 struct mfrp_pass;
 struct mfrp_pass *mfrp_pass_begin(const struct mfrp_pass_desc *d, char *err, size_t err_size);
