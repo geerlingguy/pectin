@@ -122,7 +122,7 @@ define void @pointer_kernel(ptr addrspace(2) %a, i32 %id) {
 !33 = !{i32 1, !"air.indirect_constant", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"scale"}
 !34 = !{i32 2, !"air.sampler", !"air.location_index", i32 200, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"textureSampler"}
 !35 = !{i32 0, i32 8, i32 0, !"texture2d<float, sample>", !"storage", !"air.indirect_argument", !36}
-!36 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"storage"}
+!36 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 3, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"storage"}
 
 !20 = !{ptr @pointer_kernel, !12, !21}
 !21 = !{!4, !22}

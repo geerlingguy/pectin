@@ -88,16 +88,23 @@ describe_argument(struct mf_air_member *m, LLVMValueRef node)
 {
    LLVMValueRef ops[MAX_OPS];
    const unsigned n = LLVMIsAMDNode(node) ? md_ops(node, ops) : 0;
+   uint32_t count = 1;
    m->id = n ? 0 : (uint32_t)md_int(node, 0);
    for (unsigned i = 2; i + 1 < n; i++) {
       if (md_is(ops[i], "air.location_index")) {
          m->id = (uint32_t)md_int(ops[i + 1], 0);
+         count = i + 2 < n ? (uint32_t)md_int(ops[i + 2], 1) : 1;
          break;
       }
    }
    if (n > 1 && m->type.data_type == DT_NONE)
       m->type.data_type = md_is(ops[1], "air.texture") ? DT_TEXTURE : md_is(ops[1], "air.sampler") ? DT_SAMPLER
                           : md_is(ops[1], "air.buffer") ? DT_POINTER : DT_NONE;
+   if (count > 1 && m->type.data_type >= DT_TEXTURE && m->type.data_type <= DT_POINTER) {
+      m->type.element_type = m->type.data_type;
+      m->type.data_type = DT_ARRAY;
+      m->type.length = count;
+   }
 }
 
 static void

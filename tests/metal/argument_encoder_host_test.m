@@ -5,6 +5,7 @@
 #import <objc/runtime.h>
 #include <dlfcn.h>
 
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 static int fails = 0;
 #define CHECK(c, ...) do { if (c) printf("ok   " __VA_ARGS__); else { printf("FAIL " __VA_ARGS__); ++fails; } printf("\n"); } while (0)
 

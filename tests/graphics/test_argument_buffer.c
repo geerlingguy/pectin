@@ -136,7 +136,8 @@ main(void)
    const struct mf_air_type *t = rf && rf->count ? &rf->bindings[0].type : NULL;
    CHECK(t && t->member_count == 4 && t->members[1].id == 1 && t->members[2].id == 200 &&
          t->members[2].type.data_type == 59 && t->members[3].id == 201 && t->members[3].type.member_count == 1 &&
-         t->members[3].type.members[0].type.data_type == 58, "reflection of an argument buffer: %s", err);
+         t->members[3].type.members[0].type.data_type == 2 && t->members[3].type.members[0].type.element_type == 58 &&
+         t->members[3].type.members[0].type.length == 3, "reflection of an argument buffer: %s", err);
    mf_air_reflection_free(rf);
 
    if (!failures)
