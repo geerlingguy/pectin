@@ -620,6 +620,12 @@ mfcs_pipeline_tex_write_mask(const struct mfcs_pipeline *p)
    return p ? p->tex_write_mask : 0;
 }
 
+int
+mfcs_pipeline_reads_addresses(const struct mfcs_pipeline *p)
+{
+   return p && p->info.reads_addresses;
+}
+
 void
 mfcs_pipeline_set_exact_sampling(struct mfcs_pipeline *p, uint32_t tex_mask)
 {
@@ -4631,6 +4637,20 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
       if (!(p->tex_write_mask & (1u << t)) && (MFCS_TEX_SSBO_BASE + t) < 64)
          d.ssbo_readonly_mask |= 1ull << (MFCS_TEX_SSBO_BASE + t);
    }
+   struct mf_bo *used_wraps = NULL, **used = NULL;
+   if (ok && p->info.reads_addresses && bind->used_count) {
+      used_wraps = calloc(bind->used_count, sizeof(*used_wraps));
+      used = calloc(bind->used_count, sizeof(*used));
+      if (!used_wraps || !used) {
+         snprintf(err, err_size, "out of memory");
+         ok = 0;
+      }
+      for (uint32_t i = 0; ok && i < bind->used_count; i++)
+         used[i] = wrap_bo_ex(&used_wraps[i], bind->used[i].handle, bind->used[i].va, ~0u, false, false);
+      d.used = used;
+      d.used_count = ok ? bind->used_count : 0;
+      d.used_written = p->info.writes_addresses;
+   }
    struct cs_shadow_ref cs_sh[MF_CS_MAX_TEXTURES];
    uint32_t ncs_sh = 0;
    memset(cs_sh, 0, sizeof(cs_sh));
@@ -4702,6 +4722,8 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
    }
    for (uint32_t k = 0; k < ncs_sh; k++)
       shadow_ref_release_locked(&cs_sh[k]);
+   free(used_wraps);
+   free(used);
    if (ok && p->tex_write_mask) {
       for (unsigned t = 0; t < MFCS_MAX_TEXTURES; t++)
          if ((p->tex_write_mask & (1u << t)) && bind->textures[t].handle)
@@ -8993,7 +9015,7 @@ mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct m
       }
    }
 
-   struct mf_bo **ubos = NULL;
+   struct mf_bo **ubos = NULL, **used = NULL;
    uint32_t *offs = NULL;
    {
       struct mf_bo *tb;
@@ -9055,6 +9077,18 @@ mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct m
    d.ubos = ubos;
    d.ubo_offsets = offs;
    d.ubo_count = RP_NUM_UBOS;
+   if ((p->vs.info.reads_addresses || p->fs.info.reads_addresses) && st->used_count) {
+      used = calloc(st->used_count, sizeof(*used));
+      for (uint32_t i = 0; used && i < st->used_count; i++)
+         if (!(used[i] = rp_wrap_buffer(ps, &st->used[i], p->vs.read_only && p->fs.read_only)))
+            break;
+      if (!used || !used[st->used_count - 1]) {
+         snprintf(err, err_size, "out of memory");
+         goto out_free;
+      }
+      d.used = used;
+      d.used_count = st->used_count;
+   }
    if (g_log) {
       char tl[256];
       size_t n = 0;
@@ -9293,6 +9327,7 @@ mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct m
    ret = 1;
 out_free:
    free(ubos);
+   free(used);
    free(offs);
 out:
    if (!ret) {

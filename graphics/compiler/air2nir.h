@@ -123,6 +123,9 @@ struct mf_air_info {
    bool writes_layer, reads_layer;
    /* vertex: writes [[point_size]]; fragment: reads [[point_coord]] */
    bool writes_point_size, reads_point_coord;
+   /* reads pointers from an argument buffer (loads go to GPU addresses, not to the buffers bound);
+    * writes_addresses: a kernel that also stores through them */
+   bool reads_addresses, writes_addresses;
 };
 
 /* Translate function 'name' of one AIR bitcode module. Returns NULL and a

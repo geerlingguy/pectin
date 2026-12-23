@@ -900,6 +900,8 @@ mf_job_draw_new_bos(const struct mf_job *job, const struct mf_draw *draw)
    }
    note_bo(&nb, draw->vb.bo);
    note_bo(&nb, draw->index_bo);
+   for (uint32_t i = 0; i < draw->used_count; i++)
+      note_bo(&nb, draw->used[i]);
    return nb.fresh;
 }
 
@@ -1454,6 +1456,8 @@ mf_job_draw(struct mf_job *job, const struct mf_draw *draw)
    }
    if (draw->vb.bo)
       mf_job_add_bo(job, draw->vb.bo);
+   for (uint32_t i = 0; i < draw->used_count; i++)
+      mf_job_add_bo(job, draw->used[i]);
 
    /* Per-draw binning state (v3dvx_cmd_buffer.c / v3dx_emit.c subsets). */
    struct mf_cl *bcl = &job->bcl;
@@ -2953,6 +2957,15 @@ mf_compute_run(struct mf_device *dev, const struct mf_compute_dispatch *disp)
          ok = false;
          break;
       }
+   }
+
+   for (uint32_t i = 0; ok && i < disp->used_count; i++) {
+      csd_add_bo(&sub, disp->used[i], disp->used_written, csd_bos);
+      ok = false;
+      for (uint32_t k = 0; k < sub.bo_handle_count && !ok; k++)
+         ok = sub.bo_handles[k] == disp->used[i]->handle;
+      if (!ok)
+         fprintf(stderr, "mfv3d csd: more than %u buffers\n", MF_MAX_JOB_BOS);
    }
 
    if (ok) {

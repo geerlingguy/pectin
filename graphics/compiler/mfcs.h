@@ -115,6 +115,10 @@ struct mfcs_bindings {
    struct mfcs_sampler samplers[MFCS_MAX_SAMPLERS];
    uint32_t imageblock_width, imageblock_height; /* setImageblockWidth:height: (0 = tg/min) */
    uint32_t threadgroup_length[MFCS_MAX_TG_BUFFERS]; /* setThreadgroupMemoryLength:atIndex: (bytes) */
+   /* buffers a function can reach only through an argument buffer (useResource:): the job synchronises
+    * them like the bound ones, but nothing points the shader at them */
+   const struct mfcs_buffer *used;
+   uint32_t used_count;
 };
 
 struct mfcs_pipeline;
@@ -161,6 +165,8 @@ uint32_t mfcs_pipeline_imageblock_pixel_bytes(const struct mfcs_pipeline *p);
 uint32_t mfcs_pipeline_tile_rt_mask(const struct mfcs_pipeline *p);
 #define MFCS_TILE_RT_SLOT(n) (15u - (n))   /* = air2nir.h MF_AIR_TILE_RT_SLOT */
 uint32_t mfcs_pipeline_tex_write_mask(const struct mfcs_pipeline *p);
+/* its kernel reads pointers from an argument buffer: mfcs_bindings.used matters */
+int mfcs_pipeline_reads_addresses(const struct mfcs_pipeline *p);
 /* Texture slots (bit t = texture(t)) this pipeline must read at full precision: a sampled
  * format whose TMU result is not exact - RGB10A2 and the 16-bit float formats come back as fp16
  * values, filtered in fp16 - is read and filtered in the shader in fp32 instead (the path
@@ -385,6 +391,9 @@ struct mfrp_draw_state {
    /* A large fragment function may use a version of itself in which the values that are 0 or 1 in this draw's buffers
     * are compiled in. It draws the same, and until such a version is ready the draw uses the general one. */
    uint8_t fs_values;
+   /* as mfcs_bindings.used, for both stages */
+   const struct mfcs_buffer *used;
+   uint32_t used_count;
 };
 
 struct mfrp_draw {

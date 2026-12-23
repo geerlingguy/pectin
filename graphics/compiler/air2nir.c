@@ -33,6 +33,8 @@ enum aval_kind {
    AV_PTR_SSBO,
    AV_PTR_SHARED,
    AV_PTR_PRIV,      /* thread-private memory (alloca): words of a function_temp array */
+   AV_PTR_GLOBAL,    /* a pointer read from an argument buffer: 'offset' is the GPU address (V3D's
+                      * address space is 32 bits), 0 = null */
    AV_NULL_PTR,
    AV_TEXTURE,
    AV_SAMPLER,
@@ -60,7 +62,7 @@ static bool
 is_mem_ptr(const struct aval *a)
 {
    return a && (a->kind == AV_PTR_UBO || a->kind == AV_PTR_SSBO || a->kind == AV_PTR_SHARED ||
-                a->kind == AV_PTR_PRIV);
+                a->kind == AV_PTR_PRIV || a->kind == AV_PTR_GLOBAL);
 }
 
 /* 1-bit "pointer is not null" of a memory or null pointer */
@@ -69,6 +71,8 @@ ptr_nn(nir_builder *b, const struct aval *a)
 {
    if (a->kind == AV_NULL_PTR)
       return nir_imm_false(b);
+   if (a->kind == AV_PTR_GLOBAL)
+      return nir_ine_imm(b, a->offset, 0);
    return a->nn ? a->nn : nir_imm_true(b);
 }
 
@@ -592,7 +596,7 @@ static const char *
 aval_kind_name(const struct aval *a)
 {
    static const char *const names[] = { "value", "struct", "UBO pointer", "SSBO pointer", "threadgroup pointer",
-                                        "private pointer", "null pointer", "texture", "sampler" };
+                                        "private pointer", "address", "null pointer", "texture", "sampler" };
    return a && (unsigned)a->kind < sizeof(names) / sizeof(names[0]) ? names[a->kind] : "?";
 }
 
@@ -842,7 +846,8 @@ bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md)
       if (argi < 64 && (!strcmp(kind, "air.threadgroup_position_in_grid") || !strcmp(kind, "air.threads_per_threadgroup") ||
                         !strcmp(kind, "air.threadgroups_per_grid") || !strcmp(kind, "air.threads_per_grid") ||
                         !strcmp(kind, "air.threads_per_simdgroup") || !strcmp(kind, "air.simdgroups_per_threadgroup") ||
-                        !strcmp(kind, "air.buffer") || !strcmp(kind, "air.texture") || !strcmp(kind, "air.sampler") ||
+                        !strcmp(kind, "air.buffer") || !strcmp(kind, "air.indirect_buffer") ||
+                        !strcmp(kind, "air.texture") || !strcmp(kind, "air.sampler") ||
                         !strcmp(kind, "air.imageblock")))
          c->s32_uniform_args |= 1ull << argi;   /* (a buffer argument: its address) */
       int li = md_find(ops, n, "air.location_index");
@@ -861,7 +866,9 @@ bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md)
          c->info->vertex_input_mask |= 1u << loc;
          c->info->vertex_input_components[loc] = glsl_get_vector_elements(gt);
          new_val(c, arg, AV_VALUE)->def = io_load(c, var, ty);
-      } else if (!strcmp(kind, "air.buffer")) {
+      } else if (!strcmp(kind, "air.buffer") || !strcmp(kind, "air.indirect_buffer")) {
+         /* an argument buffer (air.indirect_buffer) is bound like any buffer; the pointers in it are
+          * GPU addresses (AV_PTR_GLOBAL) */
          int as = md_find(ops, n, "air.address_space");
          const int64_t space = as >= 0 ? md_int(ops[as + 1], 0) : -1;
          /* constant buffers (addrspace 2) become UBOs; device buffers (addrspace 1)
@@ -1301,11 +1308,21 @@ priv_store(struct ctx *c, const struct aval *p, nir_def *val)
    }
 }
 
+static nir_def *
+global_addr(nir_builder *b, const struct aval *p)
+{
+   return nir_vec2(b, p->offset, nir_imm_int(b, 0));
+}
+
 /* Store 'val' through a device / threadgroup / thread-private pointer. */
 static void
 store_ptr(struct ctx *c, struct aval *p, nir_def *val, unsigned align)
 {
    nir_builder *b = &c->b;
+   if (p->kind == AV_PTR_GLOBAL && b->shader->info.stage != MESA_SHADER_COMPUTE) {
+      fail(c, "store through a pointer from an argument buffer outside a kernel");
+      return;
+   }
    if (p->nn) {
       /* would need a branch around the store; the translator emits unstructured
        * NIR here, so it is reported rather than written to the wrong buffer */
@@ -1324,6 +1341,12 @@ store_ptr(struct ctx *c, struct aval *p, nir_def *val, unsigned align)
       nir_store_shared(b, val, p->offset,
                        .write_mask = nir_component_mask(val->num_components),
                        .align_mul = align ? align : 4, .align_offset = 0);
+   } else if (p->kind == AV_PTR_GLOBAL) {
+      nir_store_global_2x32(b, val, global_addr(b, p),
+                            .write_mask = nir_component_mask(val->num_components),
+                            .align_mul = align ? align : 4, .align_offset = 0);
+      b->shader->info.writes_memory = true;
+      c->info->writes_addresses = true;
    } else {
       nir_store_ssbo(b, val, nir_imm_int(b, p->res), p->offset,
                      .write_mask = nir_component_mask(val->num_components),
@@ -1342,6 +1365,8 @@ load_ptr(struct ctx *c, const struct aval *p, unsigned n, unsigned bits, unsigne
       ld = priv_load(c, p, n, bits);
    } else if (p->kind == AV_PTR_SHARED) {
       ld = nir_load_shared(b, n, bits, p->offset, .align_mul = align ? align : 4, .align_offset = 0);
+   } else if (p->kind == AV_PTR_GLOBAL) {
+      ld = nir_load_global_2x32(b, n, bits, global_addr(b, p), .align_mul = align ? align : 4, .align_offset = 0);
    } else if (p->kind == AV_PTR_SSBO && p->cand) {
       /* read every buffer it can be (the ones it is not at offset 0) and keep the right value */
       ld = NULL;
@@ -1412,7 +1437,8 @@ emit_mem_intrinsic(struct ctx *c, LLVMValueRef inst, const char *name)
    /* nothing to write, or writes through a null pointer (dropped, as a store is) */
    if (!len || (dst && dst->kind == AV_NULL_PTR))
       return true;
-   if (!dst || (dst->kind != AV_PTR_SSBO && dst->kind != AV_PTR_SHARED && dst->kind != AV_PTR_PRIV)) {
+   if (!dst || (dst->kind != AV_PTR_SSBO && dst->kind != AV_PTR_SHARED && dst->kind != AV_PTR_PRIV &&
+                dst->kind != AV_PTR_GLOBAL)) {
       fail(c, "%s to an unsupported pointer", what);
       return true;
    }
@@ -1659,6 +1685,11 @@ ptr_root(struct ctx *c, LLVMValueRef v, struct aval *out, struct hash_table *see
    LLVMValueRef ops[64];
    unsigned nops = 0;
    switch (LLVMGetInstructionOpcode(v)) {
+   case LLVMLoad:   /* a pointer in an argument buffer */
+      out->kind = AV_PTR_GLOBAL;
+      out->res = 0;
+      out->priv = NULL;
+      return 1;
    case LLVMGetElementPtr:
    case LLVMBitCast:
    case LLVMAddrSpaceCast:
@@ -3402,6 +3433,28 @@ deriv(nir_builder *b, nir_def *v, bool y)
    return nir_f2f16(b, y ? nir_ddy(b, w) : nir_ddx(b, w));
 }
 
+static nir_def *
+atomic_load(nir_builder *b, const struct aval *p)
+{
+   if (p->kind == AV_PTR_SHARED)
+      return nir_load_shared(b, 1, 32, p->offset, .align_mul = 4, .align_offset = 0);
+   if (p->kind == AV_PTR_GLOBAL)
+      return nir_load_global_2x32(b, 1, 32, global_addr(b, p), .align_mul = 4, .align_offset = 0);
+   return nir_load_ssbo(b, 1, 32, nir_imm_int(b, p->res), p->offset, .align_mul = 4, .align_offset = 0);
+}
+
+static nir_def *
+atomic_swap(nir_builder *b, const struct aval *p, nir_def *expected, nir_def *desired)
+{
+   if (p->kind == AV_PTR_SHARED)
+      return nir_shared_atomic_swap(b, 32, p->offset, expected, desired, .atomic_op = nir_atomic_op_cmpxchg);
+   if (p->kind == AV_PTR_GLOBAL)
+      return nir_global_atomic_swap_2x32(b, 32, global_addr(b, p), expected, desired,
+                                         .atomic_op = nir_atomic_op_cmpxchg);
+   return nir_ssbo_atomic_swap(b, 32, nir_imm_int(b, p->res), p->offset, expected, desired,
+                               .atomic_op = nir_atomic_op_cmpxchg);
+}
+
 /* Lower air.atomic.{global,local}.* intrinsics to V3D 7.1 TMU atomics
  * (ssbo_atomic / shared_atomic). Float atomic add is lowered via a CAS loop
  * over cmpxchg because V3D TMU atomics are integer-only. */
@@ -3427,7 +3480,8 @@ emit_atomic_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigned na
    if (c->failed)
       return true;
    if (!ptr || (is_local ? ptr->kind != AV_PTR_SHARED
-                         : (ptr->kind != AV_PTR_SSBO && ptr->kind != AV_PTR_UBO && ptr->kind != AV_NULL_PTR))) {
+                         : (ptr->kind != AV_PTR_SSBO && ptr->kind != AV_PTR_UBO && ptr->kind != AV_PTR_GLOBAL &&
+                            ptr->kind != AV_NULL_PTR))) {
       fail(c, "atomic %s on unsupported pointer", name);
       return true;
    }
@@ -3438,6 +3492,13 @@ emit_atomic_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigned na
    if (ptr->cand) {
       fail(c, "atomic %s through a pointer into one of several buffers", name);
       return true;
+   }
+   if (ptr->kind == AV_PTR_GLOBAL && !starts(p, "load.")) {
+      if (b->shader->info.stage != MESA_SHADER_COMPUTE) {
+         fail(c, "atomic %s through a pointer from an argument buffer outside a kernel", name);
+         return true;
+      }
+      c->info->writes_addresses = true;
    }
    if (ptr->kind == AV_NULL_PTR) {
       if (LLVMGetTypeKind(LLVMTypeOf(inst)) != LLVMVoidTypeKind) {
@@ -3457,10 +3518,7 @@ emit_atomic_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigned na
          fail(c, "atomic load of unsupported type: %s", name);
          return true;
       }
-      nir_def *d = is_local
-         ? nir_load_shared(b, 1, 32, ptr->offset, .align_mul = 4, .align_offset = 0)
-         : nir_load_ssbo(b, 1, 32, nir_imm_int(b, ptr->res), ptr->offset, .align_mul = 4, .align_offset = 0);
-      set_def(c, inst, d);
+      set_def(c, inst, atomic_load(b, ptr));
       return true;
    }
 
@@ -3472,8 +3530,8 @@ emit_atomic_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigned na
             fail(c, "atomic store of unsupported value: %s", name);
          return true;
       }
-      if (is_local) {
-         nir_store_shared(b, val, ptr->offset, .write_mask = 1, .align_mul = 4, .align_offset = 0);
+      if (is_local || ptr->kind == AV_PTR_GLOBAL) {
+         store_ptr(c, ptr, val, 4);
       } else {
          nir_store_ssbo(b, val, nir_imm_int(b, ptr->res), ptr->offset, .write_mask = 1,
                         .align_mul = 4, .align_offset = 0);
@@ -3498,13 +3556,8 @@ emit_atomic_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigned na
       }
       nir_def *exp_val = exp_ptr->kind == AV_PTR_PRIV
          ? priv_load(c, exp_ptr, 1, 32)
-         : exp_ptr->kind == AV_PTR_SHARED
-            ? nir_load_shared(b, 1, 32, exp_ptr->offset, .align_mul = 4, .align_offset = 0)
-            : nir_load_ssbo(b, 1, 32, nir_imm_int(b, exp_ptr->res), exp_ptr->offset, .align_mul = 4, .align_offset = 0);
-      nir_def *old = is_local
-         ? nir_shared_atomic_swap(b, 32, ptr->offset, exp_val, desired, .atomic_op = nir_atomic_op_cmpxchg)
-         : nir_ssbo_atomic_swap(b, 32, nir_imm_int(b, ptr->res), ptr->offset, exp_val, desired,
-                                .atomic_op = nir_atomic_op_cmpxchg);
+         : atomic_load(b, exp_ptr);
+      nir_def *old = atomic_swap(b, ptr, exp_val, desired);
       if (!is_local)
          b->shader->info.writes_memory = true;
       nir_def *ok = nir_ieq(b, old, exp_val);
@@ -3527,19 +3580,14 @@ emit_atomic_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigned na
    if (starts(p, "add.f32") || starts(p, "sub.f32")) {
       nir_def *delta = starts(p, "sub.") ? nir_fneg(b, val) : val;
       nir_variable *v_old = nir_local_variable_create(b->impl, glsl_uint_type(), "fatom_old");
-      nir_def *init = is_local
-         ? nir_load_shared(b, 1, 32, ptr->offset, .align_mul = 4, .align_offset = 0)
-         : nir_load_ssbo(b, 1, 32, nir_imm_int(b, ptr->res), ptr->offset, .align_mul = 4, .align_offset = 0);
+      nir_def *init = atomic_load(b, ptr);
       nir_store_var(b, v_old, init, 1);
       if (b->impl->structured) {
          nir_push_loop(b);
          {
             nir_def *cur = nir_load_var(b, v_old);
             nir_def *next = nir_fadd(b, cur, delta);
-            nir_def *obs = is_local
-               ? nir_shared_atomic_swap(b, 32, ptr->offset, cur, next, .atomic_op = nir_atomic_op_cmpxchg)
-               : nir_ssbo_atomic_swap(b, 32, nir_imm_int(b, ptr->res), ptr->offset, cur, next,
-                                      .atomic_op = nir_atomic_op_cmpxchg);
+            nir_def *obs = atomic_swap(b, ptr, cur, next);
             nir_store_var(b, v_old, obs, 1);
             nir_push_if(b, nir_ieq(b, obs, cur));
             nir_jump(b, nir_jump_break);
@@ -3559,10 +3607,7 @@ emit_atomic_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigned na
          b->cursor = nir_after_block(hdr);
          nir_def *cur = nir_load_var(b, v_old);
          nir_def *next = nir_fadd(b, cur, delta);
-         nir_def *obs = is_local
-            ? nir_shared_atomic_swap(b, 32, ptr->offset, cur, next, .atomic_op = nir_atomic_op_cmpxchg)
-            : nir_ssbo_atomic_swap(b, 32, nir_imm_int(b, ptr->res), ptr->offset, cur, next,
-                                   .atomic_op = nir_atomic_op_cmpxchg);
+         nir_def *obs = atomic_swap(b, ptr, cur, next);
          nir_store_var(b, v_old, obs, 1);
          nir_goto_if(b, exit_blk, nir_ieq(b, obs, cur), hdr);
          b->cursor = nir_after_block(exit_blk);
@@ -3602,6 +3647,8 @@ emit_atomic_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigned na
 
    nir_def *old = is_local
       ? nir_shared_atomic(b, 32, ptr->offset, val, .atomic_op = aop)
+      : ptr->kind == AV_PTR_GLOBAL
+      ? nir_global_atomic_2x32(b, 32, global_addr(b, ptr), val, .atomic_op = aop)
       : nir_ssbo_atomic(b, 32, nir_imm_int(b, ptr->res), ptr->offset, val, .atomic_op = aop);
    if (!is_local)
       b->shader->info.writes_memory = true;
@@ -4292,6 +4339,40 @@ icmp(nir_builder *b, LLVMIntPredicate p, nir_def *x, nir_def *y)
    }
 }
 
+/* What a pointer read from memory stands for when it is not an address: AIR passes textures and
+ * samplers as pointers too, told apart only by the calls that take them. NULL: an address. */
+static const char *
+opaque_use(LLVMValueRef v, unsigned depth)
+{
+   for (LLVMUseRef u = LLVMGetFirstUse(v); u; u = LLVMGetNextUse(u)) {
+      LLVMValueRef user = LLVMGetUser(u);
+      if (!LLVMIsAInstruction(user))
+         continue;
+      const char *what = NULL;
+      switch (LLVMGetInstructionOpcode(user)) {
+      case LLVMCall: {
+         size_t len;
+         const char *name = LLVMGetValueName2(LLVMGetCalledValue(user), &len);
+         if (starts(name, "air.") && (strstr(name, "texture") || strstr(name, "depth")))
+            what = LLVMGetPointerAddressSpace(LLVMTypeOf(v)) == 2 ? "sampler" : "texture";
+         break;
+      }
+      case LLVMPHI:
+      case LLVMSelect:
+      case LLVMBitCast:
+      case LLVMFreeze:
+         if (depth < 8)
+            what = opaque_use(user, depth + 1);
+         break;
+      default:
+         break;
+      }
+      if (what)
+         return what;
+   }
+   return NULL;
+}
+
 static void
 emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
 {
@@ -4428,6 +4509,17 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
          set_def(c, inst, icmp(b, LLVMGetICmpPredicate(inst), a0->offset, a1->offset));
          break;
       }
+      if (a0 && a1 && ((a0->kind == AV_PTR_GLOBAL && a1->kind == AV_NULL_PTR) ||
+                       (a0->kind == AV_NULL_PTR && a1->kind == AV_PTR_GLOBAL))) {
+         const LLVMIntPredicate pred = LLVMGetICmpPredicate(inst);
+         nir_def *set = ptr_nn(b, a0->kind == AV_PTR_GLOBAL ? a0 : a1);
+         if (pred != LLVMIntEQ && pred != LLVMIntNE) {
+            fail(c, "ordered comparison of a pointer with null");
+            break;
+         }
+         set_def(c, inst, pred == LLVMIntNE ? set : nir_inot(b, set));
+         break;
+      }
       if (a0 && a1 && (a0->kind != AV_VALUE || a1->kind != AV_VALUE)) {
          LLVMIntPredicate pred = LLVMGetICmpPredicate(inst);
          bool n0 = (a0->kind == AV_NULL_PTR) || (a0->kind == AV_TEXTURE && a0->res == ~0u);
@@ -4489,7 +4581,7 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
          r->cand = many ? many : k->cand;   /* with a null side: the other side's buffers */
          r->which = many ? nir_bcsel(b, cond, ptr_which(b, x), ptr_which(b, y)) : k->which;
          r->offset = nir_bcsel(b, cond, xn ? nir_imm_int(b, 0) : x->offset, yn ? nir_imm_int(b, 0) : y->offset);
-         if (xn || yn || x->nn || y->nn)
+         if (k->kind != AV_PTR_GLOBAL && (xn || yn || x->nn || y->nn))
             r->nn = nir_bcsel(b, cond, ptr_nn(b, x), ptr_nn(b, y));
          break;
       }
@@ -4634,6 +4726,18 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
          new_val(c, inst, AV_NULL_PTR)->res = ~0u;
          break;
       }
+      if (is_mem_ptr(p) && LLVMGetTypeKind(LLVMTypeOf(inst)) == LLVMPointerTypeKind) {
+         const char *what = opaque_use(inst, 0);
+         if (what) {
+            fail(c, "%s read from an argument buffer not supported yet", what);
+            break;
+         }
+         /* the high word of an address is always 0 */
+         struct aval *r = new_val(c, inst, AV_PTR_GLOBAL);
+         r->offset = load_ptr(c, p, 1, 32, 4);
+         c->info->reads_addresses = true;
+         break;
+      }
       if (!is_mem_ptr(p) || !type_shape(LLVMTypeOf(inst), &n, &bits, &f) || bits < 8) {
          fail(c, "load from an unsupported pointer or of an unsupported type");
          break;
@@ -4662,8 +4766,8 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
          break;
       if (p && p->kind == AV_NULL_PTR)
          break;
-      if (!p || (p->kind != AV_PTR_SSBO && p->kind != AV_PTR_SHARED && p->kind != AV_PTR_PRIV) ||
-          !val || val->bit_size < 8) {
+      if (!p || (p->kind != AV_PTR_SSBO && p->kind != AV_PTR_SHARED && p->kind != AV_PTR_PRIV &&
+                 p->kind != AV_PTR_GLOBAL) || !val || val->bit_size < 8) {
          fail(c, "store to an unsupported pointer or type");
          break;
       }
@@ -4824,7 +4928,7 @@ emit_cfg(struct ctx *c, LLVMValueRef fn, struct outputs *outs)
                root.res = (unsigned)u_bit_scan64(&(uint64_t){ many });
             }
             nir_variable *v = nir_local_variable_create(impl, glsl_uint_type(), "pphi");
-            nir_variable *nnv = ptr_may_null(c, inst)
+            nir_variable *nnv = root.kind != AV_PTR_GLOBAL && ptr_may_null(c, inst)
                                    ? nir_local_variable_create(impl, glsl_bool_type(), "pphi_nn") : NULL;
             nir_variable *wv = many ? nir_local_variable_create(impl, glsl_uint_type(), "pphi_which") : NULL;
             util_dynarray_append(&c->phis, ((struct phi_var){ .phi = inst, .var = v, .which = wv, .nn = nnv }));
