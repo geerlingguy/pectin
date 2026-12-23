@@ -120,6 +120,23 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
   FakeDrawable *d3 = [FakeDrawable new];
   [(id<MTLCommandBuffer>)cb presentDrawable:(id)d3];
   CHECK(d3->presents == 1, "presentDrawable after scheduling presents at once");
+  // Weather presents one drawable for every card, and its map awaits completed()
+  id many = [CbC new];
+  FakeDrawable *cards[20];
+  for (int i = 0; i < 20; ++i) [(id<MTLCommandBuffer>)many presentDrawable:(id)(cards[i] = [FakeDrawable new])];
+  dispatch_semaphore_t done = dispatch_semaphore_create(0);
+  void (^wake)(id) = ^(id b) { if (b == many) dispatch_semaphore_signal(done); };
+  [many performSelector:NSSelectorFromString(@"__waitUntilCompletedAsync:") withObject:wake];
+  CHECK(dispatch_semaphore_wait(done, DISPATCH_TIME_NOW) != 0, "__waitUntilCompletedAsync: waits for the commit");
+  [(id<MTLCommandBuffer>)many commit];
+  int presented = 0;
+  for (int i = 0; i < 20; ++i) presented += cards[i]->presents == 1;
+  CHECK(presented == 20, "20 drawables on one command buffer (%d presented)", presented);
+  for (NSString *name in @[@"__waitUntilCompletedAsync:", @"__waitUntilScheduledAsync:"])
+      [many performSelector:NSSelectorFromString(name) withObject:wake];
+  int woken = 0;
+  while (woken < 3 && !dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC))) ++woken;
+  CHECK(woken == 3, "__waitUntilCompletedAsync: and __waitUntilScheduledAsync: call their blocks (%d of 3)", woken);
   id cb2 = [CbC new];
   [(id<MTLCommandBuffer>)cb2 encodeSignalEvent:e value:150];
   [(id<MTLCommandBuffer>)cb2 commit];

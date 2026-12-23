@@ -1056,11 +1056,8 @@ static void rv_handlers_run(struct rv_handlers h, id cb) {
     long _rvErrCode;           /* its MTLCommandBufferError code; 0 means Internal */
     double _gpuStart, _gpuEnd; /* host seconds (mach_absolute_time base) */
     /* presentDrawable: (applications): presented when the command buffer is scheduled */
-#define RV_CB_MAX_DRAWABLES 8
-    id _rvDrawable[RV_CB_MAX_DRAWABLES];
-    double _rvDrawableTime[RV_CB_MAX_DRAWABLES];
-    uint8_t _rvDrawableMode[RV_CB_MAX_DRAWABLES]; /* 0 present, 1 at time, 2 after minimum duration */
-    int _rvDrawableCount;
+    struct rv_drawable { id drawable; double time; int mode; } *_rvDrawables;   /* 0 present, 1 at time, 2 after minimum duration */
+    int _rvDrawableCount, _rvDrawableCap;
     /* deferred execution (applications): from an encodeWaitForEvent: whose value has not been
      * reached on, the command buffer records its work (rv_cb_op) and runs it after -commit, in
      * queue order, once the waits are satisfied (rv_q_run) */
@@ -1086,6 +1083,8 @@ static void rv_handlers_run(struct rv_handlers h, id cb) {
 - (void)commit;
 - (void)waitUntilCompleted;
 - (void)waitUntilScheduled;
+- (void)addScheduledHandler:(void (^)(id))block;
+- (void)addCompletedHandler:(void (^)(id))block;
 - (NSUInteger)status;
 - (double)GPUStartTime;
 - (double)GPUEndTime;
@@ -10643,7 +10642,8 @@ PECTIN_APP_FALLBACK("command buffer")
     if (_label) [_label release];
     if (_presentTex) { [_presentTex release]; _presentTex = nil; }
     if (_userDict) { [_userDict release]; _userDict = nil; }
-    for (int i = 0; i < _rvDrawableCount; ++i) if (_rvDrawable[i]) [_rvDrawable[i] release];
+    for (int i = 0; i < _rvDrawableCount; ++i) [_rvDrawables[i].drawable release];
+    free(_rvDrawables);
     for (int i = 0; i < _rvNops; ++i) if (_rvOps[i].obj) [_rvOps[i].obj release];
     free(_rvOps);
     rv_cb_undefer_count(self); /* recorded but never committed */
@@ -10982,18 +10982,22 @@ static void rv_cb_add_drawable(PectinV3DCommandBuffer *cb, id d, int mode, doubl
     PECTIN_TRACE("cb present d=%p mode=%d", d, mode);
     if (gIsWindowServer || !d) return;
     if (cb->_status >= 3) { rv_present_drawable(d, mode, t); return; } /* already scheduled */
-    if (cb->_rvDrawableCount >= RV_CB_MAX_DRAWABLES) {
-        static int sLogs = 0;
-        if (sLogs < 8) {
-            ++sLogs;
-            pectin_public_log("presentDrawable: more than 8 drawables on one command buffer: the extra ones are not presented");
-        }
-        return;
+    if (cb->_rvDrawableCount == cb->_rvDrawableCap) {
+        cb->_rvDrawableCap = cb->_rvDrawableCap ? 2 * cb->_rvDrawableCap : 4;
+        cb->_rvDrawables = realloc(cb->_rvDrawables, (size_t)cb->_rvDrawableCap * sizeof(*cb->_rvDrawables));
+        if (!cb->_rvDrawables) __builtin_trap();
     }
-    const int i = cb->_rvDrawableCount++;
-    cb->_rvDrawable[i] = [d retain];
-    cb->_rvDrawableMode[i] = (uint8_t)mode;
-    cb->_rvDrawableTime[i] = t;
+    cb->_rvDrawables[cb->_rvDrawableCount++] = (struct rv_drawable){[d retain], t, mode};
+}
+/* The command buffer is scheduled. The drawables are presented even if its work failed, as Apple's presents
+ * them before it knows. */
+static void rv_cb_present(PectinV3DCommandBuffer *cb) {
+    const int n = cb->_rvDrawableCount;
+    cb->_rvDrawableCount = 0;
+    for (int i = 0; i < n; ++i) {
+        rv_present_drawable(cb->_rvDrawables[i].drawable, cb->_rvDrawables[i].mode, cb->_rvDrawables[i].time);
+        [cb->_rvDrawables[i].drawable release];
+    }
 }
 - (void)presentDrawable:(id)drawable { rv_cb_add_drawable(self, drawable, 0, 0.0); }
 - (void)presentDrawable:(id)drawable atTime:(double)t { rv_cb_add_drawable(self, drawable, 1, t); }
@@ -11842,19 +11846,7 @@ static int pectin_present_timing_fd(void) {
     _sigCount = 0;
     __atomic_store_n(&_status, (NSUInteger)3, __ATOMIC_RELEASE);
     os_sync_wake_by_address_all(&_status, sizeof(_status), PECTIN_SYNC_WAKE_NONE);
-    if (_rvDrawableCount) {
-        /* applications' presentDrawable: (the work has run: see rv_cb_add_drawable) */
-        const int nd = _rvDrawableCount;
-        _rvDrawableCount = 0;
-        for (int i = 0; i < nd; ++i) {
-            id d = _rvDrawable[i];
-            _rvDrawable[i] = nil;
-            /* presented even when the work failed (status Error), as Apple's command buffer
-             * presents at scheduling time, before it knows */
-            rv_present_drawable(d, _rvDrawableMode[i], _rvDrawableTime[i]);
-            [d release];
-        }
-    }
+    rv_cb_present(self);   /* the work has run: see rv_cb_add_drawable */
     /* WindowServer's handlers do not run on the stream's thread: they may wait for a thread that waits for it. */
     const BOOL ahead = mf_stream_here();
     if (!ahead) rv_handlers_run(scheduled, self);
@@ -11911,6 +11903,32 @@ static int pectin_present_timing_fd(void) {
         os_sync_wait_on_address(&_status, st, sizeof(_status), PECTIN_SYNC_WAIT_NONE);
     pectin_flush_deferred_done();
 }
+/* Swift's "await commandBuffer.scheduled()" and "await commandBuffer.completed()" */
+struct rv_cb_waiter { PectinV3DCommandBuffer *cb; id block; BOOL completed; };
+static void rv_cb_wait_work(void *arg) {
+    struct rv_cb_waiter *w = arg;
+    if (w->completed) [w->cb waitUntilCompleted];
+    else [w->cb waitUntilScheduled];
+    pectin_invoke_block1(w->block, w->cb);
+    [w->block release];
+    [w->cb release];
+    free(w);
+}
+static void rv_cb_wait_async(PectinV3DCommandBuffer *cb, id block, BOOL completed) {
+    if (!block) return;
+    const NSUInteger status = [cb status];
+    if (status < 2) {
+        if (completed) [cb addCompletedHandler:block];
+        else [cb addScheduledHandler:block];
+        return;
+    }
+    struct rv_cb_waiter *w = malloc(sizeof(*w));
+    if (!w) __builtin_trap();
+    *w = (struct rv_cb_waiter){[cb retain], [block copy], completed};
+    dispatch_async_f(dispatch_get_global_queue(0, 0), w, rv_cb_wait_work);
+}
+- (void)__waitUntilScheduledAsync:(void (^)(id))block { rv_cb_wait_async(self, (id)block, NO); }
+- (void)__waitUntilCompletedAsync:(void (^)(id))block { rv_cb_wait_async(self, (id)block, YES); }
 /* -commit of a command buffer that recorded its work: Committed now (committed handlers, and the
  * signals encoded before the recording started, whose work has run), then it is queued and runs
  * in commit order (rv_q_run) */
@@ -11956,14 +11974,7 @@ static int pectin_present_timing_fd(void) {
     __atomic_store_n(&_status, (NSUInteger)3, __ATOMIC_RELEASE);
     os_sync_wake_by_address_all(&_status, sizeof(_status), PECTIN_SYNC_WAKE_NONE);
     if (_rvScheduledGroup) dispatch_group_leave(_rvScheduledGroup);
-    const int nd = _rvDrawableCount;
-    _rvDrawableCount = 0;
-    for (int i = 0; i < nd; ++i) {
-        id d = _rvDrawable[i];
-        _rvDrawable[i] = nil;
-        rv_present_drawable(d, _rvDrawableMode[i], _rvDrawableTime[i]);
-        [d release];
-    }
+    rv_cb_present(self);
     rv_handlers_run(rv_handlers_take(&_scheduled), self);
     const struct rv_handlers completed = rv_handlers_take(&_completed);
     __atomic_store_n(&_status, (NSUInteger)(_rvErr[0] ? 5 : 4), __ATOMIC_RELEASE);
