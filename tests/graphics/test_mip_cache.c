@@ -463,6 +463,51 @@ static void astc_mips(void)
    rp_pass_free_locked(pass);
 }
 
+static void astc_formats(void)
+{
+   /* MTLPixelFormat order; 0 marks the two unused values */
+   static const struct { uint8_t w, h; } blocks[] = {
+      { 4, 4 }, { 5, 4 }, { 5, 5 }, { 6, 5 }, { 6, 6 }, { 0, 0 }, { 8, 5 }, { 8, 6 },
+      { 8, 8 }, { 10, 5 }, { 10, 6 }, { 10, 8 }, { 10, 10 }, { 12, 10 }, { 12, 12 },
+   };
+   for (unsigned srgb = 0; srgb < 2; srgb++) {
+      enum mf_format next = srgb ? MF_FORMAT_ASTC_4X4_SRGB : MF_FORMAT_ASTC_4X4;
+      for (unsigned i = 0; i < 15; i++) {
+         const uint32_t mtl = (srgb ? 186 : 204) + i;
+         const struct fmt_desc *desc = fmt_lookup(mtl);
+         CHECK(!desc == !blocks[i].w);
+         if (!desc)
+            continue;
+         enum mf_format f;
+         bool wide;
+         uint8_t swizzle[4];
+         uint32_t w, h;
+         CHECK(tmu_format(desc, &f, swizzle, &wide) && !wide && f == next++);
+         mf_format_block(f, &w, &h);
+         CHECK(w == blocks[i].w && h == blocks[i].h && mf_format_cpp(f) == 16);
+         /* 61 x 31 texels: rows and columns end in a partial block */
+         const uint32_t bw = (61 + w - 1) / w, bh = (31 + h - 1) / h;
+         const struct mfcs_texture t = { .handle = src->handle, .va = src->offset, .width = 61, .height = 31,
+                                         .pitch = 256, .pixel_format = mtl, .levels = 1 };
+         CHECK(tex_byte_span(&t) == 256 * bh);
+         struct mfrp_pass *pass = calloc(1, sizeof(*pass));
+         char err[128];
+         CHECK(pass);
+         const struct mf_surface *surface = rp_shadow(pass, &t, f, err, sizeof(err));
+         CHECK(surface && surface->width == 61 && surface->height == 31);
+         const unsigned start = gpu.tfu_count;
+         CHECK(rp_copy_shadows(pass, err, sizeof(err)) && gpu.tfu_count == start + 1);
+         CHECK(gpu.tfu[start].ios == ((bh << 16) | bw) && gpu.tfu[start].iis == 16);
+         rp_pass_free_locked(pass);
+      }
+   }
+   /* Levels from 2 on follow level 1 padded to a power of two in blocks, not in texels:
+    * 37 texels are 7 blocks of 6, padded to 8, so level 2 has 4. */
+   struct mf_miptree mt;
+   CHECK(mf_miptree_layout(&mt, 75, 75, MF_FORMAT_ASTC_6X6, 3));
+   CHECK(mt.slice[2].width == 18 && mt.slice[2].stride == 4 * 16);
+}
+
 int main(void)
 {
    mf_offline_init(&gpu);
@@ -489,6 +534,7 @@ int main(void)
    src = mf_bo_create(&g_dev, 16384, "mip_test");
    CHECK(src);
    astc_mips();
+   astc_formats();
    chain = (struct mfcs_texture){ .handle = src->handle, .va = src->offset,
       .width = 64, .height = 32, .pitch = 256, .pixel_format = 70, .gen = 1, .levels = 3,
       .level_offset = { 0, 8192, 10240 }, .level_pitch = { 256, 128, 64 } };

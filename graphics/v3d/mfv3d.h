@@ -298,13 +298,22 @@ enum mf_format {
    MF_FORMAT_BGR10_XR,  /* linear XR, packed by the fragment shader */
    MF_FORMAT_BGR10A2_UNORM,
    MF_FORMAT_S8,
-   MF_FORMAT_ASTC_8X8,
-   MF_FORMAT_ASTC_8X8_SRGB,
+   /* ASTC in the order of V3D's texture data formats, then the same with sRGB decoding */
+   MF_FORMAT_ASTC_4X4, MF_FORMAT_ASTC_5X4, MF_FORMAT_ASTC_5X5, MF_FORMAT_ASTC_6X5,
+   MF_FORMAT_ASTC_6X6, MF_FORMAT_ASTC_8X5, MF_FORMAT_ASTC_8X6, MF_FORMAT_ASTC_8X8,
+   MF_FORMAT_ASTC_10X5, MF_FORMAT_ASTC_10X6, MF_FORMAT_ASTC_10X8, MF_FORMAT_ASTC_10X10,
+   MF_FORMAT_ASTC_12X10, MF_FORMAT_ASTC_12X12,
+   MF_FORMAT_ASTC_4X4_SRGB, MF_FORMAT_ASTC_5X4_SRGB, MF_FORMAT_ASTC_5X5_SRGB, MF_FORMAT_ASTC_6X5_SRGB,
+   MF_FORMAT_ASTC_6X6_SRGB, MF_FORMAT_ASTC_8X5_SRGB, MF_FORMAT_ASTC_8X6_SRGB, MF_FORMAT_ASTC_8X8_SRGB,
+   MF_FORMAT_ASTC_10X5_SRGB, MF_FORMAT_ASTC_10X6_SRGB, MF_FORMAT_ASTC_10X8_SRGB, MF_FORMAT_ASTC_10X10_SRGB,
+   MF_FORMAT_ASTC_12X10_SRGB, MF_FORMAT_ASTC_12X12_SRGB,
    MF_FORMAT_RG11B10F,
 };
 
 /* Bytes per stored element (one block for compressed textures). */
 uint32_t mf_format_cpp(enum mf_format fmt);
+/* Texels per block: 1x1 unless the format is compressed. */
+void mf_format_block(enum mf_format fmt, uint32_t *width, uint32_t *height);
 /* whether the tile buffer can resolve a 4x target of this format (8-bit and 16-bit float) */
 bool mf_format_tlb_resolvable(enum mf_format fmt);
 

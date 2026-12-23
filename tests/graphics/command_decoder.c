@@ -203,9 +203,12 @@ check_shader(struct vctx *v, uint32_t addr, uint32_t unif, const char *what)
                   bpp = 2;
                else if (t.texture_type == TEXTURE_DATA_FORMAT_RGBA16F)
                   bpp = 8;
-               const uint32_t bytes = t.texture_type == TEXTURE_DATA_FORMAT_ASTC_8X8
-                                         ? ((t.image_width + 7) / 8) * ((t.image_height + 7) / 8) * 16
-                                         : t.image_width * t.image_height * bpp;
+               uint32_t bw = 1, bh = 1;
+               if (t.texture_type >= TEXTURE_DATA_FORMAT_ASTC_4X4 && t.texture_type <= TEXTURE_DATA_FORMAT_ASTC_12X12) {
+                  mf_format_block(MF_FORMAT_ASTC_4X4 + (t.texture_type - TEXTURE_DATA_FORMAT_ASTC_4X4), &bw, &bh);
+                  bpp = 16;
+               }
+               const uint32_t bytes = ((t.image_width + bw - 1) / bw) * ((t.image_height + bh - 1) / bh) * bpp;
                /* The low six address bits encode flip, transfer function and reverse. */
                const uint32_t base = t.texture_base_pointer & ~63u;
                if (!lookup(v, base, bytes ? bytes : 1))
