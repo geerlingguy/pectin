@@ -10,6 +10,11 @@ static void records(void) {
     assert(!pectin_argument_slot(NULL, 1024, 0, 0));
     assert(!pectin_argument_slot(bytes, sizeof bytes, SIZE_MAX, 0));
     assert(!pectin_argument_slot(bytes, sizeof bytes, 0, SIZE_MAX));
+    assert(pectin_argument_at(bytes, sizeof bytes, 24, 992, 8) == bytes + 1016);
+    assert(!pectin_argument_at(bytes, sizeof bytes, 24, 993, 8));
+    assert(!pectin_argument_at(bytes, sizeof bytes, 24, SIZE_MAX, 8));
+    assert(!pectin_argument_at(bytes, sizeof bytes, 1025, 0, 0));
+    assert(!pectin_argument_at(NULL, sizeof bytes, 0, 0, 8));
     for (size_t base = 0; base < sizeof bytes; ++base) {
         size_t count = (sizeof bytes - base) / 8;
         assert(!pectin_argument_slot(bytes, sizeof bytes, base, count));

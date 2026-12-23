@@ -132,6 +132,7 @@ extern const char *object_getClassName(id obj);
 extern void *class_getInstanceMethod(id cls, SEL sel);
 extern int sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
 extern void *method_getImplementation(void *m);
+extern void *method_setImplementation(void *m, void *imp);
 #include "mfcs.h"   /* Metal compute pipelines from AIR on V3D (CSD) */
 #include "air_stitch.h"   /* AIR reflection ([[stitchable]] functions, function constants) */
 extern void *_os_log_default_sym __asm__("__os_log_default");
@@ -778,6 +779,8 @@ static inline uint64_t rv_tex_gen(PectinV3DTexture *t) {
     PectinV3DBuffer *_argBuf;
     NSUInteger _argOff;
     NSString *_label;
+    id _type;   // the shader's struct (MTLStructType), or nil for the fixed record
+    NSUInteger _size, _align;
     uint8_t _scratch[256];
 }
 - (id)device;
@@ -4908,8 +4911,66 @@ PECTIN_RESOLVE_FALLBACK
 }
 @end
 
-static uint8_t *argument_field(PectinV3DArgumentEncoder *encoder, NSUInteger index) {
+@interface NSObject (PectinMTLTypeHints)
+- (id)members;
+- (id)structType;
+- (id)arrayType;
+- (id)elementStructType;
+- (id)elementArrayType;
+- (NSUInteger)argumentIndex;
+- (id)bufferStructType;
+- (NSUInteger)bufferDataSize;
+- (NSUInteger)bufferAlignment;
+@end
+
+/* How many argument ids a struct or an array takes. */
+static NSUInteger argument_array_ids(id array);
+static NSUInteger argument_struct_ids(id type) {
+    NSUInteger ids = 1;
+    id members = [type members];
+    for (NSUInteger i = 0; i < [members count]; ++i) {
+        id m = [members objectAtIndexedSubscript:i];
+        const NSUInteger n = [m structType] ? argument_struct_ids([m structType]) : [m arrayType] ? argument_array_ids([m arrayType]) : 1;
+        if ([m argumentIndex] + n > ids) ids = [m argumentIndex] + n;
+    }
+    return ids;
+}
+static NSUInteger argument_element_ids(id array) {
+    return [array elementStructType] ? argument_struct_ids([array elementStructType])
+         : [array elementArrayType] ? argument_array_ids([array elementArrayType]) : 1;
+}
+static NSUInteger argument_array_ids(id array) { return [array arrayLength] * argument_element_ids(array); }
+
+/* The byte offset of an [[id(n)]] in a struct, or SIZE_MAX. */
+static NSUInteger argument_type_offset(id type, NSUInteger index) {
+    NSUInteger offset = 0;
+    while (type) {
+        id members = [type members], member = nil;
+        for (NSUInteger i = 0; i < [members count]; ++i) {
+            id m = [members objectAtIndexedSubscript:i];
+            if ([m argumentIndex] <= index && (!member || [m argumentIndex] >= [member argumentIndex])) member = m;
+        }
+        if (!member) break;
+        index -= [member argumentIndex];
+        offset += [member offset];
+        type = [member structType];
+        for (id array = [member arrayType]; array; array = [array elementArrayType]) {
+            const NSUInteger ids = argument_element_ids(array), element = ids ? index / ids : SIZE_MAX;
+            if (element >= [array arrayLength]) return SIZE_MAX;
+            index %= ids;
+            offset += element * ([array stride] ? [array stride] : sizeof(uint64_t));   /* Metal gives resources no stride */
+            type = [array elementStructType];
+        }
+        if (!type) return index ? SIZE_MAX : offset;
+    }
+    return SIZE_MAX;
+}
+
+static uint8_t *argument_field(PectinV3DArgumentEncoder *encoder, NSUInteger index, size_t size) {
     PectinV3DBuffer *buffer = encoder->_argBuf;
+    if (buffer && encoder->_type)
+        return pectin_argument_at(buffer->_contents, buffer->_length, encoder->_argOff,
+                                  argument_type_offset(encoder->_type, index), size);
     return buffer ? pectin_argument_slot(buffer->_contents, buffer->_length, encoder->_argOff, index) : NULL;
 }
 
@@ -4918,21 +4979,22 @@ PECTIN_RESOLVE_FALLBACK
 - (void)dealloc {
     if (_argBuf) [_argBuf release];
     if (_label) [_label release];
+    [_type release];
     [super dealloc];
 }
 - (id)device { return _device; }
-- (NSUInteger)encodedLength { return PECTIN_ARGUMENT_BYTES; }
-- (NSUInteger)alignment { return PECTIN_ARGUMENT_ALIGN; }
+- (NSUInteger)encodedLength { return _type ? _size : PECTIN_ARGUMENT_BYTES; }
+- (NSUInteger)alignment { return _type ? _align : PECTIN_ARGUMENT_ALIGN; }
 - (void)setArgumentBuffer:(id)buf offset:(NSUInteger)off {
     pectin_assign_retained((id *)&_argBuf, buf, "PectinV3DBuffer");
     if (_argBuf) rv_buf_cpu(_argBuf);
     _argOff = off;
 }
 - (void)setArgumentBuffer:(id)buf startOffset:(NSUInteger)off arrayElement:(NSUInteger)el {
-    [self setArgumentBuffer:buf offset:pectin_argument_offset(off, el)];
+    [self setArgumentBuffer:buf offset:_type ? off + el * _size : pectin_argument_offset(off, el)];
 }
 - (void)setBuffer:(id)buf offset:(NSUInteger)off atIndex:(NSUInteger)idx {
-    uint8_t *field = argument_field(self, idx);
+    uint8_t *field = argument_field(self, idx, sizeof(uint64_t));
     if (field) pectin_encode(field, buf ? [(PectinV3DBuffer *)buf gpuAddress] + off : 0);
 }
 - (void)setBuffers:(const id *)bufs offsets:(const NSUInteger *)offs withRange:(NSRange)r {
@@ -4940,7 +5002,7 @@ PECTIN_RESOLVE_FALLBACK
         [self setBuffer:(bufs ? bufs[i] : nil) offset:(offs ? offs[i] : 0) atIndex:r.location + i];
 }
 - (void)setTexture:(id)tex atIndex:(NSUInteger)idx {
-    uint8_t *field = argument_field(self, idx);
+    uint8_t *field = argument_field(self, idx, sizeof(uint64_t));
     if (field) pectin_encode(field, tex ? [(PectinV3DTexture *)tex gpuResourceID] : 0);
 }
 - (void)setTextures:(const id *)texs withRange:(NSRange)r {
@@ -4948,7 +5010,7 @@ PECTIN_RESOLVE_FALLBACK
         [self setTexture:(texs ? texs[i] : nil) atIndex:r.location + i];
 }
 - (void)setSamplerState:(id)s atIndex:(NSUInteger)idx {
-    uint8_t *field = argument_field(self, idx);
+    uint8_t *field = argument_field(self, idx, sizeof(uint64_t));
     if (field) pectin_encode(field, s ? [(PectinV3DSamplerState *)s gpuResourceID] : 0);
 }
 - (void)setSamplerStates:(const id *)s withRange:(NSRange)r {
@@ -4956,7 +5018,7 @@ PECTIN_RESOLVE_FALLBACK
         [self setSamplerState:(s ? s[i] : nil) atIndex:r.location + i];
 }
 - (void *)constantDataAtIndex:(NSUInteger)idx {
-    uint8_t *field = argument_field(self, idx);
+    uint8_t *field = argument_field(self, idx, 1);
     return field ? field : _scratch;
 }
 - (NSString *)label { return _label; }
@@ -14445,6 +14507,38 @@ static const char *rv_cs_desc_refusal(id desc) {
     PectinV3DArgumentEncoder *ae = [[PectinV3DArgumentEncoder alloc] init];
     ae->_device = self;
     return ae;
+}
+- (id)newArgumentEncoderWithBufferBinding:(id)binding {
+    id type = [binding respondsToSelector:@selector(bufferStructType)] ? [binding bufferStructType] : nil;
+    if (!type) return nil;
+    PectinV3DArgumentEncoder *ae = [self newArgumentEncoderWithArguments:nil];
+    ae->_type = [type retain];
+    ae->_size = [binding bufferDataSize];
+    ae->_align = [binding bufferAlignment];
+    return ae;
+}
+/* -[MTLFunction newArgumentEncoderWithBufferIndex:] of Apple's functions needs their reflection from a Metal
+ * back-end compiler, which V3D has not (PectinV3DCompiler), and stops the application without it. For functions
+ * of this device it comes from their AIR, as for pipelines. */
+typedef id (*rv_function_encoder_fn)(id, SEL, NSUInteger, id *, id);
+static rv_function_encoder_fn rv_function_encoder;
+static id rv_new_function_encoder(id fn, SEL cmd, NSUInteger index, id *reflection, id archives) {
+    if ([[fn device] isKindOfClass:[PectinV3DDevice class]]) {
+        id list = [objc_getClass("NSMutableArray") array];
+        reflect_function(fn, nil, list);
+        for (NSUInteger i = 0; i < [list count]; ++i) {
+            id binding = [list objectAtIndexedSubscript:i];
+            if ([binding type] || [binding index] != index || ![binding bufferStructType]) continue;
+            if (reflection) *reflection = [[binding retain] autorelease];
+            return [[fn device] newArgumentEncoderWithBufferBinding:binding];
+        }
+    }
+    return rv_function_encoder(fn, cmd, index, reflection, archives);
+}
++ (void)initialize {
+    if (self != [PectinV3DDevice class]) return;
+    void *m = class_getInstanceMethod(objc_getClass("_MTLFunction"), @selector(newArgumentEncoderWithBufferIndex:reflection:binaryArchives:));
+    if (m) rv_function_encoder = (rv_function_encoder_fn)method_setImplementation(m, (void *)rv_new_function_encoder);
 }
 - (id)newFunctionWithGLIR:(void *)ir functionType:(NSUInteger)ft { (void)ir; (void)ft; return [[self newDefaultLibrary] newFunctionWithName:nil]; }
 - (id)newFunctionWithGLCoreIR:(void *)ir functionType:(NSUInteger)ft { (void)ir; (void)ft; return [[self newDefaultLibrary] newFunctionWithName:nil]; }

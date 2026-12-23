@@ -17,6 +17,12 @@ static inline uint8_t *pectin_argument_slot(void *bytes, size_t length, size_t o
     return (uint8_t *)bytes + offset + index * sizeof(uint64_t);
 }
 
+// A field of a record that a shader's struct describes
+static inline uint8_t *pectin_argument_at(void *bytes, size_t length, size_t offset, size_t field, size_t size) {
+    if (!bytes || length < offset || length - offset < field || length - offset - field < size) return NULL;
+    return (uint8_t *)bytes + offset + field;
+}
+
 static inline void pectin_encode(uint8_t *field, uint64_t value) {
     memcpy(field, &value, sizeof value);
 }
