@@ -11973,6 +11973,7 @@ PECTIN_RESOLVE_FALLBACK
          * Do NOT call [self release] before [super init], as -[_MTLDevice dealloc] calls dispatch_release() on NULL ivars. */
         if (getenv("PECTIN_NO_METAL_APP")) return nil;
     }
+    mfcs_set_notice(pectin_public_log);
     gDev.useHwBo = (!gDev.isWindowServer && !getenv("PECTIN_CPU_ONLY")) ? 1 : 0;
     self = [super init];
     if (!self) return nil;

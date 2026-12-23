@@ -47,7 +47,7 @@ int32_t addon_target(uintptr_t owner, addon_scanout *out) {
 }
 
 int addon_flip(uintptr_t owner, uint32_t index) {
-    return display::scanout_flip(owner, index, nullptr) == display::ScanoutResult::kOk;
+    return owner && display::scanout_flip(owner, index, nullptr) == display::ScanoutResult::kOk;
 }
 
 const addon_host kAddonHost = {

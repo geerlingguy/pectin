@@ -1034,7 +1034,11 @@ bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md)
       } else if (!strcmp(kind, "air.threadgroups_per_grid")) {
          new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_load_num_workgroups(b), ty);
       } else if (!strcmp(kind, "air.threads_per_grid")) {
-         nir_def *tpg = nir_imul(b, nir_load_num_workgroups(b), nir_load_workgroup_size(b));
+         /* not threadgroups times their size: dispatchThreads: may end in partial threadgroups */
+         nir_def *tpg = nir_load_ubo(b, 3, 32, nir_imm_int(b, MF_AIR_IB_PARAM_UBO),
+                                     nir_imm_int(b, MF_AIR_GRID_PARAM_OFF),
+                                     .align_mul = 16, .align_offset = 0,
+                                     .range_base = 0, .range = ~0u);
          new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, tpg, ty);
       } else if (!c->simd32 && !strcmp(kind, "air.thread_index_in_threadgroup")) {
          new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_load_local_invocation_index(b), ty);

@@ -107,7 +107,7 @@ IOMemoryDescriptor *retain_scanout_memory(uint32_t index, uint32_t display = 0u)
 bool addon_view(addon_scanout &out) noexcept;
 /* The hidden buffer, for an add-on that writes a picture back. Shown with scanout_flip(), given up with
  * scanout_release(). Never waits. kUnavailable: no monitor; kBadState: the last flip is still pending;
- * kBusy: there is no second buffer, or WindowServer uses it. */
+ * kBusy: there is no second buffer, WindowServer uses it, or owner is 0. */
 ScanoutResult addon_target(uintptr_t owner, addon_scanout &out) noexcept;
 
 }  // namespace pectin::display
