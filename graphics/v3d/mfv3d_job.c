@@ -105,6 +105,12 @@ swap_rb(enum mf_format f)
    return f == MF_FORMAT_BGRA8_UNORM || f == MF_FORMAT_BGRA8_SRGB || f == MF_FORMAT_BGR10A2_UNORM;
 }
 
+static bool
+is_astc(enum mf_format fmt)
+{
+   return fmt >= MF_FORMAT_ASTC_4X4 && fmt <= MF_FORMAT_ASTC_12X12_SRGB;
+}
+
 static uint32_t
 format_cpp(enum mf_format fmt)
 {
@@ -117,8 +123,7 @@ format_cpp(enum mf_format fmt)
    case MF_FORMAT_RG8_UNORM: return 2;
    case MF_FORMAT_RGBA16F:
    case MF_FORMAT_RG32F:     return 8;
-   case MF_FORMAT_ASTC_8X8:
-   case MF_FORMAT_ASTC_8X8_SRGB:
+   case MF_FORMAT_ASTC_4X4 ... MF_FORMAT_ASTC_12X12_SRGB:
    case MF_FORMAT_RGBA32F:   return 16;
    default:                  return 4;
    }
@@ -263,17 +268,28 @@ rt_clear_words(enum mf_format f, const float c[4], uint32_t w[4])
 
 /* The TMU addresses texels. The TFU and the tiled image layout address
  * whole blocks, including the last partial block of each mip. */
-static uint32_t
-block_side(enum mf_format fmt)
+void
+mf_format_block(enum mf_format fmt, uint32_t *width, uint32_t *height)
 {
-   return fmt == MF_FORMAT_ASTC_8X8 || fmt == MF_FORMAT_ASTC_8X8_SRGB ? 8 : 1;
+   static const uint8_t astc[][2] = {
+      { 4, 4 }, { 5, 4 }, { 5, 5 }, { 6, 5 }, { 6, 6 }, { 8, 5 }, { 8, 6 },
+      { 8, 8 }, { 10, 5 }, { 10, 6 }, { 10, 8 }, { 10, 10 }, { 12, 10 }, { 12, 12 },
+   };
+   *width = *height = 1;
+   if (is_astc(fmt)) {
+      const uint8_t *block = astc[(fmt - MF_FORMAT_ASTC_4X4) % 14];
+      *width = block[0];
+      *height = block[1];
+   }
 }
 
-static uint32_t
-storage_extent(uint32_t n, enum mf_format fmt)
+static void
+storage_extent(uint32_t *width, uint32_t *height, enum mf_format fmt)
 {
-   const uint32_t side = block_side(fmt);
-   return (n + side - 1) / side;
+   uint32_t bw, bh;
+   mf_format_block(fmt, &bw, &bh);
+   *width = DIV_ROUND_UP(*width, bw);
+   *height = DIV_ROUND_UP(*height, bh);
 }
 
 static void
@@ -281,8 +297,7 @@ uif_layout(uint32_t width, uint32_t height, enum mf_format fmt, uint32_t *stride
                uint32_t *ub_pad, bool *xor_mode)
 {
    const uint32_t cpp = format_cpp(fmt);
-   width = storage_extent(width, fmt);
-   height = storage_extent(height, fmt);
+   storage_extent(&width, &height, fmt);
    const uint32_t uif_block_w = v3d_utile_width(cpp) * 2;
    const uint32_t uif_block_h = v3d_utile_height(cpp) * 2;
    uint32_t w = ALIGN_U(width, 4 * uif_block_w);
@@ -394,8 +409,11 @@ mf_miptree_layout(struct mf_miptree *mt, uint32_t width, uint32_t height, enum m
    const uint32_t utile_w = v3d_utile_width(cpp), utile_h = v3d_utile_height(cpp);
    const uint32_t uif_block_w = utile_w * 2, uif_block_h = utile_h * 2;
    /* Round level 1 up to a power of two in blocks, then minify in texels. */
-   const uint32_t pot_width = 2 * block_side(fmt) * next_pot(storage_extent(minify(width, 1), fmt));
-   const uint32_t pot_height = 2 * block_side(fmt) * next_pot(storage_extent(minify(height, 1), fmt));
+   uint32_t block_w, block_h, pot_width = minify(width, 1), pot_height = minify(height, 1);
+   mf_format_block(fmt, &block_w, &block_h);
+   storage_extent(&pot_width, &pot_height, fmt);
+   pot_width = 2 * block_w * next_pot(pot_width);
+   pot_height = 2 * block_h * next_pot(pot_height);
    uint32_t offset = 0;
    mt->levels = levels;
    for (int i = (int)levels - 1; i >= 0; i--) {
@@ -409,8 +427,7 @@ mf_miptree_layout(struct mf_miptree *mt, uint32_t width, uint32_t height, enum m
          lw = minify(pot_width, (uint32_t)i);
          lh = minify(pot_height, (uint32_t)i);
       }
-      lw = storage_extent(lw, fmt);
-      lh = storage_extent(lh, fmt);
+      storage_extent(&lw, &lh, fmt);
       enum mf_tiling t;
       if (lw <= utile_w || lh <= utile_h) {
          t = MF_TILING_LINEARTILE;
@@ -498,7 +515,9 @@ mf_tfu_raster_to_uif(struct mf_device *dev, const struct mf_surface *src,
       return false;
    memset(tfu, 0, sizeof(*tfu));
    /* v3dvx_meta_common.c: v3dX(meta_emit_tfu_job), V3D 7.1 branch */
-   tfu->ios = (storage_extent(dst->height, dst->format) << 16) | storage_extent(dst->width, dst->format);
+   uint32_t blocks_w = dst->width, blocks_h = dst->height;
+   storage_extent(&blocks_w, &blocks_h, dst->format);
+   tfu->ios = (blocks_h << 16) | blocks_w;
    tfu->bo_handles[0] = dst->bo->handle;
    tfu->bo_handles[1] = src->bo != dst->bo ? src->bo->handle : 0;
    if (dst->bo->no_sync) {
@@ -1056,8 +1075,8 @@ emit_texture_state(struct draw_ctx *dc, uint32_t unit)
       case MF_FORMAT_RGBA16F:  tex.texture_type = TEXTURE_DATA_FORMAT_RGBA16F; break;
       case MF_FORMAT_RG16F:    tex.texture_type = TEXTURE_DATA_FORMAT_RG16F; break;
       case MF_FORMAT_R16F:     tex.texture_type = TEXTURE_DATA_FORMAT_R16F; break;
-      case MF_FORMAT_ASTC_8X8:
-      case MF_FORMAT_ASTC_8X8_SRGB: tex.texture_type = TEXTURE_DATA_FORMAT_ASTC_8X8; break;
+      case MF_FORMAT_ASTC_4X4 ... MF_FORMAT_ASTC_12X12_SRGB:
+         tex.texture_type = TEXTURE_DATA_FORMAT_ASTC_4X4 + (s->format - MF_FORMAT_ASTC_4X4) % 14; break;
       case MF_FORMAT_RGBA32F:  tex.texture_type = TEXTURE_DATA_FORMAT_RGBA32F; break;
       case MF_FORMAT_RG32F:    tex.texture_type = TEXTURE_DATA_FORMAT_RG32F; break;
       case MF_FORMAT_R32F:     tex.texture_type = TEXTURE_DATA_FORMAT_R32F; break;
@@ -1078,7 +1097,7 @@ emit_texture_state(struct draw_ctx *dc, uint32_t unit)
       tex.image_height = s->height;
       tex.texture_base_pointer = mf_addr(s->bo, s->offset);
       tex.transfer_func = (s->format == MF_FORMAT_RGBA8_SRGB || s->format == MF_FORMAT_BGRA8_SRGB ||
-                           s->format == MF_FORMAT_ASTC_8X8_SRGB)
+                           (s->format >= MF_FORMAT_ASTC_4X4_SRGB && s->format <= MF_FORMAT_ASTC_12X12_SRGB))
                              ? TRANSFER_FUNC_SRGB : TRANSFER_FUNC_NONE;
       tex.reverse = false;
       tex.r_b_swap = swap_rb(s->format);
@@ -2783,8 +2802,8 @@ mf_compute_run(struct mf_device *dev, const struct mf_compute_dispatch *disp)
          case MF_FORMAT_RGBA16F:  tex.texture_type = TEXTURE_DATA_FORMAT_RGBA16F; break;
          case MF_FORMAT_RG16F:    tex.texture_type = TEXTURE_DATA_FORMAT_RG16F; break;
          case MF_FORMAT_R16F:     tex.texture_type = TEXTURE_DATA_FORMAT_R16F; break;
-         case MF_FORMAT_ASTC_8X8:
-         case MF_FORMAT_ASTC_8X8_SRGB: tex.texture_type = TEXTURE_DATA_FORMAT_ASTC_8X8; break;
+         case MF_FORMAT_ASTC_4X4 ... MF_FORMAT_ASTC_12X12_SRGB:
+            tex.texture_type = TEXTURE_DATA_FORMAT_ASTC_4X4 + (s->format - MF_FORMAT_ASTC_4X4) % 14; break;
          case MF_FORMAT_RGBA32F:  tex.texture_type = TEXTURE_DATA_FORMAT_RGBA32F; break;
          case MF_FORMAT_RG32F:    tex.texture_type = TEXTURE_DATA_FORMAT_RG32F; break;
          case MF_FORMAT_R32F:     tex.texture_type = TEXTURE_DATA_FORMAT_R32F; break;
@@ -2805,7 +2824,7 @@ mf_compute_run(struct mf_device *dev, const struct mf_compute_dispatch *disp)
          tex.image_height = s->height;
          tex.texture_base_pointer = mf_addr(s->bo, s->offset);
          tex.transfer_func = (s->format == MF_FORMAT_RGBA8_SRGB || s->format == MF_FORMAT_BGRA8_SRGB ||
-                           s->format == MF_FORMAT_ASTC_8X8_SRGB)
+                           (s->format >= MF_FORMAT_ASTC_4X4_SRGB && s->format <= MF_FORMAT_ASTC_12X12_SRGB))
                                 ? TRANSFER_FUNC_SRGB : TRANSFER_FUNC_NONE;
          tex.reverse = false;
          tex.r_b_swap = swap_rb(s->format);

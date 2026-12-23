@@ -4126,7 +4126,7 @@ PECTIN_RESOLVE_FALLBACK
     NSUInteger pf = desc ? [desc pixelFormat] : 80;
     if (!w) w = 1; if (!h) h = 1;
     NSUInteger bpp = pectin_bpp(pf);
-    if (pectin_block_side(pf) > 1) return nil; // no linear Metal buffer view
+    if (pectin_compressed(pf)) return nil; // no linear Metal buffer view
     NSUInteger pitch = bpr ? bpr : ((w * bpp + 63) & ~63UL);
     rv_buf_cpu(self);
     PectinV3DTexture *tex = [[PectinV3DTexture alloc] init];
@@ -4444,8 +4444,8 @@ PECTIN_RESOLVE_FALLBACK
     else if (vk == RV_TEX_CUBE && sl.length != 6) why = "a cube view of other than 6 slices";
     else if (vk == RV_TEX_CUBE_ARRAY && sl.length % 6u) why = "a cube array view of slices not a multiple of 6";
     else if (rv_swz_norm(sw) == 0xffffffffu) why = "swizzle channel value above 5 (not a MTLTextureSwizzle)";
-    else if (pectin_block_side(pf) != pectin_block_side(root->_pixelFormat) ||
-             (pectin_block_side(pf) > 1 && vk != RV_TEX_2D)) why = "incompatible compressed texture view";
+    else if (!pectin_same_block(pf, root->_pixelFormat) ||
+             (pectin_compressed(pf) && vk != RV_TEX_2D)) why = "incompatible compressed texture view";
     else if (pectin_bpp(pf) != pectin_bpp(root->_pixelFormat)) why = "pixel format of another size";
     if (why) {
         static int sLogs = 0;
@@ -4477,7 +4477,7 @@ PECTIN_RESOLVE_FALLBACK
     v->_device = root->_device; v->_conn = root->_conn;
     v->_boHandle = root->_boHandle; v->_gpuVa = root->_gpuVa;
     v->_width = baseW; v->_height = baseH; v->_pitch = basePitch;
-    v->_bytesLen = basePitch * pectin_blocks(baseH, pectin_block_side(pf)); v->_contents = basePtr;
+    v->_bytesLen = basePitch * pectin_blocks(baseH, pectin_block(pf).height); v->_contents = basePtr;
     v->_iosurface = root->_iosurface; v->_ioLockOpts = root->_ioLockOpts;
     v->_rvSurfKind = root->_rvSurfKind; v->_rvSurfTries = root->_rvSurfTries;
     memcpy(v->_rvSurfName, root->_rvSurfName, sizeof(v->_rvSurfName));
@@ -4576,8 +4576,8 @@ static void transfer_texture(PectinV3DTexture *t, MTLRegion region, NSUInteger l
     PectinBox box = {region.origin.x, region.origin.y, volume ? region.origin.z : slice,
                      region.size.width, region.size.height, volume ? region.size.depth : 1};
     PectinTransfer plan;
-    const NSUInteger side = pectin_block_side(t->_pixelFormat);
-    if ((side > 1 && !pectin_block_region(&layout, &box, side)) ||
+    const PectinBlock block = pectin_block(t->_pixelFormat);
+    if ((block.width > 1 && !pectin_block_region(&layout, &box, block)) ||
         __builtin_add_overflow(t->_rvViewBaseOff, level ? t->_rvLvlOff[level] : 0, &layout.offset) ||
         !pectin_transfer_plan(layout, box, stride, &plan)) {
         rv_tex_io_refused(t, operation, region, level, slice);
@@ -5617,7 +5617,7 @@ PECTIN_APP_FALLBACK("blit command encoder")
         snprintf(why, sizeof(why), "the %s is not a V3D texture", pectin_is_cls(src, "PectinV3DTexture") ? "destination" : "source");
     } else if (!sz.width || !sz.height || !sz.depth) {
         return;   /* an empty region: nothing to copy */
-    } else if (pectin_block_side(src->_pixelFormat) != pectin_block_side(dst->_pixelFormat) ||
+    } else if (!pectin_same_block(src->_pixelFormat, dst->_pixelFormat) ||
                pectin_bpp(src->_pixelFormat) != pectin_bpp(dst->_pixelFormat)) {
         snprintf(why, sizeof(why), "pixel formats %lu and %lu have pixels of another size", (unsigned long)src->_pixelFormat,
                  (unsigned long)dst->_pixelFormat);
@@ -5659,8 +5659,8 @@ PECTIN_APP_FALLBACK("blit command encoder")
         }
         return;
     } else {
-        const NSUInteger side = pectin_block_side(dst->_pixelFormat);
-        const NSUInteger w = pectin_blocks(sz.width, side), h = pectin_blocks(sz.height, side);
+        const PectinBlock block = pectin_block(dst->_pixelFormat);
+        const NSUInteger w = pectin_blocks(sz.width, block.width), h = pectin_blocks(sz.height, block.height);
         const NSUInteger bpp = pectin_bpp(dst->_pixelFormat);
         BOOL done = NO;
         mfws_flush();
@@ -5740,9 +5740,9 @@ PECTIN_APP_FALLBACK("blit command encoder")
     } else if (dst->_rvKind == RV_TEX_2D_MS) {
         snprintf(why, sizeof(why), "a copy from a buffer to a 4x texture (Metal has none)");
     } else if (!rv_tex_region_why(dst, ds, dl, do_, sz, "destination", why, sizeof(why))) {
-        const NSUInteger side = pectin_block_side(dst->_pixelFormat);
-        const NSUInteger rowBytes = pectin_blocks(sz.width, side) * pectin_bpp(dst->_pixelFormat);
-        const NSUInteger rows = pectin_blocks(sz.height, side);
+        const PectinBlock block = pectin_block(dst->_pixelFormat);
+        const NSUInteger rowBytes = pectin_blocks(sz.width, block.width) * pectin_bpp(dst->_pixelFormat);
+        const NSUInteger rows = pectin_blocks(sz.height, block.height);
         const NSUInteger pitch = sbpr ? sbpr : rowBytes;
         if (pitch < rowBytes) {
             snprintf(why, sizeof(why), "source bytes per row %lu is less than a row of %lu pixels (%lu bytes)",
@@ -5799,9 +5799,9 @@ PECTIN_APP_FALLBACK("blit command encoder")
     } else if (src->_rvKind == RV_TEX_2D_MS) {
         snprintf(why, sizeof(why), "a copy from a 4x texture to a buffer (Metal has none)");
     } else if (!rv_tex_region_why(src, ss, sl, so, sz, "source", why, sizeof(why))) {
-        const NSUInteger side = pectin_block_side(src->_pixelFormat);
-        const NSUInteger rowBytes = pectin_blocks(sz.width, side) * pectin_bpp(src->_pixelFormat);
-        const NSUInteger rows = pectin_blocks(sz.height, side);
+        const PectinBlock block = pectin_block(src->_pixelFormat);
+        const NSUInteger rowBytes = pectin_blocks(sz.width, block.width) * pectin_bpp(src->_pixelFormat);
+        const NSUInteger rows = pectin_blocks(sz.height, block.height);
         const NSUInteger pitch = dbpr ? dbpr : rowBytes;
         if (pitch < rowBytes) {
             snprintf(why, sizeof(why), "destination bytes per row %lu is less than a row of %lu pixels (%lu bytes)",
@@ -5946,7 +5946,7 @@ static NSUInteger rv_lvl_w(PectinV3DTexture *t, NSUInteger level) {
 static BOOL rv_cs_tex_mirror(struct mfcs_texture *mt, PectinV3DTexture *t) {
     if (!t || !t->_contents || t->_iosurface || t->_parentBuf || t->_boHandle || !gDev.conn) return NO;
     if (rv_tex_imgs(t, 0) > 1) return NO;   /* textures of several images always have a BO */
-    const NSUInteger len = t->_pitch * pectin_blocks(t->_height, pectin_block_side(t->_pixelFormat));
+    const NSUInteger len = t->_pitch * pectin_blocks(t->_height, pectin_block(t->_pixelFormat).height);
     if (!len || len > t->_bytesLen) return NO;
     if (!t->_csMirH) {
         uint64_t in1 = len, out3[3] = {0, 0, 0};
@@ -6615,9 +6615,9 @@ static int rv_tex_region_why(PectinV3DTexture *t, NSUInteger slice, NSUInteger l
     } else if (!pectin_tex_level(t, level, &p, &pitch, &w, &h)) {
         snprintf(why, whyLen, "the %s %lux%lu texture has no level %lu", side, (unsigned long)t->_width,
                  (unsigned long)t->_height, (unsigned long)level);
-    } else if (pectin_block_side(t->_pixelFormat) > 1 &&
-               (!pectin_block_range(o.x, sz.width, w, pectin_block_side(t->_pixelFormat)) ||
-                !pectin_block_range(o.y, sz.height, h, pectin_block_side(t->_pixelFormat)))) {
+    } else if (pectin_compressed(t->_pixelFormat) &&
+               (!pectin_block_range(o.x, sz.width, w, pectin_block(t->_pixelFormat).width) ||
+                !pectin_block_range(o.y, sz.height, h, pectin_block(t->_pixelFormat).height))) {
         snprintf(why, whyLen, "%s region must cover whole compressed blocks or end at the mip edge", side);
     } else if (o.x > w || sz.width > w - o.x || o.y > h || sz.height > h - o.y) {
         snprintf(why, whyLen, "%s region (%lu,%lu)+%lux%lu is outside level %lu (%lux%lu)", side, (unsigned long)o.x,
@@ -6645,8 +6645,8 @@ static PectinV3DBuffer *rv_tex_mem(PectinV3DTexture *t, NSUInteger level, NSUInt
                  (unsigned long)t->_height, (unsigned long)level);
         return nil;
     }
-    const NSUInteger side = pectin_block_side(t->_pixelFormat);
-    const NSUInteger at = (NSUInteger)(p - (uint8_t *)t->_contents) + (y / side) * lp + (x / side) * pectin_bpp(t->_pixelFormat);
+    const PectinBlock block = pectin_block(t->_pixelFormat);
+    const NSUInteger at = (NSUInteger)(p - (uint8_t *)t->_contents) + (y / block.height) * lp + (x / block.width) * pectin_bpp(t->_pixelFormat);
     const NSUInteger extent = (rows - 1) * lp + rowBytes;
     if (rv_tex_s8_uif(t)) {
         *host = 1;
@@ -12272,6 +12272,8 @@ PECTIN_RESOLVE_FALLBACK
 - (BOOL)areProgrammableSamplePositionsSupported { return NO; }
 - (BOOL)areBarycentricCoordsSupported { return NO; }
 - (BOOL)isBCTextureCompressionSupported { return NO; }
+/* Private: VFX (Weather's sky) creates no ASTC texture without it. Only applications sample them. */
+- (BOOL)isASTCPixelFormatsSupported { return !gIsWindowServer; }
 - (NSUInteger)location { return 0; }
 - (NSUInteger)locationNumber { return 0; }
 - (uint64_t)maxTransferRate { return 0; }
@@ -12416,7 +12418,7 @@ static void rv_iosurface_refused(uint32_t sid, const char *why) {
 }
 static BOOL rv_pf_known(NSUInteger pf, BOOL iosurface) {
     /* 2-plane formats: only over an IOSurface, whose planes they read */
-    if (pectin_block_side(pf) > 1) return !iosurface;
+    if (pectin_compressed(pf)) return !iosurface;
     if (pf == 505u) return iosurface && gIsWindowServer;
     if (pf == 500u || pf == 502u || pf == 503u || pf == 550u || pf == 551u) return iosurface;
     switch (pf) {
@@ -12456,7 +12458,7 @@ static const char *rv_tex_desc_refusal(id desc, BOOL iosurface, char *buf, size_
     else if (tt == 4u && (pf == 55u || pf == 105u || pf == 125u))
         snprintf(buf, n, "4x pixel format %lu: 32-bit float formats are not multisampled here (supports32BitMSAA, V3D's "
                  "tile buffer cannot resolve them)", (unsigned long)pf);
-    else if (pectin_block_side(pf) > 1 && kind != RV_TEX_2D)
+    else if (pectin_compressed(pf) && kind != RV_TEX_2D)
         snprintf(buf, n, "ASTC sampling requires a 2D texture");
     else if (kind < 0) snprintf(buf, n, "texture type %lu is not supported", (unsigned long)tt);
     else if (iosurface && kind != RV_TEX_2D) snprintf(buf, n, "texture type %lu over an IOSurface (2D only)", (unsigned long)tt);
@@ -12531,12 +12533,12 @@ static BOOL rv_tex_desc_ok(id desc, BOOL iosurface, const char *what) {
     NSUInteger bpp = pectin_bpp(pf);
     /* 4x: the samples, rows of 2 x width pixels, 2 x height of them (_rvKind) */
     const NSUInteger msf = kind == RV_TEX_2D_MS ? 2u : 1u;
-    const NSUInteger side = pectin_block_side(pf);
+    const PectinBlock block = pectin_block(pf);
     /* Depth32Float_Stencil8 and Stencil8 hold UIF S8 (mfrp_zs_pitch, mfrp_s8_pitch) */
     NSUInteger pitch = pf == 260   ? mfrp_zs_pitch(w * msf, h * msf)
                        : pf == 253 ? mfrp_s8_pitch(w * msf, h * msf)
-                                   : ((msf * pectin_blocks(w, side) * bpp) + 63) & ~63UL;
-    NSUInteger bytes = pitch * pectin_blocks(h, side) * msf;
+                                   : ((msf * pectin_blocks(w, block.width) * bpp) + 63) & ~63UL;
+    NSUInteger bytes = pitch * pectin_blocks(h, block.height) * msf;
     PECTIN_TRACE("newTex %lux%lu pf=%lu bpp=%lu", (unsigned long)w, (unsigned long)h, (unsigned long)pf, (unsigned long)bpp);
     PectinV3DTexture *tex = [[PectinV3DTexture alloc] init];
     tex->_device = self; tex->_conn = gDev.conn;
@@ -12565,8 +12567,8 @@ static BOOL rv_tex_desc_ok(id desc, BOOL iosurface, const char *what) {
             tex->_rvLvlOff[l] = total;
             tex->_rvLvlPitch[l] = pf == 260   ? mfrp_zs_pitch(lw, lh)
                                   : pf == 253 ? mfrp_s8_pitch(lw, lh)
-                                              : ((pectin_blocks(lw, side) * bpp) + 63) & ~63UL;
-            total += tex->_rvLvlPitch[l] * pectin_blocks(lh, side) * rv_tex_imgs(tex, l);
+                                              : ((pectin_blocks(lw, block.width) * bpp) + 63) & ~63UL;
+            total += tex->_rvLvlPitch[l] * pectin_blocks(lh, block.height) * rv_tex_imgs(tex, l);
         }
     }
     tex->_rvLevels = levels > 1 ? levels : 1;
@@ -12574,7 +12576,7 @@ static BOOL rv_tex_desc_ok(id desc, BOOL iosurface, const char *what) {
     bytes = total; /* _bytesLen describes a single level-zero image */
     /* MTLTextureUsageRenderTarget: GPU memory at any size, or every pass on it waits for the CPU */
     const BOOL target = (rv_msg_u(desc, @selector(usage), 0) & 4u) != 0;
-    int wantHwBo = gDev.useHwBo || side > 1 || (imgs0 > 1 && bytes <= 64u * 1024u * 1024u) ||
+    int wantHwBo = gDev.useHwBo || block.width > 1 || (imgs0 > 1 && bytes <= 64u * 1024u * 1024u) ||
         (gIsWindowServer &&
          (((levels > 1 || target) && bytes <= 40u * 1024u * 1024u) ||
           ((pf == 80u || pf == 81u || pf == 70u || pf == 71u || pf == 554u || pf == 555u || pf == 115u) &&
