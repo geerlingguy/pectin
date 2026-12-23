@@ -31,15 +31,15 @@ static inline int pectin_block_range(size_t origin, size_t extent, size_t limit,
            (extent % side == 0 || extent == limit - origin);
 }
 
-static inline int pectin_block_region(PectinLevel *l, PectinBox *b, size_t side) {
-    if (!pectin_block_range(b->x, b->width, l->width, side) ||
-        !pectin_block_range(b->y, b->height, l->height, side)) return 0;
-    l->width = pectin_blocks(l->width, side);
-    l->height = pectin_blocks(l->height, side);
-    b->x /= side;
-    b->y /= side;
-    b->width = pectin_blocks(b->width, side);
-    b->height = pectin_blocks(b->height, side);
+static inline int pectin_block_region(PectinLevel *l, PectinBox *b, PectinBlock block) {
+    if (!pectin_block_range(b->x, b->width, l->width, block.width) ||
+        !pectin_block_range(b->y, b->height, l->height, block.height)) return 0;
+    l->width = pectin_blocks(l->width, block.width);
+    l->height = pectin_blocks(l->height, block.height);
+    b->x /= block.width;
+    b->y /= block.height;
+    b->width = pectin_blocks(b->width, block.width);
+    b->height = pectin_blocks(b->height, block.height);
     return 1;
 }
 
