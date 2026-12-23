@@ -302,6 +302,7 @@ enum mf_format {
    MF_FORMAT_S8,
    MF_FORMAT_ASTC_8X8,
    MF_FORMAT_ASTC_8X8_SRGB,
+   MF_FORMAT_RG11B10F,
 };
 
 /* Bytes per stored element (one block for compressed textures). */
@@ -686,6 +687,9 @@ struct mf_draw {
    uint32_t ubo_count;
    bool has_blend_color;
    float blend_color[4];
+   /* buffers the shaders reach by address (argument buffers): in the job's BO list only */
+   struct mf_bo *const *used;
+   uint32_t used_count;
 };
 
 /* General pipeline for mf_job_begin_targets passes: 'nrt' colour targets of
@@ -804,6 +808,10 @@ struct mf_compute_dispatch {
     * application's buffers need no cache maintenance because an earlier / later slice does it */
    uint32_t all_x, all_y, all_z;
    bool not_first, not_last;
+   /* as mf_draw.used; used_written: the program also stores through addresses */
+   struct mf_bo *const *used;
+   uint32_t used_count;
+   bool used_written;
 };
 
 /* Encode uniforms/state/shared memory and submit a V3D 7.1 CSD dispatch. */

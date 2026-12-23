@@ -140,6 +140,7 @@ rt_internal(enum mf_format f, uint32_t *type, uint32_t *bpp, uint32_t *bytes)
    case MF_FORMAT_RGBA16F:
    case MF_FORMAT_BGR10A2_UNORM:
    case MF_FORMAT_RGB10A2_UNORM:
+   case MF_FORMAT_RG11B10F:
    case MF_FORMAT_RGBA8_SRGB:
    case MF_FORMAT_BGRA8_SRGB:
       *type = V3D_INTERNAL_TYPE_16F; *bpp = V3D_INTERNAL_BPP_64; *bytes = 8; return;
@@ -900,6 +901,8 @@ mf_job_draw_new_bos(const struct mf_job *job, const struct mf_draw *draw)
    }
    note_bo(&nb, draw->vb.bo);
    note_bo(&nb, draw->index_bo);
+   for (uint32_t i = 0; i < draw->used_count; i++)
+      note_bo(&nb, draw->used[i]);
    return nb.fresh;
 }
 
@@ -1062,6 +1065,7 @@ emit_texture_state(struct draw_ctx *dc, uint32_t unit)
       case MF_FORMAT_RG8_UNORM: tex.texture_type = TEXTURE_DATA_FORMAT_RG8; break;
       case MF_FORMAT_BGR10A2_UNORM:
       case MF_FORMAT_RGB10A2_UNORM: tex.texture_type = TEXTURE_DATA_FORMAT_RGB10_A2; break;
+      case MF_FORMAT_RG11B10F: tex.texture_type = TEXTURE_DATA_FORMAT_R11F_G11F_B10F; break;
       case MF_FORMAT_R32_UINT: tex.texture_type = TEXTURE_DATA_FORMAT_R32UI; break;
       case MF_FORMAT_R8_UINT:  tex.texture_type = TEXTURE_DATA_FORMAT_R8UI; break;
       case MF_FORMAT_D32F:     tex.texture_type = TEXTURE_DATA_FORMAT_DEPTH_COMP32F; break;
@@ -1454,6 +1458,8 @@ mf_job_draw(struct mf_job *job, const struct mf_draw *draw)
    }
    if (draw->vb.bo)
       mf_job_add_bo(job, draw->vb.bo);
+   for (uint32_t i = 0; i < draw->used_count; i++)
+      mf_job_add_bo(job, draw->used[i]);
 
    /* Per-draw binning state (v3dvx_cmd_buffer.c / v3dx_emit.c subsets). */
    struct mf_cl *bcl = &job->bcl;
@@ -1746,6 +1752,7 @@ rt_img_format(enum mf_format f)
    case MF_FORMAT_RG8_UNORM:     return V3D_OUTPUT_IMAGE_FORMAT_RG8;
    case MF_FORMAT_BGR10A2_UNORM:
    case MF_FORMAT_RGB10A2_UNORM: return V3D_OUTPUT_IMAGE_FORMAT_RGB10_A2;
+   case MF_FORMAT_RG11B10F:      return V3D_OUTPUT_IMAGE_FORMAT_R11F_G11F_B10F;
    case MF_FORMAT_RGBA8_SRGB:
    case MF_FORMAT_BGRA8_SRGB:    return V3D_OUTPUT_IMAGE_FORMAT_SRGB8_ALPHA8;
    case MF_FORMAT_RG16_UINT: return V3D_OUTPUT_IMAGE_FORMAT_RG16UI;
@@ -2785,6 +2792,7 @@ mf_compute_run(struct mf_device *dev, const struct mf_compute_dispatch *disp)
          case MF_FORMAT_RG8_UNORM: tex.texture_type = TEXTURE_DATA_FORMAT_RG8; break;
          case MF_FORMAT_BGR10A2_UNORM:
          case MF_FORMAT_RGB10A2_UNORM: tex.texture_type = TEXTURE_DATA_FORMAT_RGB10_A2; break;
+         case MF_FORMAT_RG11B10F: tex.texture_type = TEXTURE_DATA_FORMAT_R11F_G11F_B10F; break;
          case MF_FORMAT_R32_UINT: tex.texture_type = TEXTURE_DATA_FORMAT_R32UI; break;
          case MF_FORMAT_R8_UINT:  tex.texture_type = TEXTURE_DATA_FORMAT_R8UI; break;
          case MF_FORMAT_D32F:     tex.texture_type = TEXTURE_DATA_FORMAT_DEPTH_COMP32F; break;
@@ -2953,6 +2961,15 @@ mf_compute_run(struct mf_device *dev, const struct mf_compute_dispatch *disp)
          ok = false;
          break;
       }
+   }
+
+   for (uint32_t i = 0; ok && i < disp->used_count; i++) {
+      csd_add_bo(&sub, disp->used[i], disp->used_written, csd_bos);
+      ok = false;
+      for (uint32_t k = 0; k < sub.bo_handle_count && !ok; k++)
+         ok = sub.bo_handles[k] == disp->used[i]->handle;
+      if (!ok)
+         fprintf(stderr, "mfv3d csd: more than %u buffers\n", MF_MAX_JOB_BOS);
    }
 
    if (ok) {

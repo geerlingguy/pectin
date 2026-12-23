@@ -10,6 +10,11 @@ static void records(void) {
     assert(!pectin_argument_slot(NULL, 1024, 0, 0));
     assert(!pectin_argument_slot(bytes, sizeof bytes, SIZE_MAX, 0));
     assert(!pectin_argument_slot(bytes, sizeof bytes, 0, SIZE_MAX));
+    assert(pectin_argument_at(bytes, sizeof bytes, 24, 992, 8) == bytes + 1016);
+    assert(!pectin_argument_at(bytes, sizeof bytes, 24, 993, 8));
+    assert(!pectin_argument_at(bytes, sizeof bytes, 24, SIZE_MAX, 8));
+    assert(!pectin_argument_at(bytes, sizeof bytes, 1025, 0, 0));
+    assert(!pectin_argument_at(NULL, sizeof bytes, 0, 0, 8));
     for (size_t base = 0; base < sizeof bytes; ++base) {
         size_t count = (sizeof bytes - base) / 8;
         assert(!pectin_argument_slot(bytes, sizeof bytes, base, count));
@@ -51,8 +56,20 @@ static void tokens(void) {
     assert(pectin_publish_texture(&table, objects) == 0x5241565900001001ULL);
 }
 
+static void samplers(void) {
+    const PectinSampler s = {1, 1, 0, 2, 5, 4, 3, 2, 7, 16, 1.5f, 1e9f};
+    PectinSampler t;
+    assert(pectin_find_sampler(pectin_sampler_id(&s), &t));
+    assert(t.normalized == 1 && t.min_linear == 1 && !t.mag_linear && t.mip == 2 && t.addr_s == 5 && t.addr_t == 4);
+    assert(t.addr_r == 3 && t.border == 2 && t.compare == 7 && t.aniso == 16);
+    assert(t.lod_min == 1.5f && t.lod_max == 4095 / 256.0f);
+    assert(!pectin_find_sampler(0, &t) && !pectin_find_sampler(1, &t));
+    assert(!pectin_find_sampler(pectin_texture_tag | 4097, &t));
+}
+
 int main(void) {
     records();
+    samplers();
     tokens();
-    puts("PASS unaligned argument records, texture identifiers, slot reuse and retirement");
+    puts("PASS unaligned argument records, sampler states, texture identifiers, slot reuse and retirement");
 }

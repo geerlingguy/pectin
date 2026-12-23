@@ -132,6 +132,7 @@ extern const char *object_getClassName(id obj);
 extern void *class_getInstanceMethod(id cls, SEL sel);
 extern int sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
 extern void *method_getImplementation(void *m);
+extern void *method_setImplementation(void *m, void *imp);
 #include "mfcs.h"   /* Metal compute pipelines from AIR on V3D (CSD) */
 #include "air_stitch.h"   /* AIR reflection ([[stitchable]] functions, function constants) */
 extern void *_os_log_default_sym __asm__("__os_log_default");
@@ -778,6 +779,8 @@ static inline uint64_t rv_tex_gen(PectinV3DTexture *t) {
     PectinV3DBuffer *_argBuf;
     NSUInteger _argOff;
     NSString *_label;
+    id _type;   // the shader's struct (MTLStructType), or nil for the fixed record
+    NSUInteger _size, _align;
     uint8_t _scratch[256];
 }
 - (id)device;
@@ -923,6 +926,7 @@ struct RvFcVal { char name[64]; int index; unsigned dt; unsigned size; uint8_t b
     uint8_t _rvAniso;
 }
 - (id)device;
+- (uint64_t)gpuResourceID;
 @end
 
 @interface PectinV3DHeap : NSObject {
@@ -1107,6 +1111,14 @@ static void rv_handlers_run(struct rv_handlers h, id cb) {
 - (void)endEncoding;
 @end
 
+/* The buffers useResource: and useHeap: name. A function reaches them by addresses it reads from an argument
+ * buffer, so a job is told of them (they are in GPU memory anyway) to keep the CPU's and GPU's caches in step. */
+struct rv_used_set {
+    struct mfcs_buffer *gpu;
+    PectinV3DBuffer **b;   /* retained */
+    uint32_t n, cap;
+};
+
 @interface PectinV3DComputeCommandEncoder : NSObject {
 @public
     PectinV3DCommandBuffer *_cb;
@@ -1130,6 +1142,7 @@ static void rv_handlers_run(struct rv_handlers h, id cb) {
     NSString *_label;
     NSUInteger _dispatchType;   /* MTLDispatchType the encoder was made with */
     BOOL _usesIndirect;         /* useResource / useHeap: kernels may reach more than the bound resources */
+    struct rv_used_set _used;   /* the buffers among those */
 }
 - (void)setComputePipelineState:(PectinV3DComputePipelineState *)pso;
 - (void)setBuffer:(PectinV3DBuffer *)buf offset:(NSUInteger)offset atIndex:(NSUInteger)idx;
@@ -3918,6 +3931,7 @@ static pectin_unfair_lock gRvMapLock = PECTIN_UNFAIR_LOCK_INIT;
 static void rv_heap_release_range(PectinV3DHeap *h, NSUInteger off);
 static BOOL rv_heap_keep_texture(PectinV3DHeap *h, PectinV3DTexture *t);
 static BOOL rv_owned_buffer(PectinV3DBuffer *b);
+static BOOL rv_buf_gpu(PectinV3DBuffer *b, uint32_t *handle, uint32_t *va);
 /* The CPU's view of a buffer, mapped when first asked for; NULL if there is none. */
 static void *rv_buf_cpu(PectinV3DBuffer *b) {
     if (gIsWindowServer && b && b->_iosurface) mfrp_desktop_barrier();
@@ -4069,7 +4083,13 @@ PECTIN_RESOLVE_FALLBACK
     return _clientMap ? _clientBytes : cpu;
 }
 - (NSUInteger)length { return _length; }
-- (uint64_t)gpuAddress { return _gpuVa ? (uint64_t)_gpuVa : (uint64_t)(uintptr_t)_contents; }
+/* an application's shaders follow it (argument buffers): without a BO, the address of the mirror */
+- (uint64_t)gpuAddress {
+    uint32_t bh = 0, bva = 0;
+    if (_gpuVa) return _gpuVa;
+    if (!gIsWindowServer && rv_buf_gpu(self, &bh, &bva)) return bva;
+    return (uint64_t)(uintptr_t)_contents;
+}
 - (uint32_t)boHandle { return _boHandle; }
 - (void)didModifyRange:(NSRange)range {
     (void)range;
@@ -4263,6 +4283,57 @@ static void rv_mirror_free(struct rv_mirror_set *ms) {
     for (NSUInteger i = 0; i < ms->n; ++i) [ms->b[i] release];
     free(ms->b);
     memset(ms, 0, sizeof(*ms));
+}
+/* Adds a resource's buffer to the set; returns it when it was not in it yet. */
+static PectinV3DBuffer *rv_used_note(struct rv_used_set *us, id res) {
+    PectinV3DBuffer *b = nil;
+    if (pectin_is_cls(res, "PectinV3DBuffer")) b = (PectinV3DBuffer *)res;
+    else if (pectin_is_cls(res, "PectinV3DHeap")) b = ((PectinV3DHeap *)res)->_back;
+    uint32_t bh = 0, bva = 0;
+    if (!rv_buf_gpu(b, &bh, &bva)) return nil;
+    for (uint32_t i = 0; i < us->n; ++i) if (us->gpu[i].handle == bh) return nil;   /* a heap's buffers share one */
+    if (us->n == us->cap) {
+        const uint32_t cap = us->cap ? us->cap * 2 : 16;
+        struct mfcs_buffer *gpu = realloc(us->gpu, cap * sizeof(*gpu));
+        if (gpu) us->gpu = gpu;
+        PectinV3DBuffer **nb = gpu ? realloc(us->b, cap * sizeof(*nb)) : NULL;
+        if (!nb) return nil;
+        us->b = nb;
+        us->cap = cap;
+    }
+    us->gpu[us->n] = (struct mfcs_buffer){ .handle = bh, .va = bva, .owned_bo = rv_owned_buffer(b) };
+    us->b[us->n++] = [b retain];
+    return b;
+}
+static void rv_used_free(struct rv_used_set *us) {
+    for (uint32_t i = 0; i < us->n; ++i) [us->b[i] release];
+    free(us->b);
+    free(us->gpu);
+    memset(us, 0, sizeof(*us));
+}
+/* The word at a place in an argument buffer: the ID the application, or its argument encoder, put there. */
+static uint64_t rv_arg_word(const struct mfcs_arg_resource *r, PectinV3DBuffer *buf, NSUInteger off, const uint8_t *bytes,
+                            NSUInteger len) {
+    if (!bytes) {
+        bytes = buf ? (const uint8_t *)rv_buf_cpu(buf) : NULL;
+        len = bytes ? buf->_length : 0;
+        off += r->offset;
+    } else {
+        off = r->offset;
+    }
+    uint64_t word = 0;
+    if (bytes && len >= sizeof(word) && off <= len - sizeof(word)) memcpy(&word, bytes + off, sizeof(word));
+    return word;
+}
+static void rv_arg_sampler(struct mfcs_sampler *ms, uint64_t id) {
+    PectinSampler s;
+    memset(ms, 0, sizeof(*ms));
+    if (!pectin_find_sampler(id, &s)) return;
+    *ms = (struct mfcs_sampler){
+        .valid = 1, .min_linear = s.min_linear, .mag_linear = s.mag_linear, .addr_s = s.addr_s, .addr_t = s.addr_t,
+        .addr_r = s.addr_r, .normalized = s.normalized, .border = s.border, .mip = s.mip, .compare = s.compare,
+        .lod_clamp = 1, .lod_min = s.lod_min, .lod_max = s.lod_max, .max_aniso = s.aniso,
+    };
 }
 
 #include "stream.h"
@@ -4840,8 +4911,66 @@ PECTIN_RESOLVE_FALLBACK
 }
 @end
 
-static uint8_t *argument_field(PectinV3DArgumentEncoder *encoder, NSUInteger index) {
+@interface NSObject (PectinMTLTypeHints)
+- (id)members;
+- (id)structType;
+- (id)arrayType;
+- (id)elementStructType;
+- (id)elementArrayType;
+- (NSUInteger)argumentIndex;
+- (id)bufferStructType;
+- (NSUInteger)bufferDataSize;
+- (NSUInteger)bufferAlignment;
+@end
+
+/* How many argument ids a struct or an array takes. */
+static NSUInteger argument_array_ids(id array);
+static NSUInteger argument_struct_ids(id type) {
+    NSUInteger ids = 1;
+    id members = [type members];
+    for (NSUInteger i = 0; i < [members count]; ++i) {
+        id m = [members objectAtIndexedSubscript:i];
+        const NSUInteger n = [m structType] ? argument_struct_ids([m structType]) : [m arrayType] ? argument_array_ids([m arrayType]) : 1;
+        if ([m argumentIndex] + n > ids) ids = [m argumentIndex] + n;
+    }
+    return ids;
+}
+static NSUInteger argument_element_ids(id array) {
+    return [array elementStructType] ? argument_struct_ids([array elementStructType])
+         : [array elementArrayType] ? argument_array_ids([array elementArrayType]) : 1;
+}
+static NSUInteger argument_array_ids(id array) { return [array arrayLength] * argument_element_ids(array); }
+
+/* The byte offset of an [[id(n)]] in a struct, or SIZE_MAX. */
+static NSUInteger argument_type_offset(id type, NSUInteger index) {
+    NSUInteger offset = 0;
+    while (type) {
+        id members = [type members], member = nil;
+        for (NSUInteger i = 0; i < [members count]; ++i) {
+            id m = [members objectAtIndexedSubscript:i];
+            if ([m argumentIndex] <= index && (!member || [m argumentIndex] >= [member argumentIndex])) member = m;
+        }
+        if (!member) break;
+        index -= [member argumentIndex];
+        offset += [member offset];
+        type = [member structType];
+        for (id array = [member arrayType]; array; array = [array elementArrayType]) {
+            const NSUInteger ids = argument_element_ids(array), element = ids ? index / ids : SIZE_MAX;
+            if (element >= [array arrayLength]) return SIZE_MAX;
+            index %= ids;
+            offset += element * ([array stride] ? [array stride] : sizeof(uint64_t));   /* Metal gives resources no stride */
+            type = [array elementStructType];
+        }
+        if (!type) return index ? SIZE_MAX : offset;
+    }
+    return SIZE_MAX;
+}
+
+static uint8_t *argument_field(PectinV3DArgumentEncoder *encoder, NSUInteger index, size_t size) {
     PectinV3DBuffer *buffer = encoder->_argBuf;
+    if (buffer && encoder->_type)
+        return pectin_argument_at(buffer->_contents, buffer->_length, encoder->_argOff,
+                                  argument_type_offset(encoder->_type, index), size);
     return buffer ? pectin_argument_slot(buffer->_contents, buffer->_length, encoder->_argOff, index) : NULL;
 }
 
@@ -4850,21 +4979,22 @@ PECTIN_RESOLVE_FALLBACK
 - (void)dealloc {
     if (_argBuf) [_argBuf release];
     if (_label) [_label release];
+    [_type release];
     [super dealloc];
 }
 - (id)device { return _device; }
-- (NSUInteger)encodedLength { return PECTIN_ARGUMENT_BYTES; }
-- (NSUInteger)alignment { return PECTIN_ARGUMENT_ALIGN; }
+- (NSUInteger)encodedLength { return _type ? _size : PECTIN_ARGUMENT_BYTES; }
+- (NSUInteger)alignment { return _type ? _align : PECTIN_ARGUMENT_ALIGN; }
 - (void)setArgumentBuffer:(id)buf offset:(NSUInteger)off {
     pectin_assign_retained((id *)&_argBuf, buf, "PectinV3DBuffer");
     if (_argBuf) rv_buf_cpu(_argBuf);
     _argOff = off;
 }
 - (void)setArgumentBuffer:(id)buf startOffset:(NSUInteger)off arrayElement:(NSUInteger)el {
-    [self setArgumentBuffer:buf offset:pectin_argument_offset(off, el)];
+    [self setArgumentBuffer:buf offset:_type ? off + el * _size : pectin_argument_offset(off, el)];
 }
 - (void)setBuffer:(id)buf offset:(NSUInteger)off atIndex:(NSUInteger)idx {
-    uint8_t *field = argument_field(self, idx);
+    uint8_t *field = argument_field(self, idx, sizeof(uint64_t));
     if (field) pectin_encode(field, buf ? [(PectinV3DBuffer *)buf gpuAddress] + off : 0);
 }
 - (void)setBuffers:(const id *)bufs offsets:(const NSUInteger *)offs withRange:(NSRange)r {
@@ -4872,7 +5002,7 @@ PECTIN_RESOLVE_FALLBACK
         [self setBuffer:(bufs ? bufs[i] : nil) offset:(offs ? offs[i] : 0) atIndex:r.location + i];
 }
 - (void)setTexture:(id)tex atIndex:(NSUInteger)idx {
-    uint8_t *field = argument_field(self, idx);
+    uint8_t *field = argument_field(self, idx, sizeof(uint64_t));
     if (field) pectin_encode(field, tex ? [(PectinV3DTexture *)tex gpuResourceID] : 0);
 }
 - (void)setTextures:(const id *)texs withRange:(NSRange)r {
@@ -4880,15 +5010,15 @@ PECTIN_RESOLVE_FALLBACK
         [self setTexture:(texs ? texs[i] : nil) atIndex:r.location + i];
 }
 - (void)setSamplerState:(id)s atIndex:(NSUInteger)idx {
-    uint8_t *field = argument_field(self, idx);
-    if (field) pectin_encode(field, s != nil);
+    uint8_t *field = argument_field(self, idx, sizeof(uint64_t));
+    if (field) pectin_encode(field, s ? [(PectinV3DSamplerState *)s gpuResourceID] : 0);
 }
 - (void)setSamplerStates:(const id *)s withRange:(NSRange)r {
     for (NSUInteger i = 0; i < r.length; ++i)
         [self setSamplerState:(s ? s[i] : nil) atIndex:r.location + i];
 }
 - (void *)constantDataAtIndex:(NSUInteger)idx {
-    uint8_t *field = argument_field(self, idx);
+    uint8_t *field = argument_field(self, idx, 1);
     return field ? field : _scratch;
 }
 - (NSString *)label { return _label; }
@@ -4928,6 +5058,14 @@ PECTIN_RESOLVE_FALLBACK
 @implementation PectinV3DSamplerState
 PECTIN_RESOLVE_FALLBACK
 - (id)device { return _device; }
+- (uint64_t)gpuResourceID {
+    const PectinSampler s = {
+        .normalized = _rvNormalized != 0, .min_linear = _rvMinLinear, .mag_linear = _rvMagLinear, .mip = _rvMip,
+        .addr_s = _rvAddrS, .addr_t = _rvAddrT, .addr_r = _rvAddrR, .border = _rvBorder, .compare = _rvCompare,
+        .aniso = _rvAniso, .lod_min = _rvLodMin, .lod_max = _rvLodMax,
+    };
+    return pectin_sampler_id(&s);
+}
 @end
 
 /* a heap is one BO and its buffers are ranges of it, as on Apple's GPUs. Before, every buffer of a
@@ -5868,7 +6006,8 @@ PECTIN_APP_FALLBACK("compute command encoder")
 - (void)waitForFence:(id)f { (void)f; }
 - (void)barrierAfterQueueStages:(NSUInteger)a beforeStages:(NSUInteger)b { (void)a; (void)b; }
 /* residency: every buffer, texture and heap of this device is in GPU memory while it exists */
-- (void)useHeaps:(const id *)h count:(NSUInteger)c { (void)h; (void)c; _usesIndirect = YES; }
+- (void)rvUse:(id)r { _usesIndirect = YES; (void)rv_used_note(&_used, r); }
+- (void)useHeaps:(const id *)h count:(NSUInteger)c { for (NSUInteger i = 0; h && i < c; ++i) [self rvUse:h[i]]; }
 /* the stage-in region feeds a pipeline's stage_in inputs; pipelines with a stageInputDescriptor are
  * refused when they are made, and for any other pipeline Metal ignores the region */
 - (void)setStageInRegion:(MTLRegion)r { (void)r; }
@@ -5884,6 +6023,7 @@ PECTIN_APP_FALLBACK("compute command encoder")
         if (_boundTexs[i]) [_boundTexs[i] release];
         if (_boundSamps[i]) [_boundSamps[i] release];
     }
+    rv_used_free(&_used);
     [super dealloc];
 }
 - (void)setComputePipelineState:(PectinV3DComputePipelineState *)pso {
@@ -5960,9 +6100,11 @@ PECTIN_APP_FALLBACK("compute command encoder")
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)len atIndex:(NSUInteger)idx { if (idx < 31) _tgLen[idx] = len; }
 - (void)setImageblockWidth:(NSUInteger)w height:(NSUInteger)h { _ibWidth = w; _ibHeight = h; }
-- (void)useResource:(id)r usage:(NSUInteger)u { (void)r; (void)u; _usesIndirect = YES; }
-- (void)useResources:(const id *)r count:(NSUInteger)c usage:(NSUInteger)u { (void)r; (void)c; (void)u; _usesIndirect = YES; }
-- (void)useHeap:(id)h { (void)h; _usesIndirect = YES; }
+- (void)useResource:(id)r usage:(NSUInteger)u { (void)u; [self rvUse:r]; }
+- (void)useResources:(const id *)r count:(NSUInteger)c usage:(NSUInteger)u {
+    (void)u; for (NSUInteger i = 0; r && i < c; ++i) [self rvUse:r[i]];
+}
+- (void)useHeap:(id)h { [self rvUse:h]; }
 - (void)memoryBarrierWithScope:(NSUInteger)s { (void)s; }
 - (void)memoryBarrierWithResources:(const id *)r count:(NSUInteger)c { (void)r; (void)c; }
 - (void)pushDebugGroup:(NSString *)s { (void)s; }
@@ -6001,6 +6143,8 @@ PECTIN_APP_FALLBACK("compute command encoder")
     struct mfcs_bindings *b = calloc(1, sizeof(*b));
     struct rv_mirror_set mir = { 0 };
     uint32_t texMir = 0;   /* bit i: texture i runs from its host-memory mirror */
+    PectinV3DTexture *texs[16], *argTexs[16] = { nil };   /* bound, and read from argument buffers (retained) */
+    memcpy(texs, _boundTexs, sizeof(texs));
     char emsg[320];
     emsg[0] = 0;
     if (!b) { snprintf(emsg, sizeof(emsg), "out of memory"); goto fail; }
@@ -6032,8 +6176,13 @@ PECTIN_APP_FALLBACK("compute command encoder")
             b->buffers[i].size = _boundOffs[i] < bb->_length ? (uint32_t)(bb->_length - _boundOffs[i]) : 0;
         }
     }
+    struct mfcs_arg_resource r;
+    for (uint32_t i = 0; mfcs_pipeline_arg_resource((struct mfcs_pipeline *)_pso->_mfcs, i, &r); ++i)
+        if (!r.sampler)
+            texs[r.slot] = argTexs[r.slot] = retain_texture(rv_arg_word(&r, _boundBufs[r.buffer], _boundOffs[r.buffer],
+                                                                      b->buffers[r.buffer].bytes, b->buffers[r.buffer].bytes_len));
     for (int i = 0; i < 16; ++i) {
-        PectinV3DTexture *t = _boundTexs[i];
+        PectinV3DTexture *t = texs[i];
         if (!t) continue;
         struct mfcs_texture *mt = &b->textures[i];
         if (t->_parentBuf) {
@@ -6081,6 +6230,11 @@ PECTIN_APP_FALLBACK("compute command encoder")
         if (mt->pixel_format == 260 && rv_tex_root(t)->_pixelFormat == 260)
             mfcs_bind_depth_plane(mt);
     }
+    if (mfcs_pipeline_reads_addresses((struct mfcs_pipeline *)_pso->_mfcs)) {
+        for (uint32_t i = 0; i < _used.n; ++i) rv_mirror_note(&mir, _used.b[i]);
+        b->used = _used.gpu;
+        b->used_count = _used.n;
+    }
     b->imageblock_width = (uint32_t)_ibWidth;
     b->imageblock_height = (uint32_t)_ibHeight;
     for (int i = 0; i < MFCS_MAX_TG_BUFFERS; ++i)
@@ -6089,6 +6243,10 @@ PECTIN_APP_FALLBACK("compute command encoder")
         if (_sampLodSet[i]) rv_app_sampler_lod(&b->samplers[i], _boundSamps[i], _sampLodMin[i], _sampLodMax[i]);
         else rv_app_sampler(&b->samplers[i], _boundSamps[i]);
     }
+    for (uint32_t i = 0; mfcs_pipeline_arg_resource((struct mfcs_pipeline *)_pso->_mfcs, i, &r); ++i)
+        if (r.sampler)
+            rv_arg_sampler(&b->samplers[r.slot], rv_arg_word(&r, _boundBufs[r.buffer], _boundOffs[r.buffer],
+                                                             b->buffers[r.buffer].bytes, b->buffers[r.buffer].bytes_len));
     {
         const uint32_t tgs[3] = { (uint32_t)grid.width, (uint32_t)grid.height, (uint32_t)grid.depth };
         const uint32_t tpg[3] = { (uint32_t)(tg.width ? tg.width : 1), (uint32_t)(tg.height ? tg.height : 1),
@@ -6111,7 +6269,7 @@ PECTIN_APP_FALLBACK("compute command encoder")
             rv_mirror_free(&mir);
             const uint32_t wmask = mfcs_pipeline_tex_write_mask((struct mfcs_pipeline *)_pso->_mfcs);
             for (int i = 0; i < 16; ++i) {
-                PectinV3DTexture *t = _boundTexs[i];
+                PectinV3DTexture *t = texs[i];
                 if (!t) continue;
                 if (wmask & (1u << i)) {
                     if (texMir & (1u << i)) {
@@ -6132,6 +6290,7 @@ PECTIN_APP_FALLBACK("compute command encoder")
             if (_cb->_gpuStart == 0.0) _cb->_gpuStart = t0;
             _cb->_gpuEnd = t1;
             _cb->_gpuDurationSec += t1 - t0;
+            for (int i = 0; i < 16; ++i) [argTexs[i] release];
             free(b);
             return;
         }
@@ -6146,10 +6305,11 @@ fail:
          * cannot run does (draws that sample them are skipped instead of showing stale data) */
         const uint32_t wmask = mfcs_pipeline_tex_write_mask((struct mfcs_pipeline *)_pso->_mfcs);
         for (int i = 0; i < 16; ++i) {
-            PectinV3DTexture *t = _boundTexs[i];
+            PectinV3DTexture *t = texs[i];
             if (t && (wmask & (1u << i)) && t->_contents) rv_cs_mark(t->_contents, 1);
         }
     }
+    for (int i = 0; i < 16; ++i) [argTexs[i] release];
     {
         static int sLogs = 0;
         if (sLogs < 20) { ++sLogs; char m[360]; snprintf(m, sizeof(m), "compute dispatch failed: %s", emsg); pectin_public_log(m); }
@@ -8527,6 +8687,8 @@ static int gPectinPresentSeq = 0;
     BOOL _failed, _ended;
     NSString *_label;
     struct rv_mirror_set _mir; /* mirrored buffers the pass uses */
+    struct rv_used_set _used;
+    PectinV3DBuffer *_bufs[2][MFCS_MAX_BUFFERS];   /* the bound buffers (kept by rvKeep:) */
     PectinV3DTexture *_colorTexs[MFRP_MAX_RTS];
     PectinV3DTexture *_zsTexs[2];
     PectinV3DTexture *_resolveTexs[MFRP_MAX_RTS];   /* 4x: the resolve textures (kept by rvKeep:) */
@@ -8896,6 +9058,8 @@ PECTIN_APP_FALLBACK("render command encoder")
 /* Each parallel sub-encoder starts with fresh draw state but shares the attachments. */
 - (void)rvResetDrawState {
     memset(&_st, 0, sizeof(_st));
+    _st.used = _used.gpu;
+    _st.used_count = _used.n;
     _st.depth_compare = 7;
     for (int f = 0; f < 2; ++f) {
         struct mfrp_stencil_face *sf = f ? &_st.stencil_back : &_st.stencil_front;
@@ -8914,6 +9078,7 @@ PECTIN_APP_FALLBACK("render command encoder")
         for (int i = 0; i < MFCS_MAX_BUFFERS; ++i) free(_bytes[s][i]);
     for (NSUInteger i = 0; i < _nkeep; ++i) [_keep[i] release];
     free(_keep);
+    rv_used_free(&_used);
     rv_mirror_free(&_mir);
     if (_label) [_label release];
     [super dealloc];
@@ -8990,6 +9155,7 @@ static struct mfrp_stage_bindings *rv_stage(PectinV3DAppRenderEncoder *e, int s)
     if (idx >= MFCS_MAX_BUFFERS) return;
     struct mfcs_buffer *mb = &rv_stage(self, s)->buffers[idx];
     memset(mb, 0, sizeof(*mb));
+    _bufs[s][idx] = nil;
     if (!buf || !pectin_is_cls(buf, "PectinV3DBuffer")) return;
     PectinV3DBuffer *b = (PectinV3DBuffer *)buf;
     [self rvKeep:buf];
@@ -9001,6 +9167,7 @@ static struct mfrp_stage_bindings *rv_stage(PectinV3DAppRenderEncoder *e, int s)
         return;
     }
     rv_mirror_note(&_mir, b);
+    _bufs[s][idx] = b;
     mb->handle = bh;
     mb->owned_bo = rv_owned_buffer(b);
     mb->va = bva;
@@ -9026,6 +9193,7 @@ static struct mfrp_stage_bindings *rv_stage(PectinV3DAppRenderEncoder *e, int s)
     if (idx >= MFCS_MAX_BUFFERS) return;
     struct mfcs_buffer *mb = &rv_stage(self, s)->buffers[idx];
     memset(mb, 0, sizeof(*mb));
+    _bufs[s][idx] = nil;
     if (!bytes || !len) return;
     if (_bytesCap[s][idx] < len) {
         uint8_t *p = realloc(_bytes[s][idx], len);
@@ -9116,20 +9284,27 @@ static struct mfrp_stage_bindings *rv_stage(PectinV3DAppRenderEncoder *e, int s)
 - (void)setFragmentSamplerStates:(const id *)s withRange:(NSRange)r {
     for (NSUInteger k = 0; k < r.length; ++k) [self rvSetSampler:s ? s[k] : nil index:r.location + k stage:1];
 }
-/* resources are resident (one GPU address space) and work runs in encoding order */
-- (void)useResource:(id)res usage:(NSUInteger)u { (void)u; [self rvKeep:res]; }
-- (void)useResource:(id)res usage:(NSUInteger)u stages:(NSUInteger)st { (void)u; (void)st; [self rvKeep:res]; }
+/* every resource is in the one GPU address space and work runs in encoding order */
+- (void)rvUse:(id)res {
+    [self rvKeep:res];
+    PectinV3DBuffer *b = rv_used_note(&_used, res);
+    if (b) rv_mirror_note(&_mir, b);
+    _st.used = _used.gpu;
+    _st.used_count = _used.n;
+}
+- (void)useResource:(id)res usage:(NSUInteger)u { (void)u; [self rvUse:res]; }
+- (void)useResource:(id)res usage:(NSUInteger)u stages:(NSUInteger)st { (void)u; (void)st; [self rvUse:res]; }
 - (void)useResources:(const id *)res count:(NSUInteger)c usage:(NSUInteger)u {
-    (void)u; for (NSUInteger i = 0; res && i < c; ++i) [self rvKeep:res[i]];
+    (void)u; for (NSUInteger i = 0; res && i < c; ++i) [self rvUse:res[i]];
 }
 - (void)useResources:(const id *)res count:(NSUInteger)c usage:(NSUInteger)u stages:(NSUInteger)st {
-    (void)u; (void)st; for (NSUInteger i = 0; res && i < c; ++i) [self rvKeep:res[i]];
+    (void)u; (void)st; for (NSUInteger i = 0; res && i < c; ++i) [self rvUse:res[i]];
 }
-- (void)useHeap:(id)h { [self rvKeep:h]; }
-- (void)useHeap:(id)h stages:(NSUInteger)st { (void)st; [self rvKeep:h]; }
-- (void)useHeaps:(const id *)h count:(NSUInteger)c { for (NSUInteger i = 0; h && i < c; ++i) [self rvKeep:h[i]]; }
+- (void)useHeap:(id)h { [self rvUse:h]; }
+- (void)useHeap:(id)h stages:(NSUInteger)st { (void)st; [self rvUse:h]; }
+- (void)useHeaps:(const id *)h count:(NSUInteger)c { for (NSUInteger i = 0; h && i < c; ++i) [self rvUse:h[i]]; }
 - (void)useHeaps:(const id *)h count:(NSUInteger)c stages:(NSUInteger)st {
-    (void)st; for (NSUInteger i = 0; h && i < c; ++i) [self rvKeep:h[i]];
+    (void)st; for (NSUInteger i = 0; h && i < c; ++i) [self rvUse:h[i]];
 }
 /* Render pass barriers. What a pass's functions write here is its attachments
  * (fragment and tile stages): vertex and fragment functions' buffer stores and texture writes are
@@ -9218,6 +9393,25 @@ enum { RV_STAGE_FRAGMENT = 2, RV_STAGE_TILE = 4 };
     [self rvFail:m];
 }
 /* ---- draws ---- */
+/* The draw state, or a copy with the textures and samplers that the functions read from argument buffers. */
+- (const struct mfrp_draw_state *)rvArgumentResources:(struct mfrp_draw_state *)copy {
+    const struct mfrp_draw_state *st = &_st;
+    struct mfcs_arg_resource r;
+    for (int s = 0; s < 2; ++s) {
+        for (uint32_t i = 0; mfrp_pipeline_arg_resource(_st.pipeline, s, i, &r); ++i) {
+            if (st != copy) { *copy = _st; st = copy; }
+            struct mfrp_stage_bindings *b = s ? &copy->fs : &copy->vs;
+            const struct mfcs_buffer *mb = &b->buffers[r.buffer];
+            const uint64_t word = rv_arg_word(&r, _bufs[s][r.buffer], mb->offset, mb->bytes, mb->bytes_len);
+            if (r.sampler) { rv_arg_sampler(&b->samplers[r.slot], word); continue; }
+            PectinV3DTexture *t = retain_texture(word);
+            if (t) [self rvKeep:t];
+            rv_app_shader_tex(&b->textures[r.slot], t, &_mir);
+            [t release];
+        }
+    }
+    return st;
+}
 - (void)rvDraw:(struct mfrp_draw *)dr {
     if (_failed || _ended) return;
     if (!_pass) { [self rvFail:"draw in a render pass that could not be set up"]; return; }
@@ -9225,7 +9419,8 @@ enum { RV_STAGE_FRAGMENT = 2, RV_STAGE_TILE = 4 };
     if (_fillMode != 0) { [self rvFail:"MTLTriangleFillModeLines is not supported"]; return; }
     if (_visMode != 0) { [self rvFail:"visibility result (occlusion query) counting is not supported"]; return; }
     char err[360];
-    if (!mfrp_draw(_pass, &_st, dr, err, sizeof(err))) { [self rvFail:err]; return; }
+    struct mfrp_draw_state args;
+    if (!mfrp_draw(_pass, [self rvArgumentResources:&args], dr, err, sizeof(err))) { [self rvFail:err]; return; }
     ++_draws;
 }
 - (void)drawPrimitives:(NSUInteger)pt vertexStart:(NSUInteger)vs vertexCount:(NSUInteger)vc
@@ -14313,6 +14508,38 @@ static const char *rv_cs_desc_refusal(id desc) {
     PectinV3DArgumentEncoder *ae = [[PectinV3DArgumentEncoder alloc] init];
     ae->_device = self;
     return ae;
+}
+- (id)newArgumentEncoderWithBufferBinding:(id)binding {
+    id type = [binding respondsToSelector:@selector(bufferStructType)] ? [binding bufferStructType] : nil;
+    if (!type) return nil;
+    PectinV3DArgumentEncoder *ae = [self newArgumentEncoderWithArguments:nil];
+    ae->_type = [type retain];
+    ae->_size = [binding bufferDataSize];
+    ae->_align = [binding bufferAlignment];
+    return ae;
+}
+/* -[MTLFunction newArgumentEncoderWithBufferIndex:] of Apple's functions needs their reflection from a Metal
+ * back-end compiler, which V3D has not (PectinV3DCompiler), and stops the application without it. For functions
+ * of this device it comes from their AIR, as for pipelines. */
+typedef id (*rv_function_encoder_fn)(id, SEL, NSUInteger, id *, id);
+static rv_function_encoder_fn rv_function_encoder;
+static id rv_new_function_encoder(id fn, SEL cmd, NSUInteger index, id *reflection, id archives) {
+    if ([[fn device] isKindOfClass:[PectinV3DDevice class]]) {
+        id list = [objc_getClass("NSMutableArray") array];
+        reflect_function(fn, nil, list);
+        for (NSUInteger i = 0; i < [list count]; ++i) {
+            id binding = [list objectAtIndexedSubscript:i];
+            if ([binding type] || [binding index] != index || ![binding bufferStructType]) continue;
+            if (reflection) *reflection = [[binding retain] autorelease];
+            return [[fn device] newArgumentEncoderWithBufferBinding:binding];
+        }
+    }
+    return rv_function_encoder(fn, cmd, index, reflection, archives);
+}
++ (void)initialize {
+    if (self != [PectinV3DDevice class]) return;
+    void *m = class_getInstanceMethod(objc_getClass("_MTLFunction"), @selector(newArgumentEncoderWithBufferIndex:reflection:binaryArchives:));
+    if (m) rv_function_encoder = (rv_function_encoder_fn)method_setImplementation(m, (void *)rv_new_function_encoder);
 }
 - (id)newFunctionWithGLIR:(void *)ir functionType:(NSUInteger)ft { (void)ir; (void)ft; return [[self newDefaultLibrary] newFunctionWithName:nil]; }
 - (id)newFunctionWithGLCoreIR:(void *)ir functionType:(NSUInteger)ft { (void)ir; (void)ft; return [[self newDefaultLibrary] newFunctionWithName:nil]; }

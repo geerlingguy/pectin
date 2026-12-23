@@ -20,6 +20,7 @@
 struct nir_shader;
 
 #define MF_AIR_MAX_VARYINGS 32
+#define MF_AIR_MAX_ARG_RESOURCES 32     /* 16 texture and 16 sampler slots */
 #define MF_AIR_INLINE_SAMPLER_BASE 16   /* Metal allows 16 argument samplers */
 #define MF_AIR_MAX_INLINE_SAMPLERS 8    /* distinct constexpr samplers per function */
 #define MF_AIR_IB_PARAM_UBO 31          /* UBO slot holding runtime uvec2 imageblock size */
@@ -124,6 +125,17 @@ struct mf_air_info {
    bool writes_layer, reads_layer;
    /* vertex: writes [[point_size]]; fragment: reads [[point_coord]] */
    bool writes_point_size, reads_point_coord;
+   /* reads pointers from an argument buffer (loads go to GPU addresses, not to the buffers bound);
+    * writes_addresses: a kernel that also stores through them */
+   bool reads_addresses, writes_addresses;
+   /* textures and samplers read from an argument buffer, each given a slot no argument has: the caller
+    * finds what the bound buffer holds at 'offset' and binds it there */
+   struct mf_air_arg_resource {
+      uint32_t offset;
+      uint8_t buffer, slot;
+      bool sampler;
+   } arg_resources[MF_AIR_MAX_ARG_RESOURCES];
+   uint32_t arg_resource_count;
 };
 
 /* Translate function 'name' of one AIR bitcode module. Returns NULL and a
