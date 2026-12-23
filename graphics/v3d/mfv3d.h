@@ -300,6 +300,7 @@ enum mf_format {
    MF_FORMAT_S8,
    MF_FORMAT_ASTC_8X8,
    MF_FORMAT_ASTC_8X8_SRGB,
+   MF_FORMAT_RG11B10F,
 };
 
 /* Bytes per stored element (one block for compressed textures). */

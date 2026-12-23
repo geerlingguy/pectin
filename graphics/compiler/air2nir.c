@@ -1028,6 +1028,10 @@ bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md)
          new_val(c, arg, AV_VALUE)->def = nir_iadd(b, nir_load_instance_id(b), nir_load_base_instance(b));
       } else if (!strcmp(kind, "air.base_instance")) {
          new_val(c, arg, AV_VALUE)->def = nir_load_base_instance(b);
+      } else if (!strcmp(kind, "air.amplification_id") || !strcmp(kind, "air.amplification_count")) {
+         /* V3D has no vertex amplification: the only view */
+         new_val(c, arg, AV_VALUE)->def =
+            cast_compute_sysval(b, nir_imm_int(b, !strcmp(kind, "air.amplification_count")), ty);
       } else if (!strcmp(kind, "air.base_vertex")) {
          new_val(c, arg, AV_VALUE)->def = nir_load_base_vertex(b);
       } else if (!c->simd32 && !strcmp(kind, "air.thread_position_in_grid")) {

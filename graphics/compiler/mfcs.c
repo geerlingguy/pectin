@@ -164,6 +164,7 @@ enum fmt_id {
    F_RG16UI,    /* RG16Uint jump-flood coordinates */
    F_INT,       /* every other integer format: fmt_desc.nc channels of .bits bits, .sgn signed */
    F_ASTC_8X8,  /* 16 bytes per block, TMU only */
+   F_RG11B10F,
    F_COUNT
 };
 
@@ -194,7 +195,7 @@ static const struct fmt_desc k_formats[] = {
    { 103, F_INT, 8, 0, 0, 2, 32, 0 },  { 104, F_INT, 8, 0, 0, 2, 32, 1 },
    { 113, F_INT, 8, 0, 1, 4, 16, 0 },  { 114, F_INT, 8, 0, 1, 4, 16, 1 },
    { 123, F_INT, 16, 0, 1, 4, 32, 0 }, { 124, F_INT, 16, 0, 1, 4, 32, 1 },
-   { 94, F_RGB10A2, 4, 0, 1 },
+   { 94, F_RGB10A2, 4, 0, 1 },         { 92, F_RG11B10F, 4, 0, 0 },
 };
 
 static bool
@@ -654,7 +655,8 @@ mfcs_pipeline_set_exact_sampling(struct mfcs_pipeline *p, uint32_t tex_mask)
 static bool
 tmu_inexact_format(const struct fmt_desc *f)
 {
-   return f && (f->id == F_RGB10A2 || f->id == F_RGBA16F || f->id == F_RG16F || f->id == F_R16F);
+   return f && (f->id == F_RGB10A2 || f->id == F_RGBA16F || f->id == F_RG16F || f->id == F_R16F ||
+                f->id == F_RG11B10F);
 }
 
 /* ---- texture lowering (raw memory) -------------------------------------- */
@@ -911,6 +913,11 @@ fetch_at(nir_builder *b, const struct lower_ctx *lc, const struct fmt_desc *f, u
             nir_fmul_imm(b, nir_u2f32(b, nir_ubitfield_extract_imm(b, w, i * 10, 10)), 1.0 / 1023.0);
       c[3] = nir_fmul_imm(b, nir_u2f32(b, nir_ubitfield_extract_imm(b, w, 30, 2)), 1.0 / 3.0);
       r = nir_vec(b, c, 4);
+      break;
+   }
+   case F_RG11B10F: {
+      nir_def *c = nir_format_unpack_11f11f10f(b, w);
+      r = nir_vec4(b, nir_channel(b, c, 0), nir_channel(b, c, 1), nir_channel(b, c, 2), one);
       break;
    }
    default:
@@ -1440,6 +1447,9 @@ store_texel_at(nir_builder *b, const struct fmt_desc *f, nir_def *idx, nir_def *
       nir_store_ssbo(b, wv, idx, addr, .align_mul = 4, .write_mask = 1);
       break;
    }
+   case F_RG11B10F:
+      nir_store_ssbo(b, nir_format_pack_11f11f10f(b, val), idx, addr, .align_mul = 4, .write_mask = 1);
+      break;
    default:
       break;
    }
@@ -1565,7 +1575,8 @@ static int
 tmu_format(const struct fmt_desc *f, enum mf_format *mf, uint8_t sw[4], bool *is32)
 {
    enum { Z = 0, O = 1, R = 2, G = 3, B = 4, A = 5 };
-   const uint8_t rgba[4] = { R, G, B, A }, rg[4] = { R, G, Z, O }, r[4] = { R, Z, Z, O }, a8[4] = { Z, Z, Z, R };
+   const uint8_t rgba[4] = { R, G, B, A }, rg[4] = { R, G, Z, O }, r[4] = { R, Z, Z, O }, a8[4] = { Z, Z, Z, R },
+                 rgb[4] = { R, G, B, O };
    const uint8_t *s = rgba;
    *is32 = false;
    switch (f->id) {
@@ -1579,6 +1590,7 @@ tmu_format(const struct fmt_desc *f, enum mf_format *mf, uint8_t sw[4], bool *is
    case F_RG16F:    *mf = MF_FORMAT_RG16F; s = rg; break;
    case F_R16F:     *mf = MF_FORMAT_R16F; s = r; break;
    case F_RGB10A2:  *mf = f->mtl == 94 ? MF_FORMAT_BGR10A2_UNORM : MF_FORMAT_RGB10A2_UNORM; break;
+   case F_RG11B10F: *mf = MF_FORMAT_RG11B10F; s = rgb; break;
    case F_RGBA32F:  *mf = MF_FORMAT_RGBA32F; *is32 = true; break;
    case F_RG32F:    *mf = MF_FORMAT_RG32F; *is32 = true; s = rg; break;
    case F_R32F:     *mf = MF_FORMAT_R32F; *is32 = true; s = r; break;
@@ -4849,6 +4861,7 @@ rp_rt_format(uint32_t mtl, bool *ok)
    case 30:  return MF_FORMAT_RG8_UNORM;
    case 90:  return MF_FORMAT_RGB10A2_UNORM;
    case 94:  return MF_FORMAT_BGR10A2_UNORM;
+   case 92:  return MF_FORMAT_RG11B10F;
    case 53:  return MF_FORMAT_R32_UINT;
    case 13:  return MF_FORMAT_R8_UINT;
    default:  *ok = false; return MF_FORMAT_RGBA8_UNORM;
@@ -4907,6 +4920,15 @@ rp_blend_factor(uint8_t f)
       8 /* dst alpha */, 9, 14 /* src alpha saturated */, 10 /* blend colour */, 11, 12 /* blend alpha */, 13,
    };
    return f < 15 ? map[f] : 0xff;
+}
+
+/* The tile buffer keeps an alpha for RG11B10Float, which has none: blending reads 1. */
+static uint8_t
+rp_target_blend_factor(enum mf_format format, uint8_t f)
+{
+   if (format == MF_FORMAT_RG11B10F && f >= 8 && f <= 10)
+      f = f == 8;
+   return rp_blend_factor(f);
 }
 
 /* MTLStencilOperation -> V3D (Keep and Zero are swapped) */
@@ -9138,11 +9160,11 @@ mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct m
       if (p->rt_fmt[i] == MF_FORMAT_BGR10_XR)
          rts[i].write_mask = (c->write_mask & 14u) ? 1 : 0;
       rts[i].blend = c->blend != 0;
-      rts[i].src_rgb = rp_blend_factor(c->src_rgb);
-      rts[i].dst_rgb = rp_blend_factor(c->dst_rgb);
+      rts[i].src_rgb = rp_target_blend_factor(p->rt_fmt[i], c->src_rgb);
+      rts[i].dst_rgb = rp_target_blend_factor(p->rt_fmt[i], c->dst_rgb);
       rts[i].mode_rgb = c->op_rgb;
-      rts[i].src_a = rp_blend_factor(c->src_a);
-      rts[i].dst_a = rp_blend_factor(c->dst_a);
+      rts[i].src_a = rp_target_blend_factor(p->rt_fmt[i], c->src_a);
+      rts[i].dst_a = rp_target_blend_factor(p->rt_fmt[i], c->dst_a);
       rts[i].mode_a = c->op_a;
    }
    if (ps->job.nrt < p->nrt) {
