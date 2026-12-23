@@ -19,7 +19,7 @@ static nir_def *constant(nir_builder *b, unsigned offset)
                         .align_mul = 4, .range_base = 0, .range = 65536);
 }
 
-static int slots(const struct glsl_type *type, bool bindless)
+static unsigned slots(const struct glsl_type *type, bool bindless)
 {
     return glsl_count_attribute_slots(type, false);
 }
