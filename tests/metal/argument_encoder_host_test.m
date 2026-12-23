@@ -4,6 +4,9 @@
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
+#include <execinfo.h>
+#include <signal.h>
+#include <unistd.h>
 
 static int fails = 0;
 #define CHECK(c, ...) do { if (c) printf("ok   " __VA_ARGS__); else { printf("FAIL " __VA_ARGS__); ++fails; } printf("\n"); } while (0)
@@ -28,31 +31,44 @@ static id<MTLFunction> moved(id<MTLFunction> f, id dev) {
     return device && (id)f.device == dev ? f : nil;
 }
 
-// What Metal asks a device for, if the driver does not answer it
-static void trace(Class driver, Class apple) {
+// What Metal asks a device for: prints the calls, and passes them on
+static void trace(Class target, Class from, BOOL pass) {
     NSMutableSet *seen = [NSMutableSet set];
-    for (Class c = apple; c && c != NSObject.class; c = class_getSuperclass(c)) {
+    for (Class c = from; c && c != NSObject.class; c = class_getSuperclass(c)) {
         unsigned n = 0;
         Method *m = class_copyMethodList(c, &n);
         for (unsigned i = 0; i < n; ++i) {
             SEL sel = method_getName(m[i]);
             NSString *name = NSStringFromSelector(sel);
-            if (![name containsString:@"rgumentEncoder"] && ![name containsString:@"rgumentBuffer"]) continue;
-            printf("     %s -%s %s\n", class_getName(c), name.UTF8String, method_getTypeEncoding(m[i]));
-            if ([seen containsObject:name] || method_getTypeEncoding(m[i])[0] != '@') continue;
+            if (![name containsString:@"rgument"] && ![name containsString:@"eflection"]) continue;
+            const char *types = method_getTypeEncoding(m[i]);
+            printf("     %s -%s %s\n", class_getName(c), name.UTF8String, types);
+            if ([seen containsObject:name] || types[0] != '@') continue;
+            if (![name containsString:@"rgument"] && ![name hasPrefix:@"functionReflection"]) continue;
             [seen addObject:name];
-            char type[8] = "";
-            method_getArgumentType(m[i], 2, type, sizeof type);
+            char type[64] = "";
+            if (method_getNumberOfArguments(m[i]) > 2) method_getArgumentType(m[i], 2, type, sizeof type);
             const BOOL object = type[0] == '@';
-            class_addMethod(driver, sel, imp_implementationWithBlock(^id(id self, void *a) {
-                (void)self;
-                printf("     asked for -%s %s\n", name.UTF8String,
-                       object && a ? [(__bridge id)a debugDescription].UTF8String : "");
-                return nil;
-            }), method_getTypeEncoding(m[i]));
+            IMP old = pass ? class_getMethodImplementation(target, sel) : NULL;
+            class_replaceMethod(target, sel, imp_implementationWithBlock(^void *(void *self, void *a, void *b, void *d, void *g) {
+                static int busy;   // a description may call these methods too
+                if (!busy++) printf("     asked for -%s %s\n", name.UTF8String,
+                                    object && a ? [(__bridge id)a debugDescription].UTF8String : "");
+                --busy;
+                void *r = old ? ((void *(*)(void *, SEL, void *, void *, void *, void *))old)(self, sel, a, b, d, g) : NULL;
+                printf("     -%s gives a %s\n", name.UTF8String, r ? object_getClassName((__bridge id)r) : "nil");
+                return r;
+            }), types);
         }
         free(m);
     }
+}
+
+static void aborted(int sig) {
+    (void)sig;
+    void *frames[48];
+    backtrace_symbols_fd(frames, backtrace(frames, 48), 1);
+    _exit(1);
 }
 
 int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
@@ -66,6 +82,21 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
     id<MTLFunction> theirs = [lib newFunctionWithName:@"encoders"], ours = moved([lib newFunctionWithName:@"encoders"], dev);
     CHECK(ours != nil, "a function of the driver's device");
     if (!ours) return 1;
+    if (argc > 2) {   // "apple" or "driver": show how Metal makes the encoder of that device
+        const BOOL driver = !strcmp(argv[2], "driver");
+        id<MTLFunction> f = driver ? ours : theirs;
+        signal(SIGABRT, aborted);
+        MTLComputePipelineReflection *r = nil;
+        [apple newComputePipelineStateWithFunction:theirs options:3 reflection:&r error:&e];
+        for (id<MTLBufferBinding> b in r.bindings)
+            printf("     %s: %s, type %lu, struct %d, pointer to an argument buffer %d\n", b.name.UTF8String, object_getClassName(b),
+                   b.bufferDataType, b.bufferStructType != nil, b.bufferPointerType.elementIsArgumentBuffer);
+        trace(driver ? cls : object_getClass(apple), driver ? cls : object_getClass(apple), YES);
+        trace(object_getClass(f), object_getClass(f), YES);
+        id made = [f newArgumentEncoderWithBufferIndex:0];
+        printf("     made a %s\n", made ? object_getClassName(made) : "nil");
+        return 0;
+    }
     const struct { NSUInteger buffer; int ids[20]; } tables[] = {
         {0, {0, 1, 11, 20, 30, 31, 40, 41, 50, 51, 52, 200, 201, 210, 211, 212, 220, -1}}, {3, {530, 533, -1}},
     };
@@ -88,19 +119,6 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
             if (constant) printf(", Apple %ld", (long)((uint8_t *)[b constantDataAtIndex:n] - (uint8_t *)room.contents));
             printf("\n");
         }
-    }
-    if (fails) {
-        trace(cls, object_getClass(apple));
-        for (Class c = object_getClass(ours); c && c != NSObject.class; c = class_getSuperclass(c)) {
-            unsigned n = 0;
-            Method *m = class_copyMethodList(c, &n);
-            for (unsigned i = 0; i < n; ++i)
-                if (strstr(sel_getName(method_getName(m[i])), "rgument"))
-                    printf("     %s -%s %s\n", class_getName(c), sel_getName(method_getName(m[i])), method_getTypeEncoding(m[i]));
-            free(m);
-        }
-        @try { [ours newArgumentEncoderWithBufferIndex:0]; }
-        @catch (NSException *x) { printf("     traced: %s\n", x.reason.UTF8String); }
     }
     printf("%s\n", fails ? "FAILED" : "PASSED");
     return fails ? 1 : 0;
