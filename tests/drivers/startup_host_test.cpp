@@ -68,6 +68,7 @@ extern "C" __attribute__((used)) void addon_entry(const addon_host *host) {
     assert(host->scanout_target(3, &screen) == pectin::kIOReturnBusy);
     assert(host->scanout_target(4, &screen) == pectin::kIOReturnError);
     assert(host->scanout_flip(1, 1) == 1 && host->scanout_flip(1, 0) == 0);
+    assert(host->scanout_flip(0, 1) == 0); // 0 is nobody
     host->scanout_release(1);
     assert(released == 1);
     record("add-on");

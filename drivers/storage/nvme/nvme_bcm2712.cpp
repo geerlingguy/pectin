@@ -1561,7 +1561,7 @@ bool pcie1_bringup_link(MmioRegion &rc) noexcept {
     return true;
 }
 
-bool register_nvme() noexcept {
+[[gnu::cold, clang::minsize]] bool register_nvme() noexcept {
     if (g_nvme && g_nvme->online) return true;
 
     MmioRegion rc{};

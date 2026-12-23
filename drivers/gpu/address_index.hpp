@@ -39,6 +39,14 @@ struct AddressIndex {
         return &buffer;
     }
 
+    // The buffer whose reservation holds the address, even past its last byte.
+    template<class Buffer>
+    const Buffer *holder(const Buffer *buffers, uint64_t address) const noexcept {
+        if (address >= extent) return nullptr;
+        const auto token = entries[address / stride];
+        return token && token <= Slots && buffers[token - 1].used ? &buffers[token - 1] : nullptr;
+    }
+
 private:
     void fill(PageRange range, uint16_t value) noexcept {
         for (auto i = range.first / Arena::group; i < range.end / Arena::group; ++i)

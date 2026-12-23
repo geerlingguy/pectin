@@ -38,6 +38,14 @@
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_env = -1;              /* PECTIN_WS_GPU */
 static bool g_inited, g_dead;
+/* The kernel resets the GPU after a failed job and goes on, so one failure costs one job. Several in a row turn the
+ * GPU path off for a while, longer each time, until jobs work again. */
+#define FAILURES_IN_A_ROW 4
+#define FAILURE_MEMORY_NS 10000000000ull   /* working this long forgets the failures before */
+#define PAUSE_MIN_NS 1000000000ull
+#define PAUSE_MAX_NS 60000000000ull
+static uint64_t g_failed_ns, g_pause_ns = PAUSE_MIN_NS, g_resume_ns;   /* g_resume_ns: end of the pause, 0 = not paused */
+static unsigned g_failures;
 static FILE *g_log;
 static struct mf_iokit g_kio;
 static struct mf_device g_dev;
@@ -228,7 +236,20 @@ mfws_enabled(void)
       const char *e = getenv("PECTIN_WS_GPU");
       g_env = (e && e[0] == '0') ? 0 : 1;
    }
-   return g_env && !g_dead;
+   if (!g_env)
+      return 0;
+   const uint64_t resume = __atomic_load_n(&g_resume_ns, __ATOMIC_ACQUIRE);
+   if (resume && mf_perf_now_ns() >= resume) {
+      pthread_mutex_lock(&g_lock);
+      if (g_resume_ns && mf_perf_now_ns() >= g_resume_ns) {
+         g_failed_ns = g_resume_ns;
+         __atomic_store_n(&g_resume_ns, 0, __ATOMIC_RELEASE);
+         g_dead = false;
+         logf_("mfws: GPU path on again");
+      }
+      pthread_mutex_unlock(&g_lock);
+   }
+   return !g_dead;
 }
 
 static bool
@@ -334,6 +355,8 @@ parts_submitted(struct batch *b, uint64_t receipt)
    b->nparts = 0;
 }
 
+static void drop_held_clear(void);
+
 static void
 go_dead(const char *why)
 {
@@ -349,14 +372,25 @@ go_dead(const char *why)
       g_parked_slot = -1;
    }
    g_stats.failures++;
-   if (g_stats.failures >= 4) {
-      g_dead = true;
-      logf_("mfws: %s (failure #%llu) - GPU path disabled for this process", why,
-            (unsigned long long)g_stats.failures);
-   } else {
+   const uint64_t now = mf_perf_now_ns();
+   if (now - g_failed_ns > FAILURE_MEMORY_NS) {
+      g_failures = 0;
+      g_pause_ns = PAUSE_MIN_NS;
+   }
+   g_failed_ns = now;
+   if (++g_failures < FAILURES_IN_A_ROW) {
       logf_("mfws: %s (failure #%llu, continuing after GPU reset)", why,
             (unsigned long long)g_stats.failures);
+      return;
    }
+   /* The first failure after the pause starts the next one. */
+   g_failures = FAILURES_IN_A_ROW - 1;
+   drop_held_clear();
+   g_dead = true;
+   __atomic_store_n(&g_resume_ns, now + g_pause_ns, __ATOMIC_RELEASE);
+   logf_("mfws: %s (failure #%llu) - GPU path off for %llu s", why, (unsigned long long)g_stats.failures,
+         (unsigned long long)(g_pause_ns / 1000000000ull));
+   g_pause_ns = MIN2(g_pause_ns * 2, PAUSE_MAX_NS);
 }
 
 /* ---- shaders ---------------------------------------------------------------- */
@@ -2383,6 +2417,13 @@ static struct {
    float color[4];
    uint64_t gen;   /* the target's content generation before the clear */
 } g_pclear;
+
+/* A clear held when the GPU path goes off must not land on what the CPU has drawn since. */
+static void
+drop_held_clear(void)
+{
+   g_pclear.active = false;
+}
 static bool g_pclear_submitting;
 
 static bool submit_batch_locked(bool wait_all);

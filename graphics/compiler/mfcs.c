@@ -36,7 +36,7 @@
 
 #define MFCS_PARAM_UBO 31          /* NIR UBO index of mfcs' parameter block */
 #define MFCS_TEX_SSBO_BASE 32      /* NIR SSBO index of texture slot 0's memory */
-#define PARAM_GRID 0               /* uvec3 thread count (dispatchThreads bound) */
+#define PARAM_GRID 0               /* uvec3 threads per grid, = MF_AIR_GRID_PARAM_OFF */
 #define PARAM_TEX 16               /* per texture slot: width, height, pitch, max_level */
 #define PARAM_BYTES (PARAM_TEX + 16 * MFCS_MAX_TEXTURES)
 #define CS_PARAM_IB PARAM_BYTES    /* uvec2(imageblock_w, imageblock_h), = MF_AIR_IB_PARAM_OFF */
@@ -54,6 +54,7 @@ _Static_assert(CS_PARAM_TG == MF_AIR_TG_PARAM_OFF && MFCS_MAX_TG_BUFFERS == MF_A
                "threadgroup buffer offsets: air2nir and mfcs disagree");
 _Static_assert(MFCS_PARAM_UBO == MF_AIR_IB_PARAM_UBO && CS_PARAM_IB == MF_AIR_IB_PARAM_OFF,
                "imageblock param UBO layout must match air2nir.h");
+_Static_assert(PARAM_GRID == MF_AIR_GRID_PARAM_OFF, "threads per grid: air2nir and mfcs disagree");
 
 /* ---- state -------------------------------------------------------------- */
 
@@ -73,6 +74,8 @@ static struct mf_device g_dev;
 static bool g_inited, g_ok;
 static struct mf_bo *g_scratch;
 static FILE *g_log;
+static void (*g_notice)(const char *message);
+static unsigned g_rp_thread_limit;
 
 static void
 logf_(const char *fmt, ...)
@@ -87,9 +90,17 @@ logf_(const char *fmt, ...)
    fflush(g_log);
 }
 
+void
+mfcs_set_notice(void (*notice)(const char *message))
+{
+   g_notice = notice;
+}
+
 static bool
 finish_init_locked(void)
 {
+   /* A process that limits its compile threads (WindowServer) keeps the other cores for drawing. */
+   mf_device_set_strategy_threads(&g_dev, g_rp_thread_limit ? g_rp_thread_limit - 1 : 3);
    g_scratch = mf_bo_create(&g_dev, SCRATCH_SIZE, "mfcs_scratch");
    if (!g_scratch || !g_scratch->map) {
       logf_("mfcs: scratch BO allocation failed");
@@ -4564,11 +4575,8 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
    uint8_t *sc = g_scratch->map;
    memset(sc, 0, CS_PARAM_BYTES);
    uint32_t *pw = (uint32_t *)sc;
-   if (grid) {
-      pw[PARAM_GRID / 4 + 0] = grid[0];
-      pw[PARAM_GRID / 4 + 1] = grid[1];
-      pw[PARAM_GRID / 4 + 2] = grid[2];
-   }
+   for (int i = 0; i < 3; i++)
+      pw[PARAM_GRID / 4 + i] = grid ? grid[i] : tgs[i] * tpg[i];
    pw[CS_PARAM_IB / 4 + 0] = key.ib_w;
    pw[CS_PARAM_IB / 4 + 1] = key.ib_h;
    for (unsigned t = 0; t < MFCS_MAX_TEXTURES; t++) {
@@ -5261,7 +5269,6 @@ static pthread_mutex_t g_rp_share_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct mfrp_pipeline *g_rp_share;
 /* counters (mfrp_debug_counts) and the compile thread limit (mfrp_set_compile_threads) */
 static uint64_t g_rp_ntranslations, g_rp_ncompiles;
-static unsigned g_rp_thread_limit;
 
 /* The AIR of both stages translated into the pipeline's NIR templates, and what the draws need
  * from them (attributes, texture masks); false + err if it does not translate or does not fit the
@@ -6027,6 +6034,23 @@ rp_xr_instr(nir_builder *b, nir_intrinsic_instr *in, void *arg)
    return true;
 }
 
+/* Fragment shaders this large take seconds to compile. */
+#define RP_LARGE_BLOCKS 256
+
+static void
+rp_notice(const struct mfrp_pipeline *p, const struct rp_variant *v, unsigned blocks, uint64_t us)
+{
+   if (!g_notice)
+      return;
+   char m[400];
+   if (us)
+      snprintf(m, sizeof(m), "large shader %s #%u compiled in %llu ms: %u instructions", p->name, v->serial,
+               (unsigned long long)(us / 1000), v->rp.fs.qpu_count);
+   else
+      snprintf(m, sizeof(m), "large shader %s #%u: compiling %u blocks", p->name, v->serial, blocks);
+   g_notice(m);
+}
+
 /* Compiles variant v (state RP_V_COMPILING, owned by the caller) without any
  * global lock: the fragment shader on this thread, the coordinate shader on
  * another and the render vertex shader, which needs the FS's inputs, on a
@@ -6070,6 +6094,11 @@ rp_compile_variant(struct mfrp_pipeline *p, struct rp_variant *v)
    fs->info.num_textures = 0;
    fs->info.num_images = 0;
    nir_validate_shader(fs, "mfrp fs");
+   nir_function_impl *fs_impl = nir_shader_get_entrypoint(fs);
+   nir_metadata_require(fs_impl, nir_metadata_block_index);
+   const unsigned fs_blocks = fs_impl->num_blocks;
+   if (fs_blocks >= RP_LARGE_BLOCKS)
+      rp_notice(p, v, fs_blocks, 0);
 
    nir_shader *vs = rp_clone_template(&p->vs);
    NIR_PASS(_, vs, nir_lower_returns);
@@ -6179,6 +6208,8 @@ rp_compile_variant(struct mfrp_pipeline *p, struct rp_variant *v)
       logf_("mfrp: %s", err);
       return false;
    }
+   if (fs_blocks >= RP_LARGE_BLOCKS)
+      rp_notice(p, v, fs_blocks, rp_now_us() - t0);
    logf_("mfrp: %s variant #%u%s: VS %u%s, FS %u QPU instructions, spill %u bytes/thread, %u TMU units "
          "(%llu ms: FS %llu, CS %llu alongside, VS %llu%s)", p->name, v->serial, key->points ? " (points)" : "",
          v->rp.vs.qpu_count,
