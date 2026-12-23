@@ -24,6 +24,7 @@ struct nir_shader;
 #define MF_AIR_MAX_INLINE_SAMPLERS 8    /* distinct constexpr samplers per function */
 #define MF_AIR_IB_PARAM_UBO 31          /* UBO slot holding runtime uvec2 imageblock size */
 #define MF_AIR_IB_PARAM_OFF 272         /* byte offset of uvec2(ib_w, ib_h) in MF_AIR_IB_PARAM_UBO */
+#define MF_AIR_GRID_PARAM_OFF 0         /* byte offset of uvec3 threads per grid in MF_AIR_IB_PARAM_UBO */
 /* Threadgroup buffer arguments ([[threadgroup(n)]], AIR address space 3): their lengths come from
  * setThreadgroupMemoryLength:atIndex: at dispatch time, so their shared-memory offsets are not
  * known when the AIR is translated. Each argument's offset is read as one 32-bit word at

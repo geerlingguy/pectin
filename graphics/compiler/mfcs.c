@@ -36,7 +36,7 @@
 
 #define MFCS_PARAM_UBO 31          /* NIR UBO index of mfcs' parameter block */
 #define MFCS_TEX_SSBO_BASE 32      /* NIR SSBO index of texture slot 0's memory */
-#define PARAM_GRID 0               /* uvec3 thread count (dispatchThreads bound) */
+#define PARAM_GRID 0               /* uvec3 threads per grid, = MF_AIR_GRID_PARAM_OFF */
 #define PARAM_TEX 16               /* per texture slot: width, height, pitch, max_level */
 #define PARAM_BYTES (PARAM_TEX + 16 * MFCS_MAX_TEXTURES)
 #define CS_PARAM_IB PARAM_BYTES    /* uvec2(imageblock_w, imageblock_h), = MF_AIR_IB_PARAM_OFF */
@@ -54,6 +54,7 @@ _Static_assert(CS_PARAM_TG == MF_AIR_TG_PARAM_OFF && MFCS_MAX_TG_BUFFERS == MF_A
                "threadgroup buffer offsets: air2nir and mfcs disagree");
 _Static_assert(MFCS_PARAM_UBO == MF_AIR_IB_PARAM_UBO && CS_PARAM_IB == MF_AIR_IB_PARAM_OFF,
                "imageblock param UBO layout must match air2nir.h");
+_Static_assert(PARAM_GRID == MF_AIR_GRID_PARAM_OFF, "threads per grid: air2nir and mfcs disagree");
 
 /* ---- state -------------------------------------------------------------- */
 
@@ -4530,11 +4531,8 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
    uint8_t *sc = g_scratch->map;
    memset(sc, 0, CS_PARAM_BYTES);
    uint32_t *pw = (uint32_t *)sc;
-   if (grid) {
-      pw[PARAM_GRID / 4 + 0] = grid[0];
-      pw[PARAM_GRID / 4 + 1] = grid[1];
-      pw[PARAM_GRID / 4 + 2] = grid[2];
-   }
+   for (int i = 0; i < 3; i++)
+      pw[PARAM_GRID / 4 + i] = grid ? grid[i] : tgs[i] * tpg[i];
    pw[CS_PARAM_IB / 4 + 0] = key.ib_w;
    pw[CS_PARAM_IB / 4 + 1] = key.ib_h;
    for (unsigned t = 0; t < MFCS_MAX_TEXTURES; t++) {
