@@ -1,0 +1,424 @@
+Compile large V3D shaders faster in Mesa 26.3.2
+
+Core Animation's largest fragment shader takes more than 15 seconds to
+compile on a Raspberry Pi 5, longer than Safari waits for its GPU process.
+Reset the state of partial writes per temporary instead of clearing all of
+it for every block, and find implicit rf0 writes by binary search instead
+of visiting every temporary at each of them. Optionally run the strategies
+that remain after the first failure on several threads. The generated
+programs stay the same.
+
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -562,6 +562,11 @@ struct v3d_compiler {
+         struct ra_class *reg_class_r5[3];
+         struct ra_class *reg_class_phys[3];
+         struct ra_class *reg_class_phys_or_acc[3];
++
++        /* Extra threads that may try compile strategies of one large shader
++         * at the same time. 0 tries them one after another.
++         */
++        unsigned strategy_threads;
+ };
+ 
+ /**
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -28,6 +28,10 @@
+ #include "compiler/nir/nir_builtin_builder.h"
+ #include "compiler/nir/nir_format_convert.h"
+ #include "util/perf/cpu_trace.h"
++#include <pthread.h>
++#ifdef __APPLE__
++#include <pthread/qos.h>
++#endif
+ 
+ int
+ vir_get_nsrc(struct qinst *inst)
+@@ -2360,6 +2364,138 @@ probe_strategy(const struct v3d_compiler *compiler, struct v3d_key *key,
+         return p;
+ }
+ 
++/* Every strategy of a large shader takes seconds up to register allocation,
++ * and most large shaders need all of them. Once the first strategy failed,
++ * run the others up to the point where the ladder needs their results on
++ * several threads. The ladder still decides in the same order, so the
++ * chosen program does not depend on the threads.
++ */
++#define V3D_AHEAD_MIN_BLOCKS 256
++#define V3D_AHEAD_MAX_THREADS 3
++
++struct strategies_ahead {
++        const struct v3d_compiler *compiler;
++        struct v3d_key *key;
++        nir_shader *s;
++        void (*debug_output)(const char *, void *);
++        void *debug_output_data;
++        int program_id, variant_id;
++
++        pthread_mutex_t lock;
++        pthread_cond_t done;
++        /* Next strategy to start */
++        int32_t next;
++        bool finished[ARRAY_SIZE(strategies)];
++        struct v3d_compile *c[ARRAY_SIZE(strategies)];
++        pthread_t threads[V3D_AHEAD_MAX_THREADS];
++        unsigned num_threads;
++};
++
++/* Runs the next strategy; false if all have been started. */
++static bool
++ahead_step(struct strategies_ahead *a)
++{
++        pthread_mutex_lock(&a->lock);
++        const int32_t strat = a->next;
++        if (strat < ARRAY_SIZE(strategies))
++                a->next++;
++        pthread_mutex_unlock(&a->lock);
++        if (strat >= ARRAY_SIZE(strategies))
++                return false;
++
++        struct v3d_compile *c;
++        if (strategies[strat].min_threads == 4) {
++                c = vir_compile_init(a->compiler, a->key, a->s,
++                                     a->debug_output, a->debug_output_data,
++                                     a->program_id, a->variant_id,
++                                     strat, &strategies[strat],
++                                     strat == ARRAY_SIZE(strategies) - 1);
++                v3d_attempt_compile(c);
++        } else {
++                c = probe_strategy(a->compiler, a->key, a->s,
++                                   a->debug_output, a->debug_output_data,
++                                   a->program_id, a->variant_id, strat);
++        }
++
++        pthread_mutex_lock(&a->lock);
++        a->c[strat] = c;
++        a->finished[strat] = true;
++        pthread_cond_broadcast(&a->done);
++        pthread_mutex_unlock(&a->lock);
++        return true;
++}
++
++static void *
++ahead_thread(void *data)
++{
++        while (ahead_step(data))
++                ;
++        return NULL;
++}
++
++static void
++ahead_start(struct strategies_ahead *a, int32_t first)
++{
++        a->next = first;
++        pthread_mutex_init(&a->lock, NULL);
++        pthread_cond_init(&a->done, NULL);
++
++        pthread_attr_t attr;
++        if (pthread_attr_init(&attr) != 0)
++                return;
++        /* The compiler recurses over the shader's control flow. */
++        pthread_attr_setstacksize(&attr, 8u << 20);
++#ifdef __APPLE__
++        pthread_attr_set_qos_class_np(&attr, qos_class_self(), 0);
++#endif
++        const unsigned count = MIN2(a->compiler->strategy_threads,
++                                    V3D_AHEAD_MAX_THREADS);
++        while (a->num_threads < count &&
++               pthread_create(&a->threads[a->num_threads], &attr,
++                              ahead_thread, a) == 0)
++                a->num_threads++;
++        pthread_attr_destroy(&attr);
++}
++
++/* The compile of a strategy, which now belongs to the caller. This thread
++ * helps with the strategies that nobody has started.
++ */
++static struct v3d_compile *
++ahead_take(struct strategies_ahead *a, int32_t strat)
++{
++        pthread_mutex_lock(&a->lock);
++        while (!a->finished[strat]) {
++                if (a->next <= strat) {
++                        pthread_mutex_unlock(&a->lock);
++                        ahead_step(a);
++                        pthread_mutex_lock(&a->lock);
++                } else {
++                        pthread_cond_wait(&a->done, &a->lock);
++                }
++        }
++        struct v3d_compile *c = a->c[strat];
++        a->c[strat] = NULL;
++        pthread_mutex_unlock(&a->lock);
++        return c;
++}
++
++/* Drops the results nobody took, after the strategies being tried. */
++static void
++ahead_finish(struct strategies_ahead *a)
++{
++        pthread_mutex_lock(&a->lock);
++        a->next = ARRAY_SIZE(strategies);
++        pthread_mutex_unlock(&a->lock);
++        for (unsigned i = 0; i < a->num_threads; i++)
++                pthread_join(a->threads[i], NULL);
++        for (unsigned i = 0; i < ARRAY_SIZE(strategies); i++) {
++                if (a->c[i])
++                        vir_compile_destroy(a->c[i]);
++        }
++        pthread_cond_destroy(&a->done);
++        pthread_mutex_destroy(&a->lock);
++}
++
+ static void
+ finish_strategy(struct v3d_compile *p)
+ {
+@@ -2406,7 +2542,8 @@ compile_2t_strategies(const struct v3d_compiler *compiler,
+                                            void *debug_output_data),
+                       void *debug_output_data,
+                       int program_id, int variant_id,
+-                      int32_t first)
++                      int32_t first,
++                      struct strategies_ahead *ahead)
+ {
+         const int nstrat = ARRAY_SIZE(strategies);
+         struct v3d_compile *candidates[ARRAY_SIZE(strategies)] = { NULL };
+@@ -2416,7 +2553,7 @@ compile_2t_strategies(const struct v3d_compiler *compiler,
+         assert(first > 0 && first < nstrat);
+         /* Route on the first 2-thread strategy's pre-spill pressure. */
+         assert(strategies[first].max_threads == 2);
+-        struct v3d_compile *p0 =
++        struct v3d_compile *p0 = ahead ? ahead_take(ahead, first) :
+                 probe_strategy(compiler, key, s, debug_output,
+                                debug_output_data, program_id, variant_id,
+                                first);
+@@ -2437,7 +2574,8 @@ compile_2t_strategies(const struct v3d_compiler *compiler,
+                         } else {
+                                 if (skip_compile_strategy(prev, strat))
+                                         continue;
+-                                c = vir_compile_init(compiler, key, s,
++                                c = ahead ? ahead_take(ahead, strat) :
++                                    vir_compile_init(compiler, key, s,
+                                                      debug_output,
+                                                      debug_output_data,
+                                                      program_id, variant_id,
+@@ -2450,7 +2588,10 @@ compile_2t_strategies(const struct v3d_compiler *compiler,
+                                  * no-op until then.
+                                  */
+                                 c->max_tmu_spills = best_spill_fill_count;
+-                                v3d_attempt_compile(c);
++                                if (ahead)
++                                        finish_strategy(c);
++                                else
++                                        v3d_attempt_compile(c);
+                         }
+                         candidates[num_candidates++] = c;
+                         log_strategy_fallback(c);
+@@ -2499,6 +2640,7 @@ compile_2t_strategies(const struct v3d_compiler *compiler,
+                         if (skip_compile_strategy(candidates[num_candidates - 1], strat))
+                                 continue;
+                         candidates[num_candidates++] =
++                                ahead ? ahead_take(ahead, strat) :
+                                 probe_strategy(compiler, key, s, debug_output,
+                                                debug_output_data, program_id,
+                                                variant_id, strat);
+@@ -2623,6 +2765,13 @@ uint64_t *v3d_compile(const struct v3d_compiler *compiler,
+ {
+         struct v3d_compile *c = NULL;
+         struct v3d_compile *best_c = NULL;
++        struct strategies_ahead a = {
++                .compiler = compiler, .key = key, .s = s,
++                .debug_output = debug_output,
++                .debug_output_data = debug_output_data,
++                .program_id = program_id, .variant_id = variant_id,
++        };
++        struct strategies_ahead *ahead = NULL;
+ 
+         MESA_TRACE_FUNC();
+ 
+@@ -2645,7 +2794,7 @@ uint64_t *v3d_compile(const struct v3d_compiler *compiler,
+                                                   debug_output,
+                                                   debug_output_data,
+                                                   program_id, variant_id,
+-                                                  strat);
++                                                  strat, ahead);
+                         set_best_compile(&best_c, c);
+                         break;
+                 }
+@@ -2661,16 +2810,21 @@ uint64_t *v3d_compile(const struct v3d_compiler *compiler,
+                                 vir_compile_destroy(c);
+                 }
+ 
+-                c = vir_compile_init(compiler, key, s,
+-                                     debug_output, debug_output_data,
+-                                     program_id, variant_id,
+-                                     strat, &strategies[strat],
+-                                     strat == ARRAY_SIZE(strategies) - 1);
++                if (ahead) {
++                        c = ahead_take(ahead, strat);
++                } else {
++                        c = vir_compile_init(compiler, key, s,
++                                             debug_output, debug_output_data,
++                                             program_id, variant_id,
++                                             strat, &strategies[strat],
++                                             strat == ARRAY_SIZE(strategies) - 1);
++                }
+ 
+                 if (strat > 0)
+                         log_strategy_fallback(c);
+ 
+-                v3d_attempt_compile(c);
++                if (!ahead)
++                        v3d_attempt_compile(c);
+ 
+                 /* Broken shader or driver bug */
+                 if (c->compilation_result == V3D_COMPILATION_FAILED) {
+@@ -2683,7 +2837,18 @@ uint64_t *v3d_compile(const struct v3d_compiler *compiler,
+                 }
+                 assert(c->compilation_result ==
+                        V3D_COMPILATION_FAILED_REGISTER_ALLOCATION);
++
++                if (!ahead && compiler->strategy_threads) {
++                        nir_function_impl *impl = nir_shader_get_entrypoint(s);
++                        nir_metadata_require(impl, nir_metadata_block_index);
++                        if (impl->num_blocks >= V3D_AHEAD_MIN_BLOCKS) {
++                                ahead = &a;
++                                ahead_start(ahead, strat + 1);
++                        }
++                }
+         }
++        if (ahead)
++                ahead_finish(ahead);
+ 
+         /* If the best strategy was not the last, choose that */
+         if (best_c && c != best_c)
+--- a/src/broadcom/compiler/vir_live_variables.c
++++ b/src/broadcom/compiler/vir_live_variables.c
+@@ -39,8 +39,23 @@ struct partial_update_state {
+          */
+         bool has_pack_l;
+         bool has_pack_h;
++        /* Block this state belongs to. State from another block is stale. */
++        struct qblock *block;
+ };
+ 
++/* The state of var in block. Resetting it on the first partial write in a
++ * block avoids clearing the state of every temp for every block.
++ */
++static struct partial_update_state *
++get_partial_update(struct partial_update_state *partial_update,
++                   struct qblock *block, int var)
++{
++        struct partial_update_state *state = &partial_update[var];
++        if (state->block != block)
++                *state = (struct partial_update_state) { .block = block };
++        return state;
++}
++
+ /* Per-temp flags indicating which register halves are read across the
+  * entire program. Used to determine when a partial pack write is
+  * effectively a full definition (the unwritten half is never read).
+@@ -123,7 +138,7 @@ vir_setup_use(struct v3d_compile *c, struct qblock *block, int ip,
+                  */
+                 if (BITSET_TEST(block->defout, var)) {
+                         struct partial_update_state *state =
+-                                &partial_update_ht[var];
++                                get_partial_update(partial_update_ht, block, var);
+                         if (state->inst) {
+                                 if (vir_get_cond(inst) == vir_get_cond(state->inst) &&
+                                     flags_inst == state->flags_inst) {
+@@ -196,7 +211,8 @@ vir_setup_def(struct v3d_compile *c, struct qblock *block, int ip,
+          *      case the unwritten half is never read, so the pack write
+          *      is an effective full definition for liveness purposes.
+          */
+-        struct partial_update_state *state = &partial_update[var];
++        struct partial_update_state *state =
++                get_partial_update(partial_update, block, var);
+ 
+         if (is_unconditional) {
+                 enum v3d_qpu_output_pack pack = vir_get_pack(inst);
+@@ -265,9 +281,6 @@ vir_setup_def_use(struct v3d_compile *c)
+         vir_for_each_block(block, c) {
+                 block->start_ip = ip;
+ 
+-                memset(partial_update, 0,
+-                       sizeof(struct partial_update_state) * c->num_temps);
+-
+                 struct qinst *flags_inst = NULL;
+ 
+                 vir_for_each_inst(inst, block) {
+--- a/src/broadcom/compiler/vir_register_allocate.c
++++ b/src/broadcom/compiler/vir_register_allocate.c
+@@ -1359,6 +1359,42 @@ inst_reads_payload(struct v3d_compile *c, struct qinst *inst)
+         return false;
+ }
+ 
++/* If any instruction writes to a physical register implicitly nothing else
++ * can write the same register across it. Look up the first such write in each
++ * interval: large shaders have too many of them to visit every temporary at
++ * every write.
++ */
++static void
++add_implicit_rf0_edges(struct v3d_compile *c, int rf0_node)
++{
++        uint32_t num_insts = 0;
++        vir_for_each_inst_inorder(inst, c)
++                num_insts++;
++
++        int32_t *writes = ralloc_array(NULL, int32_t, num_insts);
++        uint32_t count = 0;
++        vir_for_each_inst_inorder(inst, c) {
++                if (v3d_qpu_writes_rf0_implicitly(c->devinfo, &inst->qpu))
++                        writes[count++] = inst->ip;
++        }
++
++        for (int i = 0; count && i < c->num_temps; i++) {
++                uint32_t lo = 0, hi = count;
++                while (lo < hi) {
++                        uint32_t mid = (lo + hi) / 2;
++                        if (writes[mid] <= c->temp_start[i])
++                                lo = mid + 1;
++                        else
++                                hi = mid;
++                }
++                if (lo < count && writes[lo] < c->temp_end[i]) {
++                        ra_add_node_interference(c->g, temp_to_node(c, i),
++                                                 rf0_node);
++                }
++        }
++        ralloc_free(writes);
++}
++
+ static void
+ update_graph_and_reg_classes_for_inst(struct v3d_compile *c,
+                                       int *acc_nodes,
+@@ -1384,19 +1420,6 @@ update_graph_and_reg_classes_for_inst(struct v3d_compile *c,
+                 }
+         }
+ 
+-        /* If any instruction writes to a physical register implicitly
+-         * nothing else can write the same register across it.
+-         */
+-        if (v3d_qpu_writes_rf0_implicitly(c->devinfo, &inst->qpu)) {
+-                for (int i = 0; i < c->num_temps; i++) {
+-                        if (c->temp_start[i] < ip && c->temp_end[i] > ip) {
+-                                ra_add_node_interference(c->g,
+-                                                         temp_to_node(c, i),
+-                                                         implicit_rf_nodes[0]);
+-                        }
+-                }
+-        }
+-
+         if (inst->qpu.type == V3D_QPU_INSTR_TYPE_ALU) {
+                 switch (inst->qpu.alu.add.op) {
+                 case V3D_QPU_A_LDVPMV_IN:
+@@ -1930,6 +1953,8 @@ v3d_register_allocate(struct v3d_compile *c)
+                                                       has_payload,
+                                                       inst);
+         }
++        if (!c->devinfo->has_accumulators)
++                add_implicit_rf0_edges(c, implicit_rf_nodes[0]);
+ 
+         /* Flag the nodes that are used in the last instructions of the program
+          * (there are some registers that cannot be used in the last 3

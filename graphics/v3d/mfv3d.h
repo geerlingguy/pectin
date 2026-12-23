@@ -146,6 +146,8 @@ struct mf_device {
 
 bool mf_device_init(struct mf_device *dev, const struct mf_backend_ops *ops, void *backend);
 void mf_device_finish(struct mf_device *dev);
+/* Extra threads that may compile one large shader (default 0). Set it before the first compile. */
+void mf_device_set_strategy_threads(struct mf_device *dev, unsigned n);
 /* Keep compiled QPU programs in a private directory (created if needed) and in
  * memory, so the same shader is compiled once rather than in every process.
  * Programs are only reused for the same input, compiler build and GPU. */
