@@ -5,6 +5,7 @@
 #import <objc/runtime.h>
 #include <dlfcn.h>
 #include <execinfo.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <unistd.h>
 
@@ -31,8 +32,27 @@ static id<MTLFunction> moved(id<MTLFunction> f, id dev) {
     return device && (id)f.device == dev ? f : nil;
 }
 
-// What Metal asks a device for: prints the calls, and passes them on
-static void trace(Class target, Class from, BOOL pass) {
+// Temporary probe: prints what Metal asks an object for, and passes the calls on
+static NSString *shown(void *object) {
+    static int busy;   // a description may call these methods too
+    if (!object || busy) return object ? @"(object)" : @"nil";
+    ++busy;
+    NSString *s = [NSString stringWithFormat:@"%s %@", object_getClassName((__bridge id)object), [(__bridge id)object debugDescription]];
+    --busy;
+    return s;
+}
+
+static void methods(Class from) {
+    for (Class c = from; c && c != NSObject.class; c = class_getSuperclass(c)) {
+        unsigned n = 0;
+        Method *m = class_copyMethodList(c, &n);
+        for (unsigned i = 0; i < n; ++i)
+            printf("     method %s -%s %s\n", class_getName(c), sel_getName(method_getName(m[i])), method_getTypeEncoding(m[i]));
+        free(m);
+    }
+}
+
+static void trace(Class target, Class from) {
     NSMutableSet *seen = [NSMutableSet set];
     for (Class c = from; c && c != NSObject.class; c = class_getSuperclass(c)) {
         unsigned n = 0;
@@ -40,23 +60,28 @@ static void trace(Class target, Class from, BOOL pass) {
         for (unsigned i = 0; i < n; ++i) {
             SEL sel = method_getName(m[i]);
             NSString *name = NSStringFromSelector(sel);
-            if (![name containsString:@"rgument"] && ![name containsString:@"eflection"]) continue;
             const char *types = method_getTypeEncoding(m[i]);
-            printf("     %s -%s %s\n", class_getName(c), name.UTF8String, types);
-            if ([seen containsObject:name] || types[0] != '@') continue;
-            if (![name containsString:@"rgument"] && ![name hasPrefix:@"functionReflection"]) continue;
+            const unsigned count = method_getNumberOfArguments(m[i]);
+            if (![name containsString:@"rgument"] && ![name containsString:@"eflection"]) continue;
+            if ([seen containsObject:name] || types[0] != '@' || count > 8) continue;
             [seen addObject:name];
-            char type[64] = "";
-            if (method_getNumberOfArguments(m[i]) > 2) method_getArgumentType(m[i], 2, type, sizeof type);
-            const BOOL object = type[0] == '@';
-            IMP old = pass ? class_getMethodImplementation(target, sel) : NULL;
-            class_replaceMethod(target, sel, imp_implementationWithBlock(^void *(void *self, void *a, void *b, void *d, void *g) {
-                static int busy;   // a description may call these methods too
-                if (!busy++) printf("     asked for -%s %s\n", name.UTF8String,
-                                    object && a ? [(__bridge id)a debugDescription].UTF8String : "");
-                --busy;
-                void *r = old ? ((void *(*)(void *, SEL, void *, void *, void *, void *))old)(self, sel, a, b, d, g) : NULL;
+            NSMutableString *kinds = [NSMutableString string];
+            for (unsigned k = 2; k < count; ++k) {
+                char type[256] = "";
+                method_getArgumentType(m[i], k, type, sizeof type);
+                [kinds appendString:type[0] == '@' && type[1] != '?' ? @"@" : @"-"];
+            }
+            Method own = class_getInstanceMethod(target, sel);
+            IMP old = own ? method_getImplementation(own) : NULL;
+            class_replaceMethod(target, sel, imp_implementationWithBlock(^void *(void *self, void *a, void *b, void *d, void *g, void *h, void *k) {
+                void *args[6] = {a, b, d, g, h, k};
+                printf("     asked for -%s%s\n", name.UTF8String, old ? "" : " (missing here)");
+                for (NSUInteger x = 0; x < kinds.length; ++x)
+                    printf("       argument %lu: %s\n", (unsigned long)x, [kinds characterAtIndex:x] == '@' ? shown(args[x]).UTF8String :
+                           [NSString stringWithFormat:@"%p", args[x]].UTF8String);
+                void *r = old ? ((void *(*)(void *, SEL, void *, void *, void *, void *, void *, void *))old)(self, sel, a, b, d, g, h, k) : NULL;
                 printf("     -%s gives a %s\n", name.UTF8String, r ? object_getClassName((__bridge id)r) : "nil");
+                if (r && [name containsString:@"Layout"]) methods(object_getClass((__bridge id)r));
                 return r;
             }), types);
         }
@@ -64,17 +89,91 @@ static void trace(Class target, Class from, BOOL pass) {
     }
 }
 
-static void aborted(int sig) {
-    (void)sig;
+static sigjmp_buf stopped;
+static void crashed(int sig) {
     void *frames[48];
+    printf("     signal %d\n", sig);
     backtrace_symbols_fd(frames, backtrace(frames, 48), 1);
-    _exit(1);
+    siglongjmp(stopped, 1);
+}
+
+// Goes on with the next step after an assertion in Metal
+static void step(const char *name, void (^work)(void)) {
+    printf("== %s\n", name);
+    if (sigsetjmp(stopped, 1)) { printf("== %s: stopped\n", name); return; }
+    @try { work(); } @catch (NSException *x) { printf("     exception %s\n", x.reason.UTF8String); }
+    printf("== %s: finished\n", name);
+}
+
+static void probe_encoder(id<MTLArgumentEncoder> a, id<MTLDevice> apple) {
+    printf("     made a %s\n", a ? object_getClassName(a) : "nil");
+    if (!a) return;
+    printf("     %lu bytes, align %lu\n", (unsigned long)a.encodedLength, (unsigned long)a.alignment);
+    id<MTLBuffer> room = [apple newBufferWithLength:4096 options:0];
+    [a setArgumentBuffer:room offset:0];
+    const int ids[] = {0, 1, 30, 31, 40, 41, 50, 51, 52, 220};
+    for (int i = 0; i < 10; ++i)
+        printf("     id %d at %ld\n", ids[i], (long)((uint8_t *)[a constantDataAtIndex:ids[i]] - (uint8_t *)room.contents));
+}
+
+static int probe(BOOL driver, Class cls, id<MTLDevice> dev, id<MTLDevice> apple) {
+    signal(SIGABRT, crashed); signal(SIGSEGV, crashed); signal(SIGBUS, crashed); signal(SIGTRAP, crashed);
+    __block id<MTLFunction> f = nil;
+    __block MTLComputePipelineReflection *r = nil;
+    step("Apple's function", ^{
+        NSError *e = nil;
+        id<MTLLibrary> lib = [apple newLibraryWithSource:source options:nil error:&e];
+        f = [lib newFunctionWithName:@"encoders"];
+        printf("     function %p, again %p, device %s, error %s\n", f, [lib newFunctionWithName:@"encoders"],
+               object_getClassName(f.device), e.localizedDescription.UTF8String ?: "none");
+    });
+    step("reflection", ^{
+        NSError *e = nil;
+        id p = [apple newComputePipelineStateWithFunction:f options:3 reflection:&r error:&e];
+        printf("     pipeline %s, reflection %s, %lu bindings, error %s\n", p ? object_getClassName(p) : "nil", r ? object_getClassName(r) : "nil",
+               (unsigned long)r.bindings.count, e.localizedDescription.UTF8String ?: "none");
+        for (id<MTLBinding> b in r.bindings) {
+            printf("     %s: %s, index %lu, used %d, argument %d\n", b.name.UTF8String, object_getClassName(b), (unsigned long)b.index, b.isUsed, b.isArgument);
+            if (b.type != MTLBindingTypeBuffer) continue;
+            id<MTLBufferBinding> buffer = (id<MTLBufferBinding>)b;
+            printf("       type %lu, struct %d, pointer to an argument buffer %d, %lu bytes, align %lu\n", (unsigned long)buffer.bufferDataType,
+                   buffer.bufferStructType != nil, buffer.bufferPointerType.elementIsArgumentBuffer,
+                   (unsigned long)buffer.bufferDataSize, (unsigned long)buffer.bufferAlignment);
+        }
+    });
+    if (!driver) {
+        step("Apple's encoder, nothing replaced", ^{ probe_encoder([f newArgumentEncoderWithBufferIndex:0], apple); });
+        trace(object_getClass(apple), object_getClass(apple));
+        trace(object_getClass(f), object_getClass(f));
+        step("Apple's encoder, traced", ^{ probe_encoder([f newArgumentEncoderWithBufferIndex:0], apple); });
+        step("Apple's encoder from the binding", ^{
+            for (id<MTLBinding> b in r.bindings)
+                if (b.index == 0 && b.type == MTLBindingTypeBuffer) probe_encoder([apple newArgumentEncoderWithBufferBinding:(id<MTLBufferBinding>)b], apple);
+        });
+        return 0;
+    }
+    __block id<MTLFunction> ours = nil;
+    step("the driver's function", ^{
+        // Other source, so that nothing is shared with Apple's function
+        id<MTLLibrary> lib = [apple newLibraryWithSource:[source stringByAppendingString:@"kernel void other() {}\n"] options:nil error:nil];
+        ours = moved([lib newFunctionWithName:@"encoders"], dev);
+        printf("     function %p, device %s, Apple's still has %s\n", ours, object_getClassName(ours.device), object_getClassName(f.device));
+    });
+    trace(cls, object_getClass(apple));
+    trace(object_getClass(ours), object_getClass(ours));
+    step("the driver's encoder", ^{ probe_encoder([ours newArgumentEncoderWithBufferIndex:0], apple); });
+    step("the driver's encoder from the binding", ^{
+        for (id<MTLBinding> b in r.bindings)
+            if (b.index == 0 && b.type == MTLBindingTypeBuffer) probe_encoder([dev newArgumentEncoderWithBufferBinding:(id<MTLBufferBinding>)b], apple);
+    });
+    return 0;
 }
 
 int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
     if (argc < 2 || !dlopen(argv[1], RTLD_NOW)) { printf("dlopen failed: %s\n", dlerror()); return 2; }
     Class cls = objc_getClass(PECTIN_DEVICE_CLASS);
     id<MTLDevice> dev = (__bridge id)CFBridgingRetain(class_createInstance(cls, 0)), apple = MTLCreateSystemDefaultDevice();
+    if (argc > 2) return probe(!strcmp(argv[2], "driver"), cls, dev, apple);
     NSError *e = nil;
     id<MTLLibrary> lib = [apple newLibraryWithSource:source options:nil error:&e];
     CHECK(lib != nil, "shaders compile (%s)", e.localizedDescription.UTF8String ?: "no error");
@@ -82,21 +181,6 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
     id<MTLFunction> theirs = [lib newFunctionWithName:@"encoders"], ours = moved([lib newFunctionWithName:@"encoders"], dev);
     CHECK(ours != nil, "a function of the driver's device");
     if (!ours) return 1;
-    if (argc > 2) {   // "apple" or "driver": show how Metal makes the encoder of that device
-        const BOOL driver = !strcmp(argv[2], "driver");
-        id<MTLFunction> f = driver ? ours : theirs;
-        signal(SIGABRT, aborted);
-        MTLComputePipelineReflection *r = nil;
-        [apple newComputePipelineStateWithFunction:theirs options:3 reflection:&r error:&e];
-        for (id<MTLBufferBinding> b in r.bindings)
-            printf("     %s: %s, type %lu, struct %d, pointer to an argument buffer %d\n", b.name.UTF8String, object_getClassName(b),
-                   b.bufferDataType, b.bufferStructType != nil, b.bufferPointerType.elementIsArgumentBuffer);
-        trace(driver ? cls : object_getClass(apple), driver ? cls : object_getClass(apple), YES);
-        trace(object_getClass(f), object_getClass(f), YES);
-        id made = [f newArgumentEncoderWithBufferIndex:0];
-        printf("     made a %s\n", made ? object_getClassName(made) : "nil");
-        return 0;
-    }
     const struct { NSUInteger buffer; int ids[20]; } tables[] = {
         {0, {0, 1, 11, 20, 30, 31, 40, 41, 50, 51, 52, 200, 201, 210, 211, 212, 220, -1}}, {3, {530, 533, -1}},
     };
