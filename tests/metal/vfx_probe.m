@@ -1,5 +1,5 @@
 // Temporary: which of Apple's VFX functions the compiler refuses, for which function constants. No GPU work.
-// vfx_probe [METALLIB]
+// vfx_probe [pipelines]: only the pipelines, not every function
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <sys/mman.h>
@@ -74,17 +74,39 @@ static void pair(id<MTLLibrary> lib, NSString *vertex, NSString *fragment, NSDic
     if (n) d.layout[30].stride = 16 * n, d.layout[30].step_function = 1, d.layout[30].step_rate = 1;
     char err[500] = "";
     struct mfrp_pipeline *p = v && (f || !fragment) ? mfrp_pipeline_create(&d, err, sizeof err) : NULL;
+    // Pipelines made without defer_translation compile a variant only when a draw asks for it.
+    static struct mfrp_draw_state st;
+    memset(&st, 0, sizeof st);
+    st.pipeline = p;
+    for (unsigned stage = 0; stage < 2; ++stage)
+        for (unsigned t = 0; t < MFCS_MAX_TEXTURES; ++t)
+            (stage ? &st.fs : &st.vs)->textures[t] = (struct mfcs_texture){.handle = 1, .pixel_format = 115, .width = 1, .height = 1, .pitch = 8};
     NSDate *start = [NSDate date];
-    uint32_t variants = 0;
+    int ready = p ? 0 : -1;
+    while (p && -start.timeIntervalSinceNow < 60) {
+        ready = mfrp_draw_ready(&st, err, sizeof err);
+        // A texture of another kind than 2D stays unbound, and reads as zero.
+        const char *at = ready < 0 && strstr(err, "the function takes a") ? strstr(err, " texture ") : NULL;
+        unsigned t;
+        if (at && sscanf(at, " texture %u", &t) == 1 && t < MFCS_MAX_TEXTURES) {
+            struct mfrp_stage_bindings *b = strstr(err, ": vertex texture") ? &st.vs : &st.fs;
+            if (b->textures[t].handle) { b->textures[t].handle = 0; continue; }
+        }
+        int translated = 0;
+        if (ready < 0 || (ready == 1 && mfrp_debug_pipeline_state(p, &translated))) break;
+        usleep(20000);
+    }
     int translated = 0;
-    while (p && !(variants = mfrp_debug_pipeline_state(p, &translated)) && -start.timeIntervalSinceNow < 30) usleep(20000);
-    printf("%s + %s %s: %s%s, %u variants in %.2f s\n", vertex.UTF8String, fragment.UTF8String ?: "-",
+    const uint32_t variants = p ? mfrp_debug_pipeline_state(p, &translated) : 0;
+    printf("%s + %s %s: %s %s, %u variants in %.2f s\n", vertex.UTF8String, fragment.UTF8String ?: "-",
            [[set description] stringByReplacingOccurrencesOfString:@"\n" withString:@""].UTF8String,
-           p ? "ok" : "REFUSED ", err, variants, -start.timeIntervalSinceNow);
+           !p ? "REFUSED" : ready < 0 ? "DOES NOT COMPILE" : ready == 1 && variants ? "compiled" : "NOT FINISHED", err,
+           variants, -start.timeIntervalSinceNow);
 }
 
 int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
-    NSString *path = argc > 1 ? @(argv[1]) : nil;
+    const bool only_pipelines = argc > 1 && !strcmp(argv[1], "pipelines");
+    NSString *path = nil;
     for (NSString *p in @[@"Versions/A/Resources/default.metallib", @"Resources/default.metallib", @"default.metallib"])
         for (NSString *root in @[@"/System/iOSSupport/System/Library/PrivateFrameworks/VFX.framework", @"/System/Library/PrivateFrameworks/VFX.framework"]) {
             NSString *candidate = [root stringByAppendingPathComponent:p];
@@ -100,7 +122,7 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
     refusals = [NSCountedSet set];
     examples = [NSMutableDictionary dictionary];
 
-    for (NSString *name in lib.functionNames) @autoreleasepool {
+    if (!only_pipelines) for (NSString *name in lib.functionNames) @autoreleasepool {
         id<MTLFunction> plain = [lib newFunctionWithName:name];
         const MTLFunctionType type = plain.functionType;
         if (type != MTLFunctionTypeVertex && type != MTLFunctionTypeFragment && type != MTLFunctionTypeKernel) continue;
