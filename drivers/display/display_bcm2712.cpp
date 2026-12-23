@@ -1213,6 +1213,8 @@ bool kms_apply_mode(DisplayState &d, const mbox::EdidTiming &timing,
 
     if (d.cursor_memory.valid()) {
         load_filter(d); // the first output after a start without a monitor
+        // A power-off refused while nothing was plugged in is still noted here, and macOS never undoes it.
+        if (change == ModeChange::Hotplug) d.blanked = false;
         d.hvs_cursor_ready = true;
         commit_planes_locked(d);
     }
