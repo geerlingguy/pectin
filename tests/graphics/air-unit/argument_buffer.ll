@@ -117,12 +117,16 @@ define void @pointer_kernel(ptr addrspace(2) %a, i32 %id) {
 !19 = !{i32 1, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint"}
 
 !30 = !{i32 0, !"air.indirect_buffer", !"air.buffer_size", i32 64, !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !31, !"air.arg_type_size", i32 64, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"Material", !"air.arg_name", !"material"}
-!31 = !{i32 0, i32 16, i32 0, !"float4", !"tint", !"air.indirect_argument", !32, i32 16, i32 4, i32 0, !"float", !"scale", !"air.indirect_argument", !33, i32 24, i32 8, i32 0, !"sampler", !"textureSampler", !"air.indirect_argument", !34, !"air.struct_type_info", !35, i32 32, i32 8, i32 0, !"wrapper", !"texture", !"air.indirect_argument", i32 201}
+!31 = !{i32 0, i32 16, i32 0, !"float4", !"tint", !"air.indirect_argument", !32, i32 16, i32 4, i32 0, !"float", !"scale", !"air.indirect_argument", !33, i32 24, i32 8, i32 0, !"sampler", !"textureSampler", !"air.indirect_argument", !34, !"air.struct_type_info", !35, i32 32, i32 8, i32 0, !"wrapper", !"texture", !"air.indirect_argument", i32 201, i32 40, i32 8, i32 0, !"float", !"weights", !"air.indirect_argument", !37, i32 48, i32 8, i32 0, !"Light", !"lights", !"air.indirect_argument", !38}
 !32 = !{i32 0, !"air.indirect_constant", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"tint"}
 !33 = !{i32 1, !"air.indirect_constant", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"scale"}
 !34 = !{i32 2, !"air.sampler", !"air.location_index", i32 200, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"textureSampler"}
 !35 = !{i32 0, i32 8, i32 0, !"texture2d<float, sample>", !"storage", !"air.indirect_argument", !36}
 !36 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 3, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"storage"}
+
+!37 = !{i32 3, !"air.buffer", !"air.location_index", i32 300, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"weights"}
+!38 = !{i32 4, !"air.buffer", !"air.location_index", i32 301, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !39, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"Light", !"air.arg_name", !"lights"}
+!39 = !{i32 0, i32 16, i32 0, !"float4", !"color"}
 
 !20 = !{ptr @pointer_kernel, !12, !21}
 !21 = !{!4, !22}

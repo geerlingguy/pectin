@@ -20,10 +20,15 @@ struct mf_air_type {
    uint32_t data_type;                  /* MTLDataType, 0 if Metal has none for it */
    uint32_t element_type;               /* of an array */
    uint32_t length, stride;             /* of an array */
-   const struct mf_air_type *element;   /* of an array whose elements are arrays or structs */
+   const struct mf_air_type *element;   /* of a pointer, and of an array unless its elements are numbers */
    const char *name;                    /* of a struct */
    const struct mf_air_member *members;
    uint32_t member_count;
+   uint32_t texture_type, texel_type;   /* of a texture: MTLTextureType, MTLDataType */
+   int depth;                           /* the same */
+   uint32_t access;                     /* of a texture or pointer in an argument buffer: MTLBindingAccess */
+   uint32_t size, align;                /* of what a pointer points to */
+   int constant, argument_buffer;       /* the same */
 };
 
 struct mf_air_member {
@@ -42,9 +47,8 @@ struct mf_air_binding {
    uint32_t access;                     /* MTLBindingAccess: 0 read, 1 read and write, 2 write */
    int used, constant;
    uint32_t size, align;                /* of a buffer or threadgroup memory */
-   struct mf_air_type type;             /* the same */
-   uint32_t texture_type, texel_type;   /* MTLTextureType, MTLDataType */
-   int depth;
+   int argument_buffer;                 /* the same */
+   struct mf_air_type type;             /* of a texture without its data_type and access */
 };
 
 struct mf_air_reflection {

@@ -83,28 +83,49 @@ describe_value(struct reflection *r, struct mf_air_type *type, const char *name,
       type->data_type = numeric_type(name);
 }
 
+static int read_input(struct reflection *r, LLVMValueRef node, struct mf_air_binding *b, int depth);
+
+/* What "air.indirect_argument" adds to a field. */
 static void
-describe_argument(struct mf_air_member *m, LLVMValueRef node)
+describe_argument(struct reflection *r, struct mf_air_member *m, LLVMValueRef node, int depth)
 {
-   LLVMValueRef ops[MAX_OPS];
-   const unsigned n = LLVMIsAMDNode(node) ? md_ops(node, ops) : 0;
-   uint32_t count = 1;
-   m->id = n ? 0 : (uint32_t)md_int(node, 0);
-   for (unsigned i = 2; i + 1 < n; i++) {
-      if (md_is(ops[i], "air.location_index")) {
-         m->id = (uint32_t)md_int(ops[i + 1], 0);
-         count = i + 2 < n ? (uint32_t)md_int(ops[i + 2], 1) : 1;
-         break;
-      }
+   struct mf_air_binding b;
+   if (!LLVMIsAMDNode(node)) {
+      m->id = (uint32_t)md_int(node, 0);
+      return;
    }
-   if (n > 1 && m->type.data_type == DT_NONE)
-      m->type.data_type = md_is(ops[1], "air.texture") ? DT_TEXTURE : md_is(ops[1], "air.sampler") ? DT_SAMPLER
-                          : md_is(ops[1], "air.buffer") ? DT_POINTER : DT_NONE;
-   if (count > 1 && m->type.data_type >= DT_TEXTURE && m->type.data_type <= DT_POINTER) {
-      m->type.element_type = m->type.data_type;
-      m->type.data_type = DT_ARRAY;
-      m->type.length = count;
+   const int resource = read_input(r, node, &b, depth);
+   m->id = b.index;
+   if (!resource)
+      return;   /* the type of a constant is known */
+   struct mf_air_type type = {.access = b.access};
+   if (b.kind == MF_AIR_TEXTURE) {
+      type = b.type;
+      type.data_type = DT_TEXTURE;
+      type.access = b.access;
+   } else if (b.kind == MF_AIR_SAMPLER) {
+      type.data_type = DT_SAMPLER;
+   } else {
+      struct mf_air_type *element = take(r, sizeof(*element));
+      if (!element)
+         return;
+      *element = b.type;
+      type.data_type = DT_POINTER;
+      type.element_type = element->data_type;
+      type.element = element;
+      type.size = b.size;
+      type.align = b.align;
+      type.constant = b.constant;
+      type.argument_buffer = b.argument_buffer;
    }
+   if (b.count > 1) {
+      struct mf_air_type *element = take(r, sizeof(*element));
+      if (!element)
+         return;
+      *element = type;
+      type = (struct mf_air_type){.data_type = DT_ARRAY, .element_type = element->data_type, .length = b.count, .element = element};
+   }
+   m->type = type;
 }
 
 static void
@@ -147,7 +168,7 @@ describe_struct(struct reflection *r, struct mf_air_type *type, const char *name
          describe_value(r, &m->type, tname, fields, depth + 1);
       }
       if (i + 1 < n && md_is(ops[i], "air.indirect_argument")) {
-         describe_argument(m, ops[i + 1]);
+         describe_argument(r, m, ops[i + 1], depth + 1);
          i += 2;
       }
    }
@@ -157,7 +178,7 @@ describe_struct(struct reflection *r, struct mf_air_type *type, const char *name
 
 /* "texture2d<float, sample>", or "array<texture2d<float, sample>, 3>" */
 static void
-describe_texture(struct mf_air_binding *b, const char *name)
+describe_texture(struct mf_air_type *type, const char *name)
 {
    static const char *const kinds[] = {   /* MTLTextureType, without "texture" or "depth" */
       "1d", "1d_array", "2d", "2d_array", "2d_ms", "cube", "cube_array", "3d", "2d_ms_array", "_buffer",
@@ -168,28 +189,29 @@ describe_texture(struct mf_air_binding *b, const char *name)
       name += 7;
    } else if (!strncmp(name, "depth", 5)) {
       name += 5;
-      b->depth = 1;
+      type->depth = 1;
    }
    const size_t n = strcspn(name, "<");
    for (uint32_t i = 0; i < sizeof(kinds) / sizeof(*kinds); i++)
       if (strlen(kinds[i]) == n && !strncmp(name, kinds[i], n))
-         b->texture_type = i;
+         type->texture_type = i;
    char element[16];
    const char *e = name[n] ? name + n + 1 : "";
    const size_t length = strcspn(e, ",>");
    snprintf(element, sizeof(element), "%.*s", (int)length, e);
-   b->texel_type = numeric_type(element);
+   type->texel_type = numeric_type(element);
 }
 
-static void
-describe_input(struct reflection *r, LLVMValueRef node)
+/* The resource that an input or a field of an argument buffer is. 0 for other inputs, with only their index. */
+static int
+read_input(struct reflection *r, LLVMValueRef node, struct mf_air_binding *b, int depth)
 {
    LLVMValueRef ops[MAX_OPS];
    const unsigned n = md_ops(node, ops);
    const char *kind = n > 1 ? md_str(ops[1]) : NULL, *type = "", *name = "";
+   *b = (struct mf_air_binding){.count = 1, .used = 1};
    if (!kind)
-      return;
-   struct mf_air_binding b = {.count = 1, .used = 1};
+      return 0;
    LLVMValueRef fields = NULL;
    int64_t space = 0;
    for (unsigned i = 2; i < n; i++) {
@@ -198,48 +220,55 @@ describe_input(struct reflection *r, LLVMValueRef node)
       if (!key)
          continue;
       if (!strcmp(key, "air.arg_unused"))
-         b.used = 0;
+         b->used = 0;
       else if (!strcmp(key, "air.read_write"))
-         b.access = 1;
+         b->access = 1;
       else if (!strcmp(key, "air.write"))
-         b.access = 2;
+         b->access = 2;
       else if (!strcmp(key, "air.location_index")) {
-         b.index = (uint32_t)md_int(value, 0);
-         b.count = i + 2 < n ? (uint32_t)md_int(ops[i + 2], 1) : 1;
+         b->index = (uint32_t)md_int(value, 0);
+         b->count = i + 2 < n ? (uint32_t)md_int(ops[i + 2], 1) : 1;
       } else if (!strcmp(key, "air.address_space"))
          space = md_int(value, 0);
       else if (!strcmp(key, "air.struct_type_info"))
          fields = value;
       else if (!strcmp(key, "air.arg_type_size"))
-         b.size = (uint32_t)md_int(value, 0);
+         b->size = (uint32_t)md_int(value, 0);
       else if (!strcmp(key, "air.arg_type_align_size"))
-         b.align = (uint32_t)md_int(value, 0);
+         b->align = (uint32_t)md_int(value, 0);
       else if (!strcmp(key, "air.arg_type_name") && md_str(value))
          type = md_str(value), i++;
       else if (!strcmp(key, "air.arg_name") && md_str(value))
          name = md_str(value), i++;
    }
-   if (!strcmp(kind, "air.vertex_input")) {
-      if (b.index < 32)
-         r->r.attributes |= 1u << b.index;
-      return;
-   }
-   if (!strcmp(kind, "air.buffer") || !strcmp(kind, "air.indirect_buffer")) {
-      b.kind = space == 3 ? MF_AIR_THREADGROUP_MEMORY : MF_AIR_BUFFER;
-      b.constant = space == 2;
-      if (b.constant && b.align < 4)
-         b.align = 4;   /* the least offset alignment of a constant buffer */
-      describe_value(r, &b.type, type, fields, 0);
+   b->argument_buffer = !strcmp(kind, "air.indirect_buffer");
+   if (!strcmp(kind, "air.buffer") || b->argument_buffer) {
+      b->kind = space == 3 ? MF_AIR_THREADGROUP_MEMORY : MF_AIR_BUFFER;
+      b->constant = space == 2;
+      if (b->constant && b->align < 4)
+         b->align = 4;   /* the least offset alignment of a constant buffer */
+      describe_value(r, &b->type, type, fields, depth);
    } else if (!strcmp(kind, "air.texture")) {
-      b.kind = MF_AIR_TEXTURE;
-      describe_texture(&b, type);
+      b->kind = MF_AIR_TEXTURE;
+      describe_texture(&b->type, type);
    } else if (!strcmp(kind, "air.sampler")) {
-      b.kind = MF_AIR_SAMPLER;
+      b->kind = MF_AIR_SAMPLER;
    } else {
-      return;
+      return 0;
    }
-   b.name = copy(r, name, strlen(name));
-   r->r.bindings[r->r.count++] = b;
+   b->name = copy(r, name, strlen(name));
+   return 1;
+}
+
+static void
+describe_input(struct reflection *r, LLVMValueRef node)
+{
+   LLVMValueRef ops[MAX_OPS];
+   struct mf_air_binding b;
+   if (read_input(r, node, &b, 0))
+      r->r.bindings[r->r.count++] = b;
+   else if (md_ops(node, ops) > 1 && md_is(ops[1], "air.vertex_input") && b.index < 32)
+      r->r.attributes |= 1u << b.index;
 }
 
 static int

@@ -16,6 +16,10 @@ static NSString *const source = @"#include <metal_stdlib>\n"
 "struct Inner { half2 h; half3x3 hm; uchar4 bytes[2]; };\n"
 "struct Uniforms { float4x4 mvp; Light lights[8]; float2 size; bool on; Inner inner; E e; ulong big; float grid[3][5]; };\n"
 "struct Empty { };\n"
+"struct Particles { device float3 *position; device float *age; constant Light *lights; };\n"
+"struct Material { texture2d<float> color; depth2d<float> shadow; texturecube<half> sky; texture2d<float, access::read_write> image;\n"
+"  array<texture2d<half>, 3> layers; sampler s; device float4 *out; device const Light *lights; constant packed_float3 *axes;\n"
+"  constant Particles *next; device atomic_uint *count; device uchar *bytes; float scale; float4x4 matrix; Inner inner; int n[4]; };\n"
 "struct In { float3 position [[attribute(0)]]; float2 uv [[attribute(1)]]; half4 color [[attribute(5)]]; };\n"
 "struct Out { float4 position [[position]]; float2 uv; };\n"
 "vertex Out v(In in [[stage_in]], constant Uniforms &u [[buffer(1)]], device const float4 *x [[buffer(2)]],\n"
@@ -31,6 +35,12 @@ static NSString *const source = @"#include <metal_stdlib>\n"
 "  return t.sample(s, in.uv) * u.lights[0].color + d.sample(s2, in.uv) + float4(c.sample(s, float3(1))) +\n"
 "         float4(a.read(uint2(0), 1)) + float4(volume.read(uint3(0))); }\n"
 "fragment half4 nothing() { return 1; }\n"
+"fragment float4 bindless(Out in [[stage_in]], constant Material &m [[buffer(0)]], device Particles &p [[buffer(3)]],\n"
+"                         constant Material *many [[buffer(4)]]) {\n"
+"  m.out[0] = m.scale; p.position[0] = m.axes[0];\n"
+"  return m.color.sample(m.s, in.uv) + m.shadow.sample(m.s, in.uv) + many[1].lights[2].color + m.next->age[1]; }\n"
+"kernel void bindless_kernel(device Material &m [[buffer(1)]], constant Particles &p [[buffer(2)]]) {\n"
+"  m.out[0] = p.age[0]; atomic_fetch_add_explicit(m.count, 1, memory_order_relaxed); }\n"
 "kernel void k(device float *o [[buffer(0)]], texture2d<float, access::write> w [[texture(0)]],\n"
 "              texture2d<float, access::read_write> rw [[texture(1)]], threadgroup float3 *tg [[threadgroup(0)]],\n"
 "              constant Light &l [[buffer(2)]], device atomic_uint *count [[buffer(4)]], threadgroup Inner *ti [[threadgroup(1)]],\n"
@@ -65,19 +75,61 @@ static int same(id ours, id apple, NSString *what) {
     return equal;
 }
 
+static int same_value(id a, id b, NSString *key, NSString *at) {
+    NSNumber *x = [a valueForKey:key], *y = [b valueForKey:key];
+    if ([x isEqual:y]) return 1;
+    printf("     %s %s: %s, Apple %s\n", at.UTF8String, key.UTF8String, x.description.UTF8String, y.description.UTF8String);
+    return 0;
+}
+
+// The types of an argument buffer's fields, down to what they point to. Weather's effects bind their textures by them.
+static int same_type(id a, id b, NSString *at) {
+    if (!a && !b) return 1;
+    if (object_getClass(a) != object_getClass(b)) {
+        printf("     %s: %s, Apple %s\n", at.UTF8String, object_getClassName(a), object_getClassName(b));
+        return 0;
+    }
+    NSArray *values = @[], *types = @[];
+    int equal = 1;
+    if ([a isKindOfClass:[MTLStructType class]]) {
+        NSArray<MTLStructMember *> *x = ((MTLStructType *)a).members, *y = ((MTLStructType *)b).members;
+        equal = x.count == y.count;
+        if (!equal) printf("     %s: %lu members, Apple %lu\n", at.UTF8String, x.count, y.count);
+        for (NSUInteger i = 0; i < MIN(x.count, y.count); ++i) {
+            NSString *name = [NSString stringWithFormat:@"%@.%@", at, y[i].name];
+            for (NSString *key in @[@"name", @"offset", @"dataType", @"argumentIndex"]) equal &= same_value(x[i], y[i], key, name);
+            for (NSString *key in @[@"structType", @"arrayType", @"textureReferenceType", @"pointerType"])
+                equal &= same_type([x[i] valueForKey:key], [y[i] valueForKey:key], name);
+        }
+    } else if ([a isKindOfClass:[MTLArrayType class]]) {
+        values = @[@"arrayLength", @"elementType", @"stride", @"argumentIndexStride"];
+        types = @[@"elementStructType", @"elementArrayType", @"elementTextureReferenceType", @"elementPointerType"];
+    } else if ([a isKindOfClass:[MTLPointerType class]]) {
+        values = @[@"elementType", @"access", @"alignment", @"dataSize", @"elementIsArgumentBuffer"];
+        types = @[@"elementStructType", @"elementArrayType"];
+    } else if ([a isKindOfClass:[MTLTextureReferenceType class]]) {
+        values = @[@"textureDataType", @"textureType", @"access", @"isDepthTexture"];
+    }
+    for (NSString *key in values) equal &= same_value(a, b, key, at);
+    for (NSString *key in types) equal &= same_type([a valueForKey:key], [b valueForKey:key], [at stringByAppendingString:@"[]"]);
+    return equal;
+}
+
 // Properties of the bindings that the description leaves out
 static int same_bindings(NSArray *ours, NSArray *apple) {
     if (ours.count != apple.count) return 0;
+    int equal = 1;
     for (NSUInteger i = 0; i < ours.count; ++i) {
         id<MTLBufferBinding> a = ours[i], b = apple[i];
         if (object_getClass(a) != object_getClass(b) || a.isUsed != b.isUsed || a.isArgument != b.isArgument) return 0;
         if (a.type != MTLBindingTypeBuffer) continue;
         if (a.bufferDataType != b.bufferDataType || a.bufferStructType.members.count != b.bufferStructType.members.count ||
             !a.bufferPointerType != !b.bufferPointerType) return 0;
+        equal &= same_type(a.bufferStructType, b.bufferStructType, b.name);
         MTLStructMember *m = a.bufferStructType.members.lastObject;
         if (m && [b.bufferStructType memberByName:m.name].offset != [a.bufferStructType memberByName:m.name].offset) return 0;
     }
-    return 1;
+    return equal;
 }
 
 static __attribute__((ns_returns_retained)) id made(id self, SEL cmd, id what, NSError **error) { (void)self; (void)cmd; (void)what; (void)error; return [NSObject new]; }
@@ -121,12 +173,13 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
     attribute(two, 1, MTLVertexFormatFloat2, 12, 4);
     attribute(two, 5, MTLVertexFormatUChar4Normalized, 20, 4);
     attribute(two, 9, MTLVertexFormatFloat, 24, 25);
-    NSArray *pipelines = @[one, two, pipeline(@"plain", @"nothing"), pipeline(@"plain", @"f")];
+    NSArray *pipelines = @[one, two, pipeline(@"plain", @"nothing"), pipeline(@"plain", @"f"),
+                           pipeline(@"plain", @"bindless")];
     for (NSUInteger i = 0; i < pipelines.count; ++i) for (NSUInteger options = 0; options < 4; ++options) {
         MTLRenderPipelineReflection *a = nil, *b = nil;
         [dev newRenderPipelineStateWithDescriptor:pipelines[i] options:options reflection:&a error:&e];
         id<MTLRenderPipelineState> state = [apple newRenderPipelineStateWithDescriptor:pipelines[i] options:options reflection:&b error:&e];
-        CHECK(state && same(a, b, @"render") && same_bindings(a.vertexBindings, b.vertexBindings) &&
+        CHECK(state && same(a, b, @"render") & same_bindings(a.vertexBindings, b.vertexBindings) &
               same_bindings(a.fragmentBindings, b.fragmentBindings), "render pipeline %lu, options %lu: %lu and %lu bindings",
               i, options, b.vertexBindings.count, b.fragmentBindings.count);
     }
@@ -141,6 +194,11 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
         CHECK(same(a, b, @"compute") && same(c, b, @"compute") && same_bindings(a.bindings, b.bindings),
               "compute pipeline, options %lu: %lu bindings", options, b.bindings.count);
     }
+    MTLComputePipelineReflection *a = nil, *b = nil;
+    id<MTLFunction> bindless = [lib newFunctionWithName:@"bindless_kernel"];
+    [dev newComputePipelineStateWithFunction:bindless options:3 reflection:&a error:&e];
+    [apple newComputePipelineStateWithFunction:bindless options:3 reflection:&b error:&e];
+    CHECK(b && same(a, b, @"argument buffers") & same_bindings(a.bindings, b.bindings), "argument buffers of a kernel");
     __block id render = nil, compute = nil, descriptor = nil;
     [dev newRenderPipelineStateWithDescriptor:one options:3 completionHandler:^(id p, id r, NSError *x) { (void)p; (void)x; render = r; }];
     [dev newComputePipelineStateWithFunction:k options:3 completionHandler:^(id p, id r, NSError *x) { (void)p; (void)x; compute = r; }];

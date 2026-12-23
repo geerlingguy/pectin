@@ -148,10 +148,18 @@ main(void)
 
    struct mf_air_reflection *rf = mf_air_reflect(bc, size, "texture_fragment", err, sizeof(err));
    const struct mf_air_type *t = rf && rf->count ? &rf->bindings[0].type : NULL;
-   CHECK(t && t->member_count == 4 && t->members[1].id == 1 && t->members[2].id == 200 &&
+   CHECK(t && t->member_count == 6 && t->members[1].id == 1 && t->members[2].id == 200 &&
          t->members[2].type.data_type == 59 && t->members[3].id == 201 && t->members[3].type.member_count == 1 &&
          t->members[3].type.members[0].type.data_type == 2 && t->members[3].type.members[0].type.element_type == 58 &&
          t->members[3].type.members[0].type.length == 3, "reflection of an argument buffer: %s", err);
+   if (t && t->member_count == 6 && t->members[3].type.member_count == 1) {
+      const struct mf_air_type *x = t->members[3].type.members[0].type.element, *w = &t->members[4].type, *l = &t->members[5].type;
+      CHECK(x && x->texture_type == 2 && x->texel_type == 3 && !x->access && !x->depth, "a texture's texels and kind");
+      CHECK(w->data_type == 60 && w->element_type == 3 && w->access == 1 && w->size == 4 && w->align == 4 && !w->constant &&
+            t->members[4].id == 300, "a pointer to numbers: type %u", w->data_type);
+      CHECK(l->data_type == 60 && l->element_type == 1 && l->element && l->element->member_count == 1 && l->constant &&
+            l->size == 16 && t->members[5].id == 301, "a pointer to structs: type %u", l->data_type);
+   }
    mf_air_reflection_free(rf);
 
    if (!failures)

@@ -13,6 +13,10 @@ enum { REFLECT_OPTIONS = 1 | 2 };  // MTLPipelineOptionBindingInfo and BufferTyp
 raster_order_group:(NSUInteger)group details:(id)details;
 - (id)initWithArrayLength:(NSUInteger)length elementType:(NSUInteger)type stride:(NSUInteger)stride
               pixelFormat:(NSUInteger)format aluType:(NSUInteger)alu details:(id)details;
+- (id)initWithDataType:(NSUInteger)type textureType:(NSUInteger)texture access:(NSUInteger)access isDepthTexture:(BOOL)depth;
+- (id)initWithElementType:(NSUInteger)type elementTypeDescription:(id)element access:(NSUInteger)access
+                alignment:(NSUInteger)align dataSize:(NSUInteger)size elementIsIndirectArgumentBuffer:(BOOL)argument
+         isConstantBuffer:(BOOL)constant;
 - (id)initWithName:(NSString *)name type:(NSUInteger)type access:(NSUInteger)access index:(NSUInteger)index
             active:(BOOL)active arrayLength:(NSUInteger)length;
 - (id)initWithName:(NSString *)name type:(NSUInteger)type access:(NSUInteger)access isActive:(BOOL)active
@@ -40,6 +44,8 @@ static NSString *reflect_string(const char *text) {
     return string ? string : @"";
 }
 
+enum { REFLECT_STRUCT = 1, REFLECT_ARRAY = 2, REFLECT_TEXTURE = 58, REFLECT_POINTER = 60 };  // MTLDataType
+
 // All of these return an object that the caller owns.
 static id reflect_type(const struct mf_air_type *type);
 
@@ -61,11 +67,21 @@ static id reflect_struct(const struct mf_air_type *type) {
     return result;
 }
 
-// Only structs and arrays have an object.
+// Numbers and samplers have no object.
 static id reflect_type(const struct mf_air_type *type) {
-    if (type->data_type == 1) return reflect_struct(type);
-    if (type->data_type != 2) return nil;
+    if (type->data_type == REFLECT_STRUCT) return reflect_struct(type);
+    if (type->data_type == REFLECT_TEXTURE)
+        return [[objc_getClass("MTLTextureReferenceTypeInternal") alloc] initWithDataType:type->texel_type
+            textureType:type->texture_type access:type->access isDepthTexture:type->depth != 0];
+    if (type->data_type != REFLECT_ARRAY && type->data_type != REFLECT_POINTER) return nil;
     id element = type->element ? reflect_type(type->element) : nil;
+    if (type->data_type == REFLECT_POINTER) {
+        id pointer = [[objc_getClass("MTLPointerTypeInternal") alloc] initWithElementType:type->element_type
+            elementTypeDescription:element access:type->access alignment:type->align dataSize:type->size
+            elementIsIndirectArgumentBuffer:type->argument_buffer != 0 isConstantBuffer:type->constant != 0];
+        [element release];
+        return pointer;
+    }
     id result = [[objc_getClass("MTLArrayTypeInternal") alloc] initWithArrayLength:type->length elementType:type->element_type
         stride:type->stride pixelFormat:0 aluType:0 details:element];
     [element release];
@@ -88,15 +104,15 @@ static id reflect_binding(const struct mf_air_binding *b) {
         break;
     case MF_AIR_TEXTURE:
         binding = [[objc_getClass("MTLTextureBindingInternal") alloc] initWithName:name access:b->access isActive:b->used != 0
-            locationIndex:b->index arraySize:b->count dataType:b->texel_type textureType:b->texture_type
-            isDepthTexture:b->depth != 0];
+            locationIndex:b->index arraySize:b->count dataType:b->type.texel_type textureType:b->type.texture_type
+            isDepthTexture:b->type.depth != 0];
         break;
     case MF_AIR_SAMPLER:
         binding = [[objc_getClass("MTLBindingInternal") alloc] initWithName:name type:3 access:b->access index:b->index
             active:b->used != 0 arrayLength:b->count];
         break;
     }
-    if (b->type.data_type == 1) {
+    if (b->type.data_type == REFLECT_STRUCT) {
         id type = reflect_struct(&b->type);
         [binding setStructType:type doRetain:YES];
         [type release];
