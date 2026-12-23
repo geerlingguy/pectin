@@ -3247,11 +3247,12 @@ void scanout_release(uintptr_t owner) noexcept {
     if (dual_swaps_active() || !d.hvs_cursor_ready || !scanout_setup(d)) return ScanoutResult::kBusy;
     auto result = ScanoutResult::kBusy;
     kpi_IOLockLock(d.fb_lock);
-    if (d.hvs_cursor_ready && !d.blocked() && !d.scan_broken && d.scan1.valid() && scanout_capacity(d) &&
-        (d.scan_owner == 0u || d.scan_owner == owner)) {
-        d.scan_owner = owner;
+    // Looked at again under the lock: enable_dual_presentation() publishes its owner, then takes the display.
+    if (owner && !dual_swaps_active() && d.hvs_cursor_ready && !d.blocked() && !d.scan_broken && d.scan1.valid() &&
+        scanout_capacity(d) && (d.scan_owner == 0u || d.scan_owner == owner)) {
         result = ScanoutResult::kBadState;
         if (scanout_latched_locked(d)) {
+            d.scan_owner = owner;
             out.flip = d.scan_front ^ 1u;
             out.phys = scan_phys(d, out.flip);
             out.width = d.fb.width;
@@ -3583,6 +3584,11 @@ IOReturn enable_dual_presentation(task_t task, uintptr_t owner) noexcept {
     }
     __atomic_store_n(&g_dual_task, task, __ATOMIC_RELEASE);
     __atomic_store_n(&g_dual_owner, owner, __ATOMIC_RELEASE);
+    // An add-on may still hold the first display, and every swap there would fail until it lets go.
+    kpi_IOLockLock(g_primary.fb_lock);
+    const uintptr_t holder = g_primary.scan_owner;
+    kpi_IOLockUnlock(g_primary.fb_lock);
+    if (holder != owner) scanout_release_for_display(g_primary, holder);
     klog("[pectin:dual-hdmi] native swap routing active: HDMI%u display-id=%u, HDMI%u display-id=%u\n",
          g_primary.port, g_primary.mfb_display_id, g_secondary.port, g_secondary.mfb_display_id);
     kpi_IOLockUnlock(g_dual_lock);
