@@ -113,7 +113,9 @@ def main():
             raise SystemExit(f"--boot-uuid {args.boot_uuid!r} is not a UUID")
 
     mem_size = {3: MEM_SIZE, 7: 0x1BC000000, 15: 0x3BC000000}[args.mem_gb]
-    fb_width, fb_height, fb_stride, fb_reserve = 1024, 768, 4096, 4 * 1024 * 1024
+    # The screen when no monitor answers: 1080p, for an add-on GPU or screen sharing to show.
+    fb_width, fb_height, fb_stride, fb_reserve = 1920, 1080, 7680, 8 * 1024 * 1024
+    assert fb_stride * fb_height <= fb_reserve
     fb_fallback_pa = PHYS_BASE + mem_size - fb_reserve
     managed_mem = mem_size - fb_reserve
     # Panic region (/pram), laid out the way iBoot does it on a Mac: inside DRAM as XNU sees it
@@ -723,9 +725,9 @@ tb_done:
      *   new-style (bit 23 = 1), MEMSIZE[22:20] in 3..6 -> 256 MiB << n (2 / 4 / 8 / 16 GiB).
      * Computes exact board-matched layout identical to static pack-time builds:
      *   mem_size       = installed_ram - 0x44000000
-     *   fb_fallback_pa = PHYS_BASE + mem_size - 0x400000
+     *   fb_fallback_pa = PHYS_BASE + mem_size - 0x800000
      *   panic_pa       = fb_fallback_pa - PANIC_SIZE
-     *   managed_mem    = panic_pa - PHYS_BASE  (== mem_size - 0x500000)
+     *   managed_mem    = panic_pa - PHYS_BASE  (== mem_size - 0x900000)
      * Patches boot_args (memSize, fallback video.v_baseAddr, memSizeActual) and DeviceTree
      * (/memory reg size, /pram reg base, /chosen/memory-map/Framebuffer base, /chosen dram-size)
      * consistently so one kernel_2712.img boots every Pi 5 / CM5 RAM configuration.
@@ -743,7 +745,7 @@ tb_done:
     ldr     x3, ={hex(PHYS_BASE)}
     add     x9, x3, x6
     ldr     x5, ={hex(fb_reserve)}
-    sub     x9, x9, x5                /* x9 = fb_fallback_pa = PHYS_BASE + mem_size - 4 MiB */
+    sub     x9, x9, x5                /* x9 = fb_fallback_pa = PHYS_BASE + mem_size - 8 MiB */
     ldr     x5, ={hex(PANIC_SIZE)}
     sub     x8, x9, x5                /* x8 = panic_pa = fb_fallback_pa - PANIC_SIZE */
     sub     x7, x8, x3                /* x7 = managed_mem = panic_pa - PHYS_BASE */
