@@ -801,6 +801,10 @@ void update_perf_stats() noexcept {
     put_u64("V3DJobTimeouts", cur.timeouts);
     put_u64("V3DJobPageFaults", cur.page_faults);
     put_u64("V3DJobOutOfMemory", cur.out_of_memory);
+    static constexpr const char *fault_keys[] = {
+        "V3DFaultJob", "V3DFaultAddress", "V3DFaultBuffer", "V3DFaultBufferBytes", "V3DFaultListed",
+    };
+    for (uint32_t i = 0; i < 5u; ++i) put_u64(fault_keys[i], v3d::last_fault[i]);
     kpi_IORegistryEntry_setPropObj(live.current(), "PerformanceStatistics",
                                    reinterpret_cast<OSObject *>(dict));
     kpi_OSObject_release(reinterpret_cast<const OSObject *>(dict));

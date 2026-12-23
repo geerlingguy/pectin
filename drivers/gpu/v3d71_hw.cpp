@@ -208,6 +208,7 @@ struct IrqState {
 struct State {
     bool online;
     JobFault fault;                 /* first failure of the running job (worker, hw_lock) */
+    uint64_t fault_address;         /* of its page fault */
     uint64_t faults[5];             /* failed jobs by JobFault */
     Recovery recovery;
     TileReserve tiles;
@@ -526,7 +527,11 @@ bool wait_v3d_events_raw(uint32_t core_mask, uint32_t hub_mask, uint64_t deadlin
 /* The first reason the running job failed: a wait that ran out is a timeout and an MMU
  * error is a page fault. The worker clears it before each job. */
 void note_fault(JobFault fault) noexcept {
-    if (g.fault == JobFault::None) g.fault = fault;
+    if (g.fault != JobFault::None) return;
+    g.fault = fault;
+    /* The register has the top 32 bits of the address. Read it before the reset. */
+    if (fault == JobFault::PageFault)
+        g.fault_address = uint64_t{g.hub.rd32(kMmuVioAddr)} << (g.va_width > 32u ? g.va_width - 32u : 0u);
 }
 
 bool wait_v3d_events(uint32_t core_mask, uint32_t hub_mask, uint64_t deadline_abs,
@@ -970,6 +975,8 @@ struct BclExecState {
     uint64_t t0;
     uint64_t busy_us;
     uint64_t deadline;
+    JobFault fault;             /* why it failed while it ran ahead of its job */
+    uint64_t fault_address;
 };
 
 bool use_tile_reserve(BclExecState &job) noexcept {
@@ -1291,6 +1298,7 @@ bool init() noexcept {
 }
 
 bool is_online() noexcept { return g.online; }
+uint64_t last_fault[5];
 
 void query_info(DeviceInfo &out) noexcept {
     mem_zero(&out, sizeof(out));
@@ -1994,6 +2002,23 @@ void unpin_locked(const QueuedJob &j) noexcept {
     }
 }
 
+/* Publish which buffer is at the address of a page fault: one that the job does not list, the end of one that it
+ * does, or none any more (zeros). */
+void report_fault_locked(const QueuedJob &job, uint64_t address) noexcept {
+    const auto *at = g.addresses->holder(g.bos, address);
+    bool listed = false;
+    last_fault[0] = job.seqno;
+    last_fault[1] = address;
+    last_fault[2] = last_fault[3] = 0u;
+    if (at) {
+        for (uint32_t i = 0; i < job.bo_count; ++i) listed |= job.bo_handles[i] == at->handle;
+        last_fault[2] = at->gpu_va;
+        last_fault[3] = at->size_bytes;
+    }
+    /* A fault while two jobs overlap fails both, and only one of them may list the buffer. */
+    last_fault[4] = last_fault[4] << 1 | listed;
+}
+
 struct SyncSpan {
     void *kvaddr;
     size_t size;
@@ -2138,10 +2163,12 @@ void worker_thread(void *) noexcept {
 
         bool paired = false;
         bool ok = !job.cancelled && g.online;
-        g.fault = JobFault::None;
+        JobFault fault = JobFault::None;
+        uint64_t fault_address = 0;
         if (ok) {
             kpi_IOLockLock(g.hw_lock);
-            g.fault = JobFault::None;   /* a direct job may have run in between */
+            g.fault = cur_bcl.fault;    /* a direct job may have run in between */
+            g.fault_address = cur_bcl.fault_address;
             if (job.type == kJobTfu || job.type == kJobCsd) {
                 uint64_t dt = 0;
                 ok = job.type == kJobTfu ? submit_tfu_locked(job.tfu, &dt) : submit_csd_locked(job.csd, &dt);
@@ -2295,6 +2322,8 @@ void worker_thread(void *) noexcept {
                             if (pref_bcl.active || !pref_bcl.ok) {
                                 pref_bcl.active = false;
                                 pref_bcl.ok = false;
+                                pref_bcl.fault = g.fault;
+                                pref_bcl.fault_address = g.fault_address;
                                 retire_tiles(pref_bcl, reset_ok);
                             }
                         }
@@ -2349,6 +2378,8 @@ void worker_thread(void *) noexcept {
                     }
                 }
             }
+            fault = g.fault;
+            fault_address = g.fault_address;
             kpi_IOLockUnlock(g.hw_lock);
         } else {
             retire_tiles(cur_bcl, true);
@@ -2359,12 +2390,14 @@ void worker_thread(void *) noexcept {
                 cpu_cache_clean_inv(spans[i].kvaddr, spans[i].size);
             }
         }
+        if (ok) fault = JobFault::None;
+        else if (fault == JobFault::None) fault = JobFault::Other;
         kpi_IOLockLock(g.lock);
+        if (fault == JobFault::PageFault) report_fault_locked(job, fault_address);
         unpin_locked(job);
         if (paired) unpin_locked(pref);
         kpi_IOLockUnlock(g.lock);
 
-        const JobFault fault = ok ? JobFault::None : g.fault != JobFault::None ? g.fault : JobFault::Other;
         if (!ok && !job.cancelled) __atomic_add_fetch(&g.faults[unsigned(fault)], paired ? 2 : 1, __ATOMIC_RELAXED);
         kpi_IOLockLock(q.lock);
         q.storage->history.retire(job.seqno, ok, job.cancelled, fault);
