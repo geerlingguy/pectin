@@ -5388,9 +5388,10 @@ rp_translate(struct mfrp_pipeline *p, const struct mfrp_pipeline_desc *d, char *
       snprintf(err, err_size, "%s / %s are not a vertex and a fragment function", d->vs_name, d->fs_name);
       return false;
    }
-   if (d->defer_translation && (p->vs.info.arg_resource_count || p->fs.info.arg_resource_count)) {
-      /* the compositor's draws do not look them up */
-      snprintf(err, err_size, "%s: textures in an argument buffer", p->name);
+   if (d->defer_translation && (p->vs.info.arg_resource_count || p->fs.info.arg_resource_count ||
+                                p->vs.info.reads_addresses || p->fs.info.reads_addresses)) {
+      /* the compositor's draws do not look the textures up or list the buffers in their job */
+      snprintf(err, err_size, "%s: textures or addresses in an argument buffer", p->name);
       return false;
    }
    for (unsigned i = 0; i < 8; i++) {

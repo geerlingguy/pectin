@@ -112,6 +112,20 @@ main(void)
       mfrp_pipeline_destroy(p);
    }
 
+   d.defer_translation = 1;
+   p = mfrp_pipeline_create(&d, err, sizeof(err));
+   CHECK(p, "deferred pipeline: %s", err);
+   if (p) {
+      pthread_mutex_lock(&p->lock);
+      while (p->xlate != RP_X_DONE && p->xlate != RP_X_FAILED)
+         pthread_cond_wait(&p->cond, &p->lock);
+      CHECK(p->xlate == RP_X_FAILED && strstr(p->xlate_err, "addresses in an argument buffer"),
+            "the compositor accepts a shader that follows addresses: %s", p->xlate_err);
+      pthread_mutex_unlock(&p->lock);
+      mfrp_pipeline_destroy(p);
+   }
+   d.defer_translation = 0;
+
    d.fs_name = "texture_fragment";
    p = mfrp_pipeline_create(&d, err, sizeof(err));
    CHECK(p, "textures: %s", err);
