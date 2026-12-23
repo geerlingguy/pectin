@@ -59,6 +59,7 @@ const addon_host kAddonHost = {
     .scanout_target = addon_target,
     .scanout_flip = addon_flip,
     .scanout_release = display::scanout_release,
+    .monitor = display::addon_monitor,
 };
 
 void start_addon() {

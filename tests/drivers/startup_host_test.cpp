@@ -58,6 +58,7 @@ asm(".text\n.globl _pectin_addon_slot\n.p2align 12\n_pectin_addon_slot:\n"
     ".ascii \"" ADDON_SLOT_MAGIC "\"\n.long 0x10000, " SLOT_ENTRY ", 0, 0\n"
     "1: b _addon_entry\n");
 static uintptr_t released;
+static const uint8_t *monitor;
 extern "C" __attribute__((used)) void addon_entry(const addon_host *host) {
     assert(host->bytes == sizeof(addon_host) && strcmp(host->name, "pectin") == 0);
     assert(host->kext_lock == reinterpret_cast<void *const *>(&kpi_OSKext_sKextLock));
@@ -71,6 +72,9 @@ extern "C" __attribute__((used)) void addon_entry(const addon_host *host) {
     assert(host->scanout_flip(0, 1) == 0); // 0 is nobody
     host->scanout_release(1);
     assert(released == 1);
+    static const uint8_t edid[128]{};
+    host->monitor(edid);
+    assert(monitor == edid);
     record("add-on");
 }
 
@@ -112,6 +116,7 @@ display::ScanoutResult display::scanout_flip(uintptr_t, uint32_t index, uint32_t
     return index ? ScanoutResult::kOk : ScanoutResult::kBadState;
 }
 void display::scanout_release(uintptr_t owner) noexcept { released = owner; }
+void display::addon_monitor(const uint8_t *edid) noexcept { monitor = edid; }
 bool eth::register_ethernet() noexcept { return record("ethernet"); }
 bool fan::init() noexcept { return record("fan"); }
 void wifi::probe() noexcept { record("wifi"); }

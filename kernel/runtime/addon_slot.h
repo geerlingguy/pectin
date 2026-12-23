@@ -54,6 +54,11 @@ struct addon_host {
     int32_t (*scanout_target)(uintptr_t owner, struct addon_scanout *out);
     int (*scanout_flip)(uintptr_t owner, uint32_t index); /* show it; 0: refused */
     void (*scanout_release)(uintptr_t owner);
+
+    /* The monitor on the driver's card, for a host without one of its own: while scanout_view is being asked, the desktop
+     * takes the size of the first detailed timing. edid: the first block, 128 bytes, copied; null: none. May wait for a
+     * mode change. */
+    void (*monitor)(const uint8_t *edid);
 };
 
 typedef void (*addon_entry_t)(const struct addon_host *host);

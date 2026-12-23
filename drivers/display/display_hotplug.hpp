@@ -55,6 +55,14 @@ inline EdidId edid_id_from(const uint8_t *edid32, uint32_t port) noexcept {
     return id;
 }
 
+/* Added to the port of a monitor that is on another GPU and stands in for one on this port. The same monitor,
+ * moved here, is then another one. */
+inline constexpr uint32_t kStandInPorts = 2u;
+
+/* Size of the first detailed timing. */
+inline uint32_t edid_width(const uint8_t *edid) noexcept { return edid[56] | (edid[58] & 0xf0u) << 4; }
+inline uint32_t edid_height(const uint8_t *edid) noexcept { return edid[59] | (edid[61] & 0xf0u) << 4; }
+
 inline bool same_id(const EdidId &a, const EdidId &b) noexcept {
     if (a.valid != b.valid) return false;
     if (!a.valid) return true;
@@ -216,6 +224,8 @@ struct Monitor {
         pending = EdidId{};
         ok_streak = 0u;
     }
+
+    bool stand_in() const noexcept { return id.valid && id.port >= kStandInPorts; }
 
     bool awaiting_first_edid() const noexcept {
         return state == State::kConnected && !id.valid;

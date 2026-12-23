@@ -175,6 +175,7 @@ bool g_secondary_prepared = false;
 constexpr uint64_t kAddonAwayUs = 30000000ull;
 uint64_t g_addon_seen_us = 0u;
 bool g_addon_holds = false; // no monitor, but connected for macOS because of the add-on
+const uint8_t *g_addon_edid = nullptr; // first block, of the monitor on the add-on's card; under g_dual_lock
 
 bool addon_watching() noexcept {
     const uint64_t seen = __atomic_load_n(&g_addon_seen_us, __ATOMIC_ACQUIRE);
@@ -3340,7 +3341,7 @@ IOMemoryDescriptor *retain_scanout_memory(uint32_t index, uint32_t display) noex
 
 namespace {
 
-bool prepare_dual_scanout(DisplayState &d) noexcept {
+[[gnu::cold, clang::minsize]] bool prepare_dual_scanout(DisplayState &d) noexcept {
     // A prepared secondary may have EDID but no usable firmware or native buffer.
     if (!d.fb.phys_addr || !d.fb.size) return false;
     if (!d.present_lock) d.present_lock = kpi_IOLockAlloc();
@@ -3539,7 +3540,7 @@ IOReturn present_display_swap(MfbUcState *st, uint32_t sid) noexcept {
 
 namespace {
 
-bool secondary_cursor_slots_free() noexcept {
+[[gnu::cold, clang::minsize]] bool secondary_cursor_slots_free() noexcept {
     constexpr uint32_t first = list_base(true);
     constexpr uint32_t end = filter_address(true) + hvs::filter_words;
     // The primary cursor may already own the preceding three slots. Check the
@@ -3569,7 +3570,7 @@ bool secondary_cursor_slots_free() noexcept {
     return true;
 }
 
-bool publish_secondary_display_node() noexcept {
+[[gnu::cold, clang::minsize]] bool publish_secondary_display_node() noexcept {
     // IOMobileFramebuffer.framework counts /arm-io children by their OSData
     // device_type before waiting for the matching framebuffer services.
     if (!kpi_gIODTPlane) return false;
@@ -3591,7 +3592,7 @@ bool publish_secondary_display_node() noexcept {
     return published;
 }
 
-void register_dual_boot_display() noexcept {
+[[gnu::cold, clang::minsize]] void register_dual_boot_display() noexcept {
     if (g_primary.blocked() || g_secondary.blocked()) return;
     uint32_t enabled = 1u;
     (void)kpi_PE_parse_boot_argn("pectin_dual_hdmi", &enabled, sizeof(enabled));
@@ -3914,9 +3915,9 @@ bool hp_probe(hotplug::EdidId &id, uint32_t &port, uint32_t st_out[2]) noexcept 
 }
 
 // Connects a display without a monitor when an add-on starts showing it, until it stops.
-[[gnu::cold, clang::minsize]] void follow_addon(hotplug::State state) noexcept {
-    if (state == hotplug::State::kConnected) __atomic_store_n(&g_addon_holds, false, __ATOMIC_RELEASE);
-    if (state != hotplug::State::kAbsent) return;
+[[gnu::cold, clang::minsize]] void follow_addon(const hotplug::Monitor &monitor) noexcept {
+    if (monitor.state == hotplug::State::kConnected) __atomic_store_n(&g_addon_holds, monitor.stand_in(), __ATOMIC_RELEASE);
+    if (monitor.state != hotplug::State::kAbsent) return;
     const bool watched = addon_watching();
     const bool connected = __atomic_load_n(&g_primary.digital_out_state, __ATOMIC_ACQUIRE) != 0u;
     if (watched == g_addon_holds || (watched && connected)) return;
@@ -4224,13 +4225,23 @@ enum class ConnectKind : uint8_t { kFresh, kSwap, kFirstEdid };
     return true;
 }
 
+// With no monitor here, the one on the add-on's card stands in for it: this port runs at its size with nothing
+// plugged in. Not when the desktop has that size already, so that pulling a cable changes nothing.
+[[gnu::cold, clang::minsize]] bool addon_stands_in(const DisplayState &d, const hotplug::Monitor &monitor) noexcept {
+    const uint8_t *e = g_addon_edid;
+    if (d.secondary || !e || !d.fb_dram || !addon_watching() || !hdmi_kms::is_supported()) return false;
+    return monitor.stand_in() || hotplug::edid_width(e) != d.fb.width || hotplug::edid_height(e) != d.fb.height;
+}
+
 [[gnu::cold, clang::minsize]] void poll_dual_connector(DisplayState &d, hotplug::Monitor &monitor, uint32_t interval) noexcept {
     DisplayChange admission(d);
     if (!admission.owned || d.blocked()) return;
     uint8_t head[32];
     const bool present = mbox::probe_ddc(d.port, head) == mbox::DdcProbe::kEdid;
-    const auto id = present ? hotplug::edid_id_from(head, d.port) : hotplug::EdidId{};
-    auto event = monitor.on_probe(present, id, interval);
+    const bool stand_in = !present && addon_stands_in(d, monitor);
+    const uint32_t id_port = d.port + (stand_in ? hotplug::kStandInPorts : 0u);
+    const auto id = present || stand_in ? hotplug::edid_id_from(stand_in ? g_addon_edid : head, id_port) : hotplug::EdidId{};
+    auto event = monitor.on_probe(id.valid, id, interval);
     const bool confirm_base = event == hotplug::Event::kNone && present && !d.secondary &&
                               !g_edid_from_ddc && d.has_edid && d.edid_len == 128u &&
                               monitor.state == hotplug::State::kConnected &&
@@ -4241,8 +4252,15 @@ enum class ConnectKind : uint8_t { kFresh, kSwap, kFirstEdid };
     uint32_t len = 0u;
     mbox::EdidMode mode;
     const auto read = [&]() noexcept {
-        return mbox::read_ddc_edid_on_port(d.port, raw, &len) &&
+        if (stand_in) mem_copy(raw, g_addon_edid, len = 128u);
+        return (stand_in || mbox::read_ddc_edid_on_port(d.port, raw, &len)) &&
                mbox::parse_edid_full(raw, len, mode, d.port);
+    };
+    const auto failed = [&](const hotplug::EdidId &now_id) noexcept {
+        monitor.scanout_failed(now_id);
+        if (!stand_in) return;
+        g_addon_edid = nullptr; // follow_addon() connects the desktop again, at its old size
+        monitor.disconnected();
     };
     if (confirm_base) {
         // A mailbox base alone can hide a directly readable extension.
@@ -4294,10 +4312,10 @@ enum class ConnectKind : uint8_t { kFresh, kSwap, kFirstEdid };
     }
 
     if (!confirm_base && !read()) {
-        monitor.scanout_failed(id);
+        failed(id);
         return;
     }
-    const auto incoming_id = hotplug::edid_id_from(raw, d.port);
+    const auto incoming_id = hotplug::edid_id_from(raw, id_port);
 
     if (d.fb_dram && hdmi_kms::is_supported()) {
         /* KMS-owned output (works identically on C0 and D0, including standby port first-connect):
@@ -4338,7 +4356,7 @@ enum class ConnectKind : uint8_t { kFresh, kSwap, kFirstEdid };
             kms_ok = kms_apply_mode(d, fb_t, ModeChange::Hotplug, &mode);
         }
         if (!kms_ok) {
-            monitor.scanout_failed(incoming_id);
+            failed(incoming_id);
             return;
         }
         mem_copy(d.edid_raw, raw, len);
@@ -4365,7 +4383,7 @@ enum class ConnectKind : uint8_t { kFresh, kSwap, kFirstEdid };
                                 plane.width == d.fb.width && plane.height == d.fb.height;
         kpi_IOLockUnlock(d.fb_lock);
         if (!has_buffer) {
-            monitor.scanout_failed(incoming_id);
+            failed(incoming_id);
             return;
         }
         mem_copy(d.edid_raw, raw, len);
@@ -4411,7 +4429,7 @@ bool hp_monitor_settled(const hotplug::Monitor &m) noexcept {
     if (m.state == hotplug::State::kNoScanout) return false;
     if (m.fail_streak != 0u) return false;
     if (m.state == hotplug::State::kAbsent && m.ok_streak != 0u) return false;
-    return true;
+    return m.ok_streak != 1u; // another monitor, seen once
 }
 
 [[gnu::cold, clang::minsize]] void hp_thread(void *) noexcept {
@@ -4455,7 +4473,7 @@ bool hp_monitor_settled(const hotplug::Monitor &m) noexcept {
             }
             poll_dual_connector(g_primary, per_port[g_primary.port], elapsed);
             poll_dual_connector(g_secondary, per_port[g_secondary.port], elapsed);
-            follow_addon(per_port[g_primary.port].state);
+            follow_addon(per_port[g_primary.port]);
             continue;
         }
         hotplug::EdidId seen{};
@@ -4470,7 +4488,7 @@ bool hp_monitor_settled(const hotplug::Monitor &m) noexcept {
         DisplayChange admission(g_primary);
         if (!admission.owned || g_primary.blocked()) continue;
         const hotplug::Event ev = g_mon.on_probe(answered, seen, elapsed);
-        if (ev == hotplug::Event::kNone) follow_addon(g_mon.state);
+        if (ev == hotplug::Event::kNone) follow_addon(g_mon);
         if (ev == hotplug::Event::kNone) continue;
         if (ev != hotplug::Event::kRetry || g_hp_quiet_logs < 6u) {
             klog("[pectin:hotplug] event %s\n", hotplug::event_name(ev));
@@ -4521,6 +4539,16 @@ bool hp_monitor_settled(const hotplug::Monitor &m) noexcept {
 }
 
 }  // namespace
+
+[[gnu::cold, clang::minsize]] void addon_monitor(const uint8_t *edid) noexcept {
+    static uint8_t *copy = nullptr;
+    DisplayWatchGuard guard;
+    if (!copy) copy = static_cast<uint8_t *>(kpi_IOMallocData(128u));
+    g_addon_edid = edid ? copy : nullptr;
+    if (g_addon_edid) mem_copy(copy, edid, 128u);
+    __atomic_store_n(&g_hpd_irq_pending, true, __ATOMIC_RELEASE);
+    kpi_thread_wakeup_prim(&g_hpd_irq_pending, false, kThreadAwakened);
+}
 
 [[gnu::cold, clang::minsize]] void start_hotplug_monitor(uint32_t mode_arg, bool edid_from_ddc, uint32_t ddc_port, bool firmware_port_known) noexcept {
     if (mode_arg == 0u) {
