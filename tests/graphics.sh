@@ -70,7 +70,7 @@ xcrun clang $CFLAGS -mmacosx-version-min="$(sw_vers -productVersion)" -Wl,-dead_
     "$out/obj/mfcs_zstd_stubs.o" -L"$("$llvm_config" --libdir)" "${llvm_libs[@]}" "${libs[@]}" -framework IOKit
 ASAN_OPTIONS=detect_container_overflow=0 ./shared_jobs
 
-for name in register_intervals byte_dot v3d71_cl mfws; do
+for name in register_intervals byte_dot large_shader v3d71_cl mfws; do
     xcrun clang $CFLAGS -fsanitize=address,undefined -fno-sanitize-recover=all "$root/tests/graphics/test_$name.c" -o "$name" \
         "$out/lib/libmfv3d.a" libdiagnostics.a "$out/lib/libpectin_mesa.a" "${libs[@]}" -framework IOKit
     if [[ "$name" == mfws ]]; then
