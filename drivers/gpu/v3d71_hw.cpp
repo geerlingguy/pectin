@@ -725,9 +725,10 @@ BoEntry *install_buffer_locked(BoKind kind, size_t bytes, Runs runs) noexcept {
     const int slot = alloc_bo_slot_locked();
     if (slot < 0) return nullptr;
     const auto pages = static_cast<uint32_t>(1 + (bytes - 1) / PageTable::unit);
-    const auto range = g.pages.take(pages);
+    const auto range = g.pages.take(pages + 1);
     if (!range.first) return nullptr;
     const bool ready = PageTable{g.pt}.populate(range, bytes, runs);
+    if (ready) PageTable{g.pt}.guard(range.first + pages, kV3dScratchPhys);
     publish_page_edits();
     if (!ready) {
         g.pages.give(range);
@@ -842,7 +843,7 @@ bool destroy_bo_locked(uint32_t handle) noexcept {
     if (!bo) return false;
 
     const uint32_t start_page = bo->gpu_va >> 12;
-    PageTable{g.pt}.clear(start_page, bo->num_pages_4k);
+    PageTable{g.pt}.clear(start_page, bo->num_pages_4k + 1);
     publish_page_edits();
     const PageRange reservation{start_page, start_page + bo->va_alloc_pages};
     g.addresses->retire(reservation);
