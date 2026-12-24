@@ -1060,6 +1060,24 @@ bool wait_cl_events(unsigned threads, uint32_t core_mask, uint32_t hub_mask, uin
     }
 }
 
+/* Publish what the GPU and the CPU have at the start of a list that the binner stopped in. A page table entry that is
+ * not the buffer's page, or a first word of zero (Halt), says why. */
+[[gnu::cold, clang::minsize]] void report_stall(const ClJobReq &req) noexcept {
+    kpi_IOLockLock(g.lock);
+    const auto *bo = g.addresses->holder(g.bos, req.bcl_start);
+    last_stall[0] = uint64_t{req.bcl_start} << 32 | g.core0.rd32(kCleCt0Ca);
+    last_stall[1] = uint64_t{g.hub.rd32(kHubIntSts)} << 32 | g.pt[req.bcl_start >> 12];
+    last_stall[2] = last_stall[3] = 0u;
+    if (bo && bo->mem && bo->kvaddr) {
+        const uint32_t offset = req.bcl_start - bo->gpu_va;
+        IOByteCount length = 0;
+        last_stall[2] = kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(reinterpret_cast<IOMemoryDescriptor *>(bo->mem),
+                                                                         offset, &length, 0u);
+        last_stall[3] = *reinterpret_cast<const uint64_t *>((reinterpret_cast<uintptr_t>(bo->kvaddr) + offset) & ~7ULL);
+    }
+    kpi_IOLockUnlock(g.lock);
+}
+
 bool finish_bcl_hw(const ClJobReq &req, BclExecState &st) noexcept {
     uint32_t poll_rem_us = 500000u;
     ClProgress progress{};
@@ -1100,6 +1118,7 @@ bool finish_bcl_hw(const ClJobReq &req, BclExecState &st) noexcept {
          g.core0.rd32(kPtbBpca), g.core0.rd32(kPtbBpcs),
          req.bcl_start, req.bcl_end, req.qms,
          st.overflow.regions());
+    report_stall(req);
     st.ok = false;
     st.active = false;
     return false;
@@ -1175,7 +1194,7 @@ bool submit_cl_locked(const ClJobReq &req, uint64_t *elapsed_us) noexcept {
 
 }  // namespace
 
-bool init() noexcept {
+[[gnu::cold, clang::minsize]] bool init() noexcept {
     if (g.online) return true;
 
     g.lock = kpi_IOLockAlloc();
@@ -1299,6 +1318,7 @@ bool init() noexcept {
 
 bool is_online() noexcept { return g.online; }
 uint64_t last_fault[5];
+uint64_t last_stall[4];
 
 void query_info(DeviceInfo &out) noexcept {
     mem_zero(&out, sizeof(out));
@@ -2276,6 +2296,7 @@ void worker_thread(void *) noexcept {
                                 if (pref_bcl.active && !pref_bcl.done) {
                                     vlog("[pectin:gpu] BCL(pipe) timeout ct0cs=0x%08x sts=0x%08x\n",
                                          g.core0.rd32(kCleCt0Cs), g.core0.rd32(kCtlIntSts));
+                                    report_stall(pref.cl);
                                     pref_bcl.ok = false;
                                 }
                                 break;

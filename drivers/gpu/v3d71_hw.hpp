@@ -49,6 +49,9 @@ void query_perf_stats(PerfStats &out) noexcept;
 /* The last page fault of a queued job: its number, the address, start and size of the buffer there, whether the
  * job listed it (bit 0; older faults in the higher bits). */
 extern uint64_t last_fault[5];
+/* The last binning timeout: list start and current address (high and low half), hub interrupt status and page table
+ * entry of the start, the physical address that entry should have, and the list's first eight bytes for the CPU. */
+extern uint64_t last_stall[4];
 /* BO ownership: every user-client BO records an opaque owner id (the user client's address).
  * Free, map and cache-sync only succeed for the owner; release_owner frees everything a client
  * left behind when it closes. Driver-internal BOs (OOM overflow, scanout FB) use kKernelOwner
