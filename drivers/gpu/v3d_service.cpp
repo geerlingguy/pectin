@@ -803,8 +803,9 @@ static void publish_entry_classes(uint64_t now) noexcept {
     put_u64("V3DJobOutOfMemory", cur.out_of_memory);
     static constexpr const char *fault_keys[] = {
         "V3DFaultJob", "V3DFaultAddress", "V3DFaultBuffer", "V3DFaultBufferBytes", "V3DFaultListed",
+        "V3DFaultUnit", "V3DFaultStatus", "V3DFaultPosition", "V3DFaultFreedMs", "V3DFaultBefore", "V3DFaultEntry",
     };
-    for (uint32_t i = 0; i < 5u; ++i) put_u64(fault_keys[i], v3d::last_fault[i]);
+    for (uint32_t i = 0; i < 11u; ++i) put_u64(fault_keys[i], v3d::last_fault[i]);
     static constexpr const char *stall_keys[] = {
         "V3DStallList", "V3DStallEntry", "V3DStallPhysical", "V3DStallWord",
     };

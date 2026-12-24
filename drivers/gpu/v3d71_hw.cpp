@@ -100,6 +100,7 @@ inline constexpr uint32_t kMmuCtlCapAbort    = (1u << 26);
 inline constexpr uint32_t kMmuPtPaBase       = 0x01204u;
 inline constexpr uint32_t kMmuIllegalAddr    = 0x01230u;
 inline constexpr uint32_t kMmuIllegalEnable  = (1u << 31);
+inline constexpr uint32_t kMmuVioId          = 0x0122cu;   /* which unit asked for the address */
 inline constexpr uint32_t kMmuVioAddr        = 0x01234u;
 inline constexpr uint32_t kMmuDebugInfo      = 0x01238u;
 
@@ -526,12 +527,20 @@ bool wait_v3d_events_raw(uint32_t core_mask, uint32_t hub_mask, uint64_t deadlin
 
 /* The first reason the running job failed: a wait that ran out is a timeout and an MMU
  * error is a page fault. The worker clears it before each job. */
-void note_fault(JobFault fault) noexcept {
+uint32_t now_ms() noexcept { return static_cast<uint32_t>(now_usec() / 1000u); }
+
+uint64_t pack(uint32_t high, uint32_t low) noexcept { return uint64_t{high} << 32 | low; }
+
+[[gnu::cold, clang::minsize]] void note_fault(JobFault fault) noexcept {
     if (g.fault != JobFault::None) return;
     g.fault = fault;
-    /* The register has the top 32 bits of the address. Read it before the reset. */
-    if (fault == JobFault::PageFault)
-        g.fault_address = uint64_t{g.hub.rd32(kMmuVioAddr)} << (g.va_width > 32u ? g.va_width - 32u : 0u);
+    if (fault != JobFault::PageFault) return;
+    /* The register has the top 32 bits of the address. Read it, and what was running, before the reset. */
+    g.fault_address = uint64_t{g.hub.rd32(kMmuVioAddr)} << (g.va_width > 32u ? g.va_width - 32u : 0u);
+    last_fault[5] = pack(g.hub.rd32(kMmuVioId), g.hub.rd32(kMmuCtl));
+    last_fault[6] = pack(g.core0.rd32(kCleCt0Cs), g.core0.rd32(kCleCt1Cs));
+    last_fault[7] = pack(g.core0.rd32(kCleCt0Ca), g.core0.rd32(kCleCt0Ca + 4u));
+    last_fault[8] = now_ms();
 }
 
 bool wait_v3d_events(uint32_t core_mask, uint32_t hub_mask, uint64_t deadline_abs,
@@ -850,7 +859,7 @@ bool destroy_bo_locked(uint32_t handle) noexcept {
     PageTable{g.pt}.clear(start_page, bo->num_pages_4k);
     publish_page_edits();
     const PageRange reservation{start_page, start_page + bo->va_alloc_pages};
-    g.addresses->retire(reservation);
+    g.addresses->retire(reservation, now_ms());
     g.pages.give(reservation);
 
     if (bo->kind == kBoKindAlloc) {
@@ -1317,7 +1326,7 @@ bool submit_cl_locked(const ClJobReq &req, uint64_t *elapsed_us) noexcept {
 }
 
 bool is_online() noexcept { return g.online; }
-uint64_t last_fault[5];
+uint64_t last_fault[11];
 uint64_t last_stall[4];
 
 void query_info(DeviceInfo &out) noexcept {
@@ -2024,9 +2033,10 @@ void unpin_locked(const QueuedJob &j) noexcept {
 
 /* Publish which buffer is at the address of a page fault: one that the job does not list, the end of one that it
  * does, or none any more (zeros). */
-void report_fault_locked(const QueuedJob &job, uint64_t address) noexcept {
+[[gnu::cold, clang::minsize]] void report_fault_locked(const QueuedJob &job, uint64_t address) noexcept {
     const auto *at = g.addresses->holder(g.bos, address);
-    bool listed = false;
+    const auto *before = g.addresses->holder(g.bos, address - BufferIndex::stride);
+    bool listed = false, before_listed = false;
     last_fault[0] = job.seqno;
     last_fault[1] = address;
     last_fault[2] = last_fault[3] = 0u;
@@ -2035,6 +2045,15 @@ void report_fault_locked(const QueuedJob &job, uint64_t address) noexcept {
         last_fault[2] = at->gpu_va;
         last_fault[3] = at->size_bytes;
     }
+    last_fault[9] = 0u;
+    if (before) {
+        for (uint32_t i = 0; i < job.bo_count; ++i) before_listed |= job.bo_handles[i] == before->handle;
+        last_fault[9] = pack(before->gpu_va, static_cast<uint32_t>(before->size_bytes));
+    }
+    const bool inside = address < BufferIndex::extent;
+    const uint32_t freed = inside ? g.addresses->retired[address / BufferIndex::stride] : 0u;
+    last_fault[8] = freed ? static_cast<uint32_t>(last_fault[8]) - freed : ~0ULL;
+    last_fault[10] = pack(inside ? g.pt[address >> 12] : 0u, job.type | job.desktop << 8 | before_listed << 16);
     /* A fault while two jobs overlap fails both, and only one of them may list the buffer. */
     last_fault[4] = last_fault[4] << 1 | listed;
 }

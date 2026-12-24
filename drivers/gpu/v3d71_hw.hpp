@@ -47,8 +47,12 @@ struct PerfStats {
 void query_info(DeviceInfo &out) noexcept;
 void query_perf_stats(PerfStats &out) noexcept;
 /* The last page fault of a queued job: its number, the address, start and size of the buffer there, whether the
- * job listed it (bit 0; older faults in the higher bits). */
-extern uint64_t last_fault[5];
+ * job listed it (bit 0; older faults in the higher bits). Then pairs of a high and a low half: the unit that asked
+ * and the MMU control register; status, then position, of the binning and the rendering list. Then the milliseconds
+ * since a buffer at the address was freed (all ones: never), start and size of the buffer in the 64 KiB before it,
+ * and last the page table entry with the job's type, whether it was the desktop's (bit 8) and listed that buffer
+ * before (bit 16). */
+extern uint64_t last_fault[11];
 /* The last binning timeout: list start and current address (high and low half), hub interrupt status and page table
  * entry of the start, the physical address that entry should have, and the list's first eight bytes for the CPU. */
 extern uint64_t last_stall[4];

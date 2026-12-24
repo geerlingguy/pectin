@@ -118,7 +118,7 @@ static void addresses() {
     using namespace pectin::v3d;
     using Arena = PageArena<1u << 20, 512>;
     static AddressIndex<Arena, 8192> index{};
-    static_assert(sizeof(index) == 128 * 1024);
+    static_assert(sizeof(index) == 384 * 1024);
     struct Allocation { bool used; uint32_t gpu_va, size_bytes, owner; };
     static Allocation buffers[8192]{};
     PageRange holes[512];
@@ -152,8 +152,9 @@ static void addresses() {
     assert(!command_spans({a, a - 1, 0, 0, 0, 0, 0}, owns));
     assert(!command_spans({a, a, a, a, 0, 0, 0}, owns));
 
-    index.retire(first);
+    index.retire(first, 7);
     arena.give(first);
+    assert(index.retired[a >> 16] == 7 && index.retired[(a >> 16) + 1] == 7 && !index.retired[b >> 16]);
     assert(!find(a, 1) && !find(a + 65536, 1) && find(b, 1));
     assert(!index.holder(buffers, a) && !index.holder(buffers, a + 73729));
     const auto reused = arena.take(1);
