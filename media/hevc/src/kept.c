@@ -112,6 +112,7 @@ struct kept *kept_new(const uint8_t *data, size_t size, unsigned length) {
         k->kind = type == 21 ? KEPT_CRA : type >= 16 && type <= 23 ? KEPT_START : type == 8 || type == 9 ? KEPT_RASL : type == 6 || type == 7 ? KEPT_RADL : KEPT_TRAIL;
         k->disposable = type < 16 && !(type & 1);
         k->temporal = (nal[1] & 7) - 1;
+        k->joins = type >= 2 && type <= 5;
     }
     k->broken = r < 0 || (strange && !k->kind);   // every real picture has a slice we know
     return k;

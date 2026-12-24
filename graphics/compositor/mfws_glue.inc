@@ -11,8 +11,8 @@
  * rv_qc_input, rv_blend) is the spec; tests/graphics/test_mfws.c checks the
  * GPU against a float port of it on the Pi.
  *
- * Off switch: PECTIN_WS_GPU=0. A failed or timed-out GPU job turns the GPU path
- * off for the rest of the process (mfws.c go_dead).
+ * Off switch: PECTIN_WS_GPU=0. Several failed or timed-out GPU jobs in a row
+ * pause the GPU path (mfws.c go_dead).
  *
  * Statistics: every few seconds of drawing, /private/tmp/mfws.log gets the
  * GPU/CPU split (draws and pixels) and the CPU fallback reasons by pixels. */
@@ -488,11 +488,10 @@ static BOOL rv_gpu_try(PectinV3DTexture *dstTex, const RvRaster *R, const RvVert
         texUse[1] = need1 && mfws_in_textured(d.in[1]);
     }
 
-    /* a video's range above 1 and below 0 goes on to an unbounded target as it is (QuartzCore "Xhfcu") */
-    const int videoRange = R->unbounded && ((texUse[0] && R->cprog[0] && tex0 && tex0->_rvYccOrder) ||
-                                            (texUse[1] && R->cprog[1] && tex1 && tex1->_rvYccOrder));
+    /* what a colour program returns above 1 and below 0 goes on to an unbounded target as it is (QuartzCore "Xhfcu") */
+    const int programRange = R->unbounded && ((texUse[0] && R->cprog[0]) || (texUse[1] && R->cprog[1]));
     /* in-shader QuartzCore blends that saturate only alpha keep RGB unclamped on unbounded-range targets */
-    d.unbounded = videoRange || (R->unbounded && (R->blendFn == RV_BF_VCM || R->blendFn == RV_BF_DRK || R->blendFn == RV_BF_ADC || R->texFn == RV_TF_CM4));
+    d.unbounded = programRange || (R->unbounded && (R->blendFn == RV_BF_VCM || R->blendFn == RV_BF_DRK || R->blendFn == RV_BF_ADC || R->texFn == RV_TF_CM4));
     /* blend (same precedence as rv_raster_tri: SDFU/floatOut -> RV_BF_VCM -> RV_BF_CDG -> RV_BF_DRK -> plusD -> fixed-function state) */
     if (d.op == MFWS_OP_SDF_OUT) {
         d.blend = (R->blendFn == RV_BF_SDFU) ? MFWS_BLEND_SDFU : MFWS_BLEND_NONE;
@@ -579,7 +578,9 @@ static BOOL rv_gpu_try(PectinV3DTexture *dstTex, const RvRaster *R, const RvVert
         d.tex[s].normalized = rt->normalized > 0;
         d.tex[s].linear = rt->linear != 0;
         if ((rt->level || rt->nextLevel > 0.0f) && d.tex[s].handle) rv_gpu_levels(&d.tex[s], t, rt);
-        if (t->_rvYccOrder) {
+        if (R->cprog[s]) {
+            /* a program's input is not limited to [0, 1] */
+            if (d.tex[s].fmt == MFWS_FMT_RGBA16F) d.tex[s].fmt = MFWS_FMT_RGBA16F_RAW;
             d.tex[s].cprog = R->cprog[s];
             d.tex[s].cparams = R->cparams[s];
             d.tex[s].cclamp = (uint8_t)R->cclamp;

@@ -22,7 +22,8 @@ static void note(const char *what, int value) { if (mhp_note) mhp_note(what, val
     X(VTVideoDecoderGetClassID) X(VTDecoderSessionGetPixelBufferPool) X(VTDecoderSessionSetPixelBufferAttributes) \
     X(VTDecoderSessionEmitDecodedFrame) X(CMDerivedObjectCreate) X(CMBaseObjectGetDerivedStorage) \
     X(CMFormatDescriptionGetExtension) X(CMFormatDescriptionGetMediaSubType) X(CMFormatDescriptionEqual) \
-    X(CMSampleBufferGetDataBuffer) X(CMSampleBufferGetFormatDescription) X(CMSampleBufferGetNumSamples) X(CMGetAttachment) \
+    X(CMSampleBufferGetDataBuffer) X(CMSampleBufferGetFormatDescription) X(CMSampleBufferGetNumSamples) \
+    X(CMSampleBufferGetPresentationTimeStamp) X(CMGetAttachment) \
     X(CMBlockBufferGetDataPointer) X(CMBlockBufferGetDataLength) X(CMBlockBufferCopyDataBytes) \
     X(CVPixelBufferPoolCreatePixelBuffer) X(CVPixelBufferPoolGetPixelBufferAttributes) X(CVPixelBufferLockBaseAddress) X(CVPixelBufferUnlockBaseAddress) \
     X(CVPixelBufferGetBaseAddressOfPlane) X(CVPixelBufferGetBytesPerRowOfPlane) X(CVPixelBufferGetPixelFormatType) \
@@ -253,7 +254,11 @@ static OSStatus decode(VTVideoDecoderRef object, VTVideoDecoderFrame frame, CMSa
     }
     const bool asynchronous = flags & kVTDecodeFrame_EnableAsynchronousDecompression;
     if (info && asynchronous) *info |= kVTDecodeInfo_Asynchronous;
+    const CMTime t = vt.CMSampleBufferGetPresentationTimeStamp(sample);
+    const bool timed = (t.flags & (kCMTimeFlags_Valid | kCMTimeFlags_ImpliedValueFlagsMask)) == kCMTimeFlags_Valid && t.timescale > 0;
     enum mhe_status s = mhe_decode(p->engine, (const uint8_t *)data, size, frame,
+        timed ? (int64_t)((double)t.value * 1e6 / t.timescale) : MHE_NO_TIME,
+        (flags & kVTDecodeFrame_1xRealTimePlayback ? MHE_IN_TIME : 0) |
         (flags & kVTDecodeFrame_DoNotOutputFrame ? MHE_HIDDEN : 0) | (asynchronous ? MHE_ASYNCHRONOUS : 0) |
         (vt.CMGetAttachment(sample, *vt.kCMSampleBufferAttachmentKey_ResetDecoderBeforeDecoding, 0) == kCFBooleanTrue ? MHE_RESET : 0));
     free(copy);

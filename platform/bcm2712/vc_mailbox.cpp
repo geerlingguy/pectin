@@ -57,10 +57,16 @@ inline constexpr uint32_t kTagGetGencmdResult  = 0x00030080u;
 inline constexpr uint32_t kTagGetPrivateOtp    = 0x00030081u;
 inline constexpr uint32_t kGencmdMaxString     = 1024u;   /* vcgencmd's MAX_STRING */
 
+// The HEVC decoder and the ISP of the camera share an IOMMU, and the ISP must be
+// idle while the decoder runs. Registers answer only with a running clock and
+// firmware leaves these two on or off depending on the board, so the decoder
+// votes for both itself.
+inline constexpr uint32_t kClkIsp = 7u, kClkHevc = 11u;
+
 struct State {
     bool ready;
     bool initialized;
-    bool hevc_claimed; // One owner for this boot. Protected by g.lock.
+    bool hevc_claimed; // The decoder owns both clocks for this boot. Written under g.lock.
     IOLock *lock;
     MmioRegion reg;
     MmioRegion dma;
@@ -244,57 +250,14 @@ bool call_property_locked(uint32_t *words, uint32_t count) noexcept {
 bool call_property(uint32_t *words, uint32_t count) noexcept {
     if (!g.ready || count < 4u || count > kMboxDmaBytes / 4u) return false;
     kpi_IOLockLock(g.lock);
-    const bool other_hevc_set = g.hevc_claimed && count>=8u && words[5]==11u &&
+    const bool held = g.hevc_claimed && count>=8u && (words[5]==kClkHevc || words[5]==kClkIsp) &&
         (words[2]==kTagSetClockState || words[2]==kTagSetClockRate);
-    const bool ok = !other_hevc_set && call_property_locked(words, count);
+    const bool ok = !held && call_property_locked(words, count);
     kpi_IOLockUnlock(g.lock);
     return ok;
 }
 
-// Read-only HEVC bring-up. Clock 11 from the BCM2712 codec@800000 DT
-// and RPI_FIRMWARE_HEVC_CLK_ID. One transaction, no register or rate changes.
-// A set rate alone does not establish that the clock is running.
-void probe_hevc_clock() noexcept {
-    uint32_t enabled = 1u;
-    (void)kpi_PE_parse_boot_argn("pi5_hevc_probe", &enabled, sizeof(enabled));
-    if (enabled == 0u) return;
-
-    constexpr uint32_t clock_id = 11u;
-    constexpr uint32_t tags[] = {0x00030001u, kTagGetClockRate, kTagGetMaxClockRate, kTagGetClockMeasured};
-    constexpr uint32_t count = sizeof(tags) / sizeof(tags[0]);
-    constexpr uint32_t words = 3u + 5u * count;
-    uint32_t req[words] = {words * 4u, 0u};
-    for (uint32_t i = 0; i < count; ++i) {
-        uint32_t *t = req + 2u + i * 5u;
-        t[0] = tags[i];
-        t[1] = 8u;
-        t[2] = 4u;
-        t[3] = clock_id;
-    }
-    const bool replied = call_property(req, words);
-    uint32_t valid = 0u;
-    uint32_t values[count]{};
-    if (replied && req[0] == words * 4u && req[words - 1u] == 0u) {
-        for (uint32_t i = 0; i < count; ++i) {
-            const uint32_t *t = req + 2u + i * 5u;
-            if (t[0] == tags[i] && t[1] == 8u && t[2] == 0x80000008u && t[3] == clock_id) {
-                valid |= 1u << i;
-                values[i] = t[4];
-            }
-        }
-    }
-    klog("[pectin:hevc] clk=11 replied=%u valid=0x%x state=0x%x rate=%u max=%u measured=%u Hz\n",
-         static_cast<uint32_t>(replied), valid, values[0], values[1], values[2], values[3]);
-    if (auto *pe = kpi_IOService_getPlatform()) {
-        kpi_IORegistryEntry_setPropU64(pe, "Pi5HEVCClockValid", valid, 32u);
-        if (valid & 1u) kpi_IORegistryEntry_setPropU64(pe, "Pi5HEVCClockState", values[0], 32u);
-        if (valid & 2u) kpi_IORegistryEntry_setPropU64(pe, "Pi5HEVCRateHz", values[1], 32u);
-        if (valid & 4u) kpi_IORegistryEntry_setPropU64(pe, "Pi5HEVCMaxHz", values[2], 32u);
-        if (valid & 8u) kpi_IORegistryEntry_setPropU64(pe, "Pi5HEVCMeasuredHz", values[3], 32u);
-    }
-}
-
-constexpr bool hevc_hz(const char *s, uint32_t &hz) noexcept {
+constexpr bool clock_hz(const char *s, uint32_t &hz) noexcept {
     constexpr char prefix[]="frequency(0)=";
     for (unsigned i=0;i<sizeof(prefix)-1;++i) {
         if (*s++!=prefix[i]) return false;
@@ -312,14 +275,13 @@ constexpr bool hevc_hz(const char *s, uint32_t &hz) noexcept {
     return true;
 }
 
-uint32_t bracket_on=0u;
 struct ClockPair {
     uint32_t state;
     uint32_t rate;
 };
 
 // Firmware clock, exact 8-byte ID+value replies. Rate can be nonzero even when off.
-bool hevc_pair(ClockPair &out, uint32_t id=11u) noexcept {
+bool clock_pair(ClockPair &out, uint32_t id) noexcept {
     uint32_t m[13] = {52u, 0u, 0x30001u, 8u, 4u, id, 0u,
                       kTagGetClockRate, 8u, 4u, id, 0u, 0u};
     if (!call_property(m, 13u) || m[0] != sizeof(m) || m[1] != 0x80000000u ||
@@ -330,66 +292,22 @@ bool hevc_pair(ClockPair &out, uint32_t id=11u) noexcept {
     return true;
 }
 
-bool clock_sample(const char *cmd, uint32_t &hz) noexcept {
-    char text[64]{};
-    uint32_t status = ~0u;
-    return gencmd(cmd, text, sizeof(text), &status) && !status && hevc_hz(text, hz);
-}
-
-// Both points precede the thermal watchdog and CPU governor. No retries.
-// Keep firmware sampling separate from GET_CLOCK_MEASURED's non-echoed IDs.
-[[clang::noinline]] void hevc_bracket(bool post) noexcept {
-    uint32_t enabled = 1u;
-    (void)kpi_PE_parse_boot_argn("pi5_hevc_probe", &enabled, sizeof(enabled));
-    if (enabled == 0u) return;
-    ClockPair first{}, last{};
-    uint32_t measured = 0u, arm = 0u;
-    uint32_t mask = hevc_pair(first) ? 1u : 0u;
-    if (mask && clock_sample("measure_clock hevc", measured)) mask |= 2u;
-    if (mask && hevc_pair(last)) mask |= 4u;
-    if ((mask & 4u) && clock_sample("measure_clock arm", arm)) mask |= 8u;
-    if (mask==15u && first.state && last.state && first.rate==last.rate && measured)
-        __atomic_fetch_or(&bracket_on,post ? 2u : 1u,__ATOMIC_RELEASE);
-    klog("[pectin:hevc] post=%u valid=0x%x state=%u/%u rate=%u/%u hz=%u arm=%u\n",
-         static_cast<uint32_t>(post), mask, first.state, last.state, first.rate, last.rate, measured, arm);
-    if (auto *pe = kpi_IOService_getPlatform()) {
-        auto put = [pe,post](const char *before, const char *after, uint32_t v) {
-            kpi_IORegistryEntry_setPropU64(pe, post ? after : before, v, 32u);
-        };
-        put("Pi5HEVCPreValid", "Pi5HEVCPostValid", mask);
-        if (mask & 1u) {
-            put("Pi5HEVCPreState1", "Pi5HEVCPostState1", first.state);
-            put("Pi5HEVCPreRate1", "Pi5HEVCPostRate1", first.rate);
-        }
-        if (mask & 2u) put("Pi5HEVCPreHz", "Pi5HEVCPostHz", measured);
-        if (mask & 4u) {
-            put("Pi5HEVCPreState2", "Pi5HEVCPostState2", last.state);
-            put("Pi5HEVCPreRate2", "Pi5HEVCPostRate2", last.rate);
-        }
-        if (mask & 8u) put("Pi5HEVCPreArmHz", "Pi5HEVCPostArmHz", arm);
-    }
-}
-
-// Identity-only critical clock. Keep enable asserted until reboot. No SET_RATE,
-// off, rollback, or retry on a timeout. The caller owns the decoder resource.
+// Once on, a clock stays on until the next start. No retry after a timeout.
 enum class HoldResult : uint32_t {
     ok = 0, healthReply, healthUnsafe, initialState, enableReply, enabledState,
     measureReply, measureValue, finalState, thermalChanged
 };
 struct HoldReport {
-    uint32_t temperature, throttle, maximum, tl, vl, ml;
+    uint32_t temperature, throttle, maximum, hz;
     ClockPair initial, enabled, final;
-    uint32_t setLength, setId, setState;
-    uint32_t cmdLength, cmdStatus, hz;
 };
 
-bool hold_health(HoldReport &r,uint32_t id=11u) noexcept {
+bool hold_health(HoldReport &r,uint32_t id) noexcept {
     // GET_THROTTLED takes one word. Zero requests no sticky-bit clearing.
     uint32_t m[17] = {68u,0u,kTagGetTemperature,8u,4u,0u,0u,
                       kTagGetThrottled,4u,4u,0u,
                       kTagGetMaxClockRate,8u,4u,id,0u,0u};
     const bool received=call_property(m,17u);
-    r.tl=m[4]; r.vl=m[9]; r.ml=m[13];
     if (!received || m[0] != sizeof(m) || m[1] != 0x80000000u ||
         m[2] != kTagGetTemperature || m[3] != 8u || m[4] != 0x80000008u || m[5] ||
         m[7] != kTagGetThrottled || m[8] != 4u || m[9] != 0x80000004u ||
@@ -401,22 +319,18 @@ bool hold_health(HoldReport &r,uint32_t id=11u) noexcept {
     return true;
 }
 
-bool hold_enable(HoldReport &r) noexcept {
-    uint32_t m[8] = {32u,0u,kTagSetClockState,8u,8u,11u,1u,0u};
+bool hold_enable(uint32_t id) noexcept {
+    uint32_t m[8] = {32u,0u,kTagSetClockState,8u,8u,id,1u,0u};
     kpi_IOLockLock(g.lock);
     const bool ok=call_property_locked(m,8u);
     kpi_IOLockUnlock(g.lock);
-    if (!ok) return false;
-    r.setLength=m[4];
-    r.setId=m[5];
-    r.setState=m[6];
-    return m[0]==sizeof(m) && m[1]==0x80000000u && m[2]==kTagSetClockState &&
-           m[3]==8u && m[4]==0x80000008u && m[5]==11u && m[6]==1u && !m[7];
+    return ok && m[0]==sizeof(m) && m[1]==0x80000000u && m[2]==kTagSetClockState &&
+           m[3]==8u && m[4]==0x80000008u && m[5]==id && m[6]==1u && !m[7];
 }
 
 // vcgencmd uses a status word followed by NUL-terminated command/result bytes.
 // Check the reported span before parsing. No arbitrary command input.
-[[clang::noinline]] bool hold_measure(HoldReport &r,bool isp=false) noexcept {
+[[clang::noinline]] bool hold_measure(HoldReport &r,uint32_t id) noexcept {
     constexpr uint32_t count=7u+kGencmdMaxString/4u;
     constexpr uint32_t cap=4u+kGencmdMaxString;
     uint32_t m[count]; mem_zero(m,sizeof(m));
@@ -424,226 +338,43 @@ bool hold_enable(HoldReport &r) noexcept {
     m[0]=sizeof(m);
     m[2]=kTagGetGencmdResult;
     m[3]=cap;
-    const char *cmd=isp ? "measure_clock isp" : "measure_clock hevc";
+    const char *cmd=id==kClkIsp ? "measure_clock isp" : "measure_clock hevc";
     char *text=reinterpret_cast<char *>(m+6);
     for (unsigned i=0;cmd[i];++i) text[i]=cmd[i];
     if (!call_property(m,count)) return false;
-    r.cmdLength=m[4];
-    r.cmdStatus=m[5];
     const uint32_t n=m[4]&0x7fffffffu;
     if (m[0]!=sizeof(m) || m[1]!=0x80000000u || m[2]!=kTagGetGencmdResult ||
         m[3]!=cap || !(m[4]&0x80000000u) || n<=4u || n>cap || m[5] || m[count-1]) return false;
     uint32_t i=0;
     while (i<n-4u && text[i]) ++i;
-    return i<n-4u && hevc_hz(text,r.hz);
+    return i<n-4u && clock_hz(text,r.hz);
 }
 
-HoldResult hold_once(HoldReport &r,bool require_on) noexcept {
-    if (!hold_health(r)) return HoldResult::healthReply;
+HoldResult hold_once(HoldReport &r,uint32_t id) noexcept {
+    if (!hold_health(r,id)) return HoldResult::healthReply;
     if (!r.temperature || r.temperature>=75000u || (r.throttle & 0xffffu) ||
         __atomic_load_n(&g.thermal_throttled,__ATOMIC_ACQUIRE)) return HoldResult::healthUnsafe;
-    if (!hevc_pair(r.initial) || r.initial.rate>r.maximum) return HoldResult::initialState;
-    if (require_on && (!r.initial.state || __atomic_load_n(&bracket_on,__ATOMIC_ACQUIRE)!=3u)) return HoldResult::initialState;
-    if (require_on) {
-        if (r.maximum!=910000000u || r.initial.rate!=500000000u) return HoldResult::initialState;
-        // HEVC driver work-rate floor, via the firmware provider. No disable,
-        // zero-rate, retry or clock reset. Keep the vote for this boot.
-        uint32_t m[9]={36u,0u,kTagSetClockRate,12u,0u,11u,r.maximum,0u,0u};
-        kpi_IOLockLock(g.lock);
-        const bool ok=g.hevc_claimed && !__atomic_load_n(&g.thermal_throttled,__ATOMIC_ACQUIRE)
-            && call_property_locked(m,9u);
-        kpi_IOLockUnlock(g.lock);
-        if (!ok || m[0]!=36u || m[1]!=0x80000000u || m[2]!=kTagSetClockRate ||
-            m[3]!=12u || m[4]!=0x80000008u || m[5]!=11u || m[6]!=r.maximum || m[8])
-            return HoldResult::enableReply;
-    }
-    if (!r.initial.state && !hold_enable(r)) return HoldResult::enableReply;
-    if (!hevc_pair(r.enabled) || !r.enabled.state || r.enabled.rate>r.maximum || (require_on && r.enabled.rate!=r.maximum))
-        return HoldResult::enabledState;
-    if (!hold_measure(r)) return HoldResult::measureReply;
+    if (!clock_pair(r.initial,id) || r.initial.rate>r.maximum) return HoldResult::initialState;
+    if (id==kClkHevc && (r.maximum!=910000000u || r.initial.rate!=500000000u)) return HoldResult::initialState;
+    // The decoder needs its full rate, the ISP keeps the one it has. Firmware counts
+    // a clock as on only after a request for a rate, the state alone is not enough.
+    // No disable, zero rate or retry.
+    const uint32_t rate=id==kClkHevc ? r.maximum : r.initial.rate;
+    uint32_t m[9]={36u,0u,kTagSetClockRate,12u,0u,id,rate,0u,0u};
+    kpi_IOLockLock(g.lock);
+    const bool ok=!__atomic_load_n(&g.thermal_throttled,__ATOMIC_ACQUIRE) && call_property_locked(m,9u);
+    kpi_IOLockUnlock(g.lock);
+    if (!ok || m[0]!=36u || m[1]!=0x80000000u || m[2]!=kTagSetClockRate ||
+        m[3]!=12u || m[4]!=0x80000008u || m[5]!=id || m[6]!=rate || m[8])
+        return HoldResult::enableReply;
+    if (!r.initial.state && !hold_enable(id)) return HoldResult::enableReply;
+    if (!clock_pair(r.enabled,id) || !r.enabled.state || r.enabled.rate!=rate) return HoldResult::enabledState;
+    if (!hold_measure(r,id)) return HoldResult::measureReply;
     if (!r.hz) return HoldResult::measureValue;
-    if (!hevc_pair(r.final) || !r.final.state || r.final.rate!=r.enabled.rate)
+    if (!clock_pair(r.final,id) || !r.final.state || r.final.rate!=r.enabled.rate)
         return HoldResult::finalState;
     if (__atomic_load_n(&g.thermal_throttled,__ATOMIC_ACQUIRE)) return HoldResult::thermalChanged;
     return HoldResult::ok;
-}
-
-// Clock-only diagnostic. Like the Pi Linux provider, use one property per
-// request, 12 bytes of clock data and zero in the reserved request word.
-// Never grant access to the codec. The caller verifies the CM5 and DT.
-struct LinuxClock {
-    uint32_t valid, earlyHz, firstUs, delayedUs, lastTag, lastReply, lastId;
-    ClockPair after;
-};
-
-bool linux_clock_word(uint32_t tag,uint32_t &value,HoldReport &r,LinuxClock &d) noexcept {
-    const bool enable=tag==kTagSetClockState;
-    if (!enable && tag!=0x30001u && tag!=kTagGetClockRate) return false;
-    uint32_t m[9]={36u,0u,tag,12u,0u,11u,enable ? 1u : 0u,0u,0u};
-    d.lastTag=tag;
-    d.lastReply=d.lastId=0;
-    bool ok;
-    if (enable) {
-        kpi_IOLockLock(g.lock);
-        ok=g.ready && g.hevc_claimed && !__atomic_load_n(&g.thermal_throttled,__ATOMIC_ACQUIRE)
-            && call_property_locked(m,9u);
-        kpi_IOLockUnlock(g.lock);
-    } else ok=call_property(m,9u);
-    if (!ok) return false;
-    d.lastReply=m[4];
-    d.lastId=m[5];
-    if (enable) {
-        r.setLength=m[4];
-        r.setId=m[5];
-        r.setState=m[6];
-    }
-    if (m[0]!=sizeof(m) || m[1]!=0x80000000u || m[2]!=tag || m[3]!=12u ||
-        m[4]!=0x80000008u || m[5]!=11u || m[8]) return false;
-    if (enable ? m[6]!=1u : tag==kTagGetClockRate ? (!m[6] || m[6]>r.maximum) : (m[6]&~1u))
-        return false;
-    value=m[6];
-    return true;
-}
-
-bool linux_pair(ClockPair &p,HoldReport &r,LinuxClock &d) noexcept {
-    return linux_clock_word(0x30001u,p.state,r,d) && linux_clock_word(kTagGetClockRate,p.rate,r,d);
-}
-bool linux_healthy(const HoldReport &r) noexcept {
-    return r.temperature && r.temperature<75000u && !(r.throttle&0xffffu) &&
-           !__atomic_load_n(&g.thermal_throttled,__ATOMIC_ACQUIRE);
-}
-[[clang::noinline]] HoldResult linux_hold(HoldReport &r,LinuxClock &d) noexcept {
-    if (!hold_health(r)) return HoldResult::healthReply;
-    if (!linux_healthy(r)) return HoldResult::healthUnsafe;
-    if (!linux_pair(r.initial,r,d)) return HoldResult::initialState;
-    d.valid=1u;
-    if (!r.initial.state) {
-        uint32_t reply;
-        if (!linux_clock_word(kTagSetClockState,reply,r,d)) return HoldResult::enableReply;
-        d.valid|=2u;
-    }
-    const uint64_t start=now_usec();
-    if (!linux_pair(r.enabled,r,d)) return HoldResult::enabledState;
-    d.firstUs=uint32_t(now_usec()-start);
-    d.valid|=4u;
-    if (!hold_measure(r)) return HoldResult::measureReply;
-    d.earlyHz=r.hz;
-    d.valid|=8u;
-    if (__atomic_load_n(&g.thermal_throttled,__ATOMIC_ACQUIRE)) return HoldResult::thermalChanged;
-    kpi_IOSleep(100u); // no lock held
-    HoldReport health;
-    mem_zero(&health,sizeof(health));
-    if (!hold_health(health)) return HoldResult::healthReply;
-    if (!linux_healthy(health) || health.maximum!=r.maximum) return HoldResult::thermalChanged;
-    if (!linux_pair(r.final,r,d)) return HoldResult::finalState;
-    d.delayedUs=uint32_t(now_usec()-start);
-    d.valid|=16u;
-    if (!hold_measure(r)) return HoldResult::measureReply;
-    d.valid|=32u;
-    if (!linux_pair(d.after,r,d)) return HoldResult::finalState;
-    d.valid|=64u;
-    if (__atomic_load_n(&g.thermal_throttled,__ATOMIC_ACQUIRE)) return HoldResult::thermalChanged;
-    // A valid off reply is evidence. Keep both samples, refuse success.
-    if (!r.enabled.state) return HoldResult::enabledState;
-    if (!r.final.state || !d.after.state || r.final.rate!=r.enabled.rate ||
-        d.after.rate!=r.final.rate || r.initial.rate!=r.enabled.rate) return HoldResult::finalState;
-    if (!r.hz || !d.earlyHz) return HoldResult::measureValue;
-    return HoldResult::ok;
-}
-
-// Clock 7 = ISP in the firmware clock table. BCM2712 PiSP BE uses isp_be.
-// History bits 0/1 require consecutive valid boot brackets. Bit 2 latches
-// any local state/rate SET attempt or failed live observation for this boot.
-uint32_t isp_history=0, isp_boot_rate=0;
-enum class IspResult : uint32_t {
-    ok, missingProbe, healthReply, healthUnsafe, firstReply, commandReply,
-    lastReply, disabled, stopped, changedRate, incompleteHistory, hostChange
-};
-IspResult isp_sample(IspClockReport &out) noexcept {
-    HoldReport r;
-    mem_zero(&r,sizeof(r));
-    if (!hold_health(r,7u)) return IspResult::healthReply;
-    out.temperature=r.temperature;
-    out.throttle=r.throttle;
-    out.maximum=r.maximum;
-    out.valid=1u;
-    if (!hevc_pair(r.initial,7u)) return IspResult::firstReply;
-    out.first=r.initial.state;
-    out.rate1=r.initial.rate;
-    out.valid|=2u;
-    const bool measured=hold_measure(r,true);
-    out.cmdLength=r.cmdLength;
-    out.cmdStatus=r.cmdStatus;
-    if (!measured) return IspResult::commandReply;
-    out.hz=r.hz;
-    out.valid|=4u;
-    if (!hevc_pair(r.final,7u)) return IspResult::lastReply;
-    out.last=r.final.state;
-    out.rate2=r.final.rate;
-    out.valid|=8u;
-    if (!out.first || !out.last) return IspResult::disabled;
-    if (!out.hz) return IspResult::stopped;
-    if (out.rate1!=out.rate2 || out.rate1>out.maximum) return IspResult::changedRate;
-    if (!out.temperature || out.temperature>=75000u || (out.throttle&0xffffu) ||
-        __atomic_load_n(&g.thermal_throttled,__ATOMIC_ACQUIRE)) return IspResult::healthUnsafe;
-    return IspResult::ok;
-}
-
-void isp_publish(const IspClockReport &r,unsigned point) noexcept {
-    klog("[pectin:isp] point=%u result=%u valid=0x%x history=0x%x state=%u/%u rate=%u/%u hz=%u\n",
-         point,r.result,r.valid,r.history,r.first,r.last,r.rate1,r.rate2,r.hz);
-    if (auto *pe=kpi_IOService_getPlatform()) {
-        auto put=[pe,point](const char *a,const char *b,const char *c,uint32_t v) {
-            kpi_IORegistryEntry_setPropU64(pe,point==0u ? a : (point==1u ? b : c),v,32u);
-        };
-        #define ISP_FIELD(name,v) put("Pi5HEVCISPPre" name,"Pi5HEVCISPPost" name,"Pi5HEVCISPLive" name,v)
-        ISP_FIELD("History",r.history);
-        ISP_FIELD("Valid",r.valid);
-        if (r.valid&1u) {
-            ISP_FIELD("Temp",r.temperature);
-            ISP_FIELD("Throttle",r.throttle);
-            ISP_FIELD("Max",r.maximum);
-        }
-        if (r.valid&2u) {
-            ISP_FIELD("State1",r.first);
-            ISP_FIELD("Rate1",r.rate1);
-            ISP_FIELD("CmdLength",r.cmdLength);
-            ISP_FIELD("CmdStatus",r.cmdStatus);
-        }
-        if (r.valid&4u) ISP_FIELD("Hz",r.hz);
-        if (r.valid&8u) {
-            ISP_FIELD("State2",r.last);
-            ISP_FIELD("Rate2",r.rate2);
-        }
-        ISP_FIELD("Result",r.result);
-        #undef ISP_FIELD
-    }
-}
-
-bool isp_requested() noexcept {
-    uint32_t enabled = 1u;
-    (void)kpi_PE_parse_boot_argn("pi5_hevc_probe", &enabled, sizeof(enabled));
-    return g.ready && enabled != 0u;
-}
-
-[[clang::noinline]] void isp_boot(bool post) noexcept {
-    if (!isp_requested()) return;
-    IspClockReport r;
-    mem_zero(&r,sizeof(r));
-    auto rc=isp_sample(r);
-    const auto prior=__atomic_load_n(&isp_history,__ATOMIC_ACQUIRE);
-    if (rc==IspResult::ok) {
-        if (prior!=(post ? 1u : 0u)) rc=IspResult::incompleteHistory;
-        else if (post && r.rate1!=isp_boot_rate) rc=IspResult::changedRate;
-        else {
-            if (!post) isp_boot_rate=r.rate1;
-            __atomic_fetch_or(&isp_history,post ? 2u : 1u,__ATOMIC_RELEASE);
-        }
-    }
-    r.history=__atomic_load_n(&isp_history,__ATOMIC_ACQUIRE);
-    if (rc==IspResult::ok && (r.history&4u)) rc=IspResult::hostChange;
-    r.result=static_cast<uint32_t>(rc);
-    isp_publish(r,post ? 1u : 0u);
 }
 
 bool query_u32(uint32_t tag, uint32_t id, uint32_t *out) noexcept {
@@ -759,7 +490,6 @@ bool init() noexcept {
     query_u32(kTagGetClockRate, kClkCore, &core_cur);
     query_u32(kTagGetMaxClockRate, kClkCore, &g.core_max_hz);
     query_u32(kTagGetClockRate, kClkEmmc2, &emmc_cur);
-    probe_hevc_clock();
     query_u32(kTagGetTemperature, 0u, &temp);
     query_u32(kTagGetMaxTemp, 0u, &max_temp);
     query_u32(kTagGetThrottled, 0u, &throttled);
@@ -776,8 +506,6 @@ bool init() noexcept {
     kpi_PE_parse_boot_argn("pi5_arm_mhz", &req_arm_mhz, sizeof(req_arm_mhz));
     kpi_PE_parse_boot_argn("pi5_v3d_mhz", &req_v3d_mhz, sizeof(req_v3d_mhz));
 
-    isp_boot(false);
-    hevc_bracket(false);
     kpi_IOLockLock(g.lock);
     g.clocks.start({req_arm_mhz, req_v3d_mhz});
     const Rates boot = apply_locked(true, true, false);
@@ -785,8 +513,6 @@ bool init() noexcept {
     udelay(2000u);
     klog("[pectin:clock] firmware acknowledged ARM/V3D %u/%u MHz\n",
          boot.arm / 1000000u, boot.v3d / 1000000u);
-    hevc_bracket(true);
-    isp_boot(true);
     klog("[pectin:mailbox] Starting thermal watchdog thread...\n");
     kpi_IOCreateThread(thermal_watchdog_thread, nullptr);
     g.initialized = true;
@@ -798,107 +524,36 @@ bool init() noexcept {
 
 bool is_ready() noexcept { return g.ready; }
 
-bool hevc_clock_owned() noexcept {
+bool hevc_clocks_owned() noexcept {
     const bool is_bcm2712 = ((g.board_rev & (1u << 23)) != 0u) && (((g.board_rev >> 12) & 0xfu) == 4u);
-    return g.ready && g.hevc_claimed && is_bcm2712 &&
-        __atomic_load_n(&bracket_on,__ATOMIC_ACQUIRE)==3u &&
-        __atomic_load_n(&isp_history,__ATOMIC_ACQUIRE)==3u;
+    return g.ready && is_bcm2712 && __atomic_load_n(&g.hevc_claimed,__ATOMIC_ACQUIRE);
 }
-bool fixture_clocks_live() noexcept {
-    return hevc_clock_owned() && !__atomic_load_n(&g.thermal_throttled,__ATOMIC_ACQUIRE);
+bool hevc_clocks_live() noexcept {
+    return hevc_clocks_owned() && !__atomic_load_n(&g.thermal_throttled,__ATOMIC_ACQUIRE);
 }
-bool hevc_clock_hold(bool require_on,uint32_t *version,volatile uint32_t **mapping) noexcept {
-    uint32_t enabled = 1u;
-    (void)kpi_PE_parse_boot_argn("pi5_hevc_hold", &enabled, sizeof(enabled));
-    if (!g.ready || enabled == 0u) return false;
+bool hevc_clocks_hold(uint32_t &version,volatile uint32_t *&mapping) noexcept {
+    if (!g.ready) return false;
     // Serialize ownership with any generic setter already on the mailbox.
     kpi_IOLockLock(g.lock);
     const bool taken=g.hevc_claimed;
-    g.hevc_claimed=true;
+    __atomic_store_n(&g.hevc_claimed,true,__ATOMIC_RELEASE);
     kpi_IOLockUnlock(g.lock);
-    if (taken) return false;
     MmioRegion regs;
-    if (!require_on || !mapping || !version || !fixture_clocks_live() ||
-        !regs.map(hevc::codec_base,65536u)) return false;
-    *mapping=reinterpret_cast<volatile uint32_t *>(regs.raw());
-    klog("[pectin:hevc] clock check revision=%u\n",uint32_t(require_on));
-    HoldReport r{};
-    LinuxClock d;
-    mem_zero(&d,sizeof(d));
-    const auto status=static_cast<uint32_t>(require_on ? hold_once(r,true) : linux_hold(r,d));
-    if (!status && require_on) *version=regs.rd32(hevc::version_offset);
-    klog("[pectin:hevc] hold=%u state=%u/%u/%u cmd=0x%x hz=%u\n",
-         status,r.initial.state,r.enabled.state,r.final.state,r.cmdLength,r.hz);
-    if (auto *pe=kpi_IOService_getPlatform()) {
-        auto put=[pe](const char *key,uint32_t value) {
-            kpi_IORegistryEntry_setPropU64(pe,key,value,32u);
-        };
-        put("Pi5HEVCHoldTemp",r.temperature);
-        put("Pi5HEVCHoldThermalReply",r.tl);
-        put("Pi5HEVCHoldThrottleReply",r.vl);
-        put("Pi5HEVCHoldMaxReply",r.ml);
-        put("Pi5HEVCHoldThrottle",r.throttle);
-        put("Pi5HEVCHoldMax",r.maximum);
-        if (r.initial.rate) {
-            put("Pi5HEVCHoldInitial",r.initial.state);
-            put("Pi5HEVCHoldInitialRate",r.initial.rate);
-        }
-        if (r.setLength) {
-            put("Pi5HEVCHoldSetLength",r.setLength);
-            put("Pi5HEVCHoldSetId",r.setId);
-            put("Pi5HEVCHoldSetState",r.setState);
-        }
-        if (r.enabled.rate) {
-            put("Pi5HEVCHoldEnabled",r.enabled.state);
-            put("Pi5HEVCHoldRate",r.enabled.rate);
-        }
-        put("Pi5HEVCHoldCmdLength",r.cmdLength);
-        put("Pi5HEVCHoldCmdStatus",r.cmdStatus);
-        if (r.hz) put("Pi5HEVCHoldHz",r.hz);
-        if (r.final.rate) {
-            put("Pi5HEVCHoldFinal",r.final.state);
-            put("Pi5HEVCHoldFinalRate",r.final.rate);
-        }
-        if (!require_on) {
-            put("Pi5HEVCLinuxValid",d.valid);
-            put("Pi5HEVCLinuxTag",d.lastTag);
-            put("Pi5HEVCLinuxReply",d.lastReply);
-            put("Pi5HEVCLinuxId",d.lastId);
-            if (d.valid&4u) put("Pi5HEVCLinuxFirstUs",d.firstUs);
-            if (d.valid&8u) put("Pi5HEVCLinuxFirstHz",d.earlyHz);
-            if (d.valid&16u) put("Pi5HEVCLinuxDelayedUs",d.delayedUs);
-            if (d.valid&32u) put("Pi5HEVCLinuxDelayedHz",r.hz);
-            if (d.valid&64u) {
-                put("Pi5HEVCLinuxAfter",d.after.state);
-                put("Pi5HEVCLinuxAfterRate",d.after.rate);
-            }
-        }
-        put("Pi5HEVCHoldResult",status);
+    if (taken || !hevc_clocks_live() || !regs.map(hevc::codec_base,65536u)) return false;
+    static constexpr uint32_t clocks[]={kClkHevc,kClkIsp};
+    for (const auto id : clocks) {
+        HoldReport r{};
+        const auto result=static_cast<uint32_t>(hold_once(r,id));
+        klog("[pectin:hevc] clock %u result=%u state=%u/%u/%u rate=%u/%u hz=%u\n",id,result,
+             r.initial.state,r.enabled.state,r.final.state,r.initial.rate,r.final.rate,r.hz);
+        if (result) return false;
     }
-    return status==0u;
-}
-
-
-bool isp_clock_check(IspClockReport &r) noexcept {
-    mem_zero(&r,sizeof(r));
-    auto rc=isp_requested() ? isp_sample(r) : IspResult::missingProbe;
-    r.history=__atomic_load_n(&isp_history,__ATOMIC_ACQUIRE);
-    if (rc==IspResult::ok) {
-        if (r.history&4u) rc=IspResult::hostChange;
-        else if (r.history!=3u) rc=IspResult::incompleteHistory;
-        else if (r.rate1!=isp_boot_rate) rc=IspResult::changedRate;
-    }
-    if (rc!=IspResult::ok) __atomic_fetch_or(&isp_history,4u,__ATOMIC_RELEASE);
-    r.result=static_cast<uint32_t>(rc);
-    return rc==IspResult::ok;
-}
-
-void isp_clock_publish(const IspClockReport &r) noexcept {
-    isp_publish(r,2u);
+    version=regs.rd32(hevc::version_offset);
+    mapping=reinterpret_cast<volatile uint32_t *>(regs.raw());
+    return true;
 }
 
 bool set_clock_state(uint32_t clk_id, uint32_t state) noexcept {
-    if (clk_id == 7) __atomic_fetch_or(&isp_history, 4u, __ATOMIC_RELEASE);
     if (display_properties::clock(clk_id))
         return display_properties::set_state(call_property, clk_id, state);
     property::Tag<2> request(kTagSetClockState, clk_id, state);
@@ -907,7 +562,6 @@ bool set_clock_state(uint32_t clk_id, uint32_t state) noexcept {
 
 bool set_clock_rate(uint32_t clk_id, uint32_t rate_hz, uint32_t skip_turbo,
                     uint32_t *actual_hz) noexcept {
-    if (clk_id == 7) __atomic_fetch_or(&isp_history, 4u, __ATOMIC_RELEASE);
     if (display_properties::clock(clk_id))
         return display_properties::set_rate(call_property, clk_id, rate_hz, skip_turbo, actual_hz);
     property::Tag<3> request(kTagSetClockRate, clk_id, rate_hz, skip_turbo);

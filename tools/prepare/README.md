@@ -38,6 +38,10 @@ One Raspberry Pi 500+ took about **13 minutes** to reach the desktop on a fresh 
 
 This test used **Other Sign-In Options → Sign In Later in Settings → Skip** for the Apple Account and **Not Now → Confirm** for FileVault. It did not test Apple Account sign-in or disk encryption.
 
+## Faster memory
+
+macOS runs faster with a [different memory setting in the bootloader](../../docs/memory.md). You set it once per Pi.
+
 ## Sign-in and SSH
 
 To pre-create an administrator named `pectin`, sign in automatically at startup and allow SSH, run

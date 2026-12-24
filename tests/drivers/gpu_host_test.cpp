@@ -122,7 +122,7 @@ static void addresses() {
     using namespace pectin::v3d;
     using Arena = PageArena<1u << 20, 512>;
     static AddressIndex<Arena, 8192> index{};
-    static_assert(sizeof(index) == 384 * 1024);
+    static_assert(sizeof(index) == 128 * 1024);
     struct Allocation { bool used; uint32_t gpu_va, size_bytes, owner; };
     static Allocation buffers[8192]{};
     PageRange holes[512];
@@ -139,9 +139,6 @@ static void addresses() {
     assert(find(a, 73729) == buffers && find(a + 65535, 2) == buffers);
     assert(find(a + 73728, 1) == buffers && !find(a + 73728, 2));
     assert(!find(a + 73729, 1) && !find(b - 1, 1));
-    assert(index.holder(buffers, a) == buffers && index.holder(buffers, a + 73729) == buffers);
-    assert(index.holder(buffers, b) == buffers + 8191 && !index.holder(buffers, b + 65536));
-    assert(!index.holder(buffers, 0) && !index.holder(buffers, 1ULL << 32));
     assert(find(b, 65536) == buffers + 8191 && !find(b, 65537));
     assert(!find(0, 1) && !find(a, 0) && !find(a, UINT64_MAX));
     assert(!find(UINT32_MAX, 2) && !find(UINT64_MAX, 2) && !find((1ULL << 32) + a, 1));
@@ -156,11 +153,9 @@ static void addresses() {
     assert(!command_spans({a, a - 1, 0, 0, 0, 0, 0}, owns));
     assert(!command_spans({a, a, a, a, 0, 0, 0}, owns));
 
-    index.retire(first, 7);
+    index.retire(first);
     arena.give(first);
-    assert(index.retired[a >> 16] == 7 && index.retired[(a >> 16) + 1] == 7 && !index.retired[b >> 16]);
     assert(!find(a, 1) && !find(a + 65536, 1) && find(b, 1));
-    assert(!index.holder(buffers, a) && !index.holder(buffers, a + 73729));
     const auto reused = arena.take(1);
     assert(reused.first == first.first);
     buffers[42] = {true, a, 100, 2};

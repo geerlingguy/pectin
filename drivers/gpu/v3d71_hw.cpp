@@ -100,7 +100,6 @@ inline constexpr uint32_t kMmuCtlCapAbort    = (1u << 26);
 inline constexpr uint32_t kMmuPtPaBase       = 0x01204u;
 inline constexpr uint32_t kMmuIllegalAddr    = 0x01230u;
 inline constexpr uint32_t kMmuIllegalEnable  = (1u << 31);
-inline constexpr uint32_t kMmuVioId          = 0x0122cu;   /* which unit asked for the address */
 inline constexpr uint32_t kMmuVioAddr        = 0x01234u;
 inline constexpr uint32_t kMmuDebugInfo      = 0x01238u;
 
@@ -209,7 +208,6 @@ struct IrqState {
 struct State {
     bool online;
     JobFault fault;                 /* first failure of the running job (worker, hw_lock) */
-    uint64_t fault_address;         /* of its page fault */
     uint64_t faults[5];             /* failed jobs by JobFault */
     Recovery recovery;
     TileReserve tiles;
@@ -527,20 +525,8 @@ bool wait_v3d_events_raw(uint32_t core_mask, uint32_t hub_mask, uint64_t deadlin
 
 /* The first reason the running job failed: a wait that ran out is a timeout and an MMU
  * error is a page fault. The worker clears it before each job. */
-uint32_t now_ms() noexcept { return static_cast<uint32_t>(now_usec() / 1000u); }
-
-uint64_t pack(uint32_t high, uint32_t low) noexcept { return uint64_t{high} << 32 | low; }
-
-[[gnu::cold, clang::minsize]] void note_fault(JobFault fault) noexcept {
-    if (g.fault != JobFault::None) return;
-    g.fault = fault;
-    if (fault != JobFault::PageFault) return;
-    /* The register has the top 32 bits of the address. Read it, and what was running, before the reset. */
-    g.fault_address = uint64_t{g.hub.rd32(kMmuVioAddr)} << (g.va_width > 32u ? g.va_width - 32u : 0u);
-    last_fault[5] = pack(g.hub.rd32(kMmuVioId), g.hub.rd32(kMmuCtl));
-    last_fault[6] = pack(g.core0.rd32(kCleCt0Cs), g.core0.rd32(kCleCt1Cs));
-    last_fault[7] = pack(g.core0.rd32(kCleCt0Ca), g.core0.rd32(kCleCt0Ca + 4u));
-    last_fault[8] = now_ms();
+void note_fault(JobFault fault) noexcept {
+    if (g.fault == JobFault::None) g.fault = fault;
 }
 
 bool wait_v3d_events(uint32_t core_mask, uint32_t hub_mask, uint64_t deadline_abs,
@@ -860,7 +846,7 @@ bool destroy_bo_locked(uint32_t handle) noexcept {
     PageTable{g.pt}.clear(start_page, bo->num_pages_4k + 1);
     publish_page_edits();
     const PageRange reservation{start_page, start_page + bo->va_alloc_pages};
-    g.addresses->retire(reservation, now_ms());
+    g.addresses->retire(reservation);
     g.pages.give(reservation);
 
     if (bo->kind == kBoKindAlloc) {
@@ -985,8 +971,6 @@ struct BclExecState {
     uint64_t t0;
     uint64_t busy_us;
     uint64_t deadline;
-    JobFault fault;             /* why it failed while it ran ahead of its job */
-    uint64_t fault_address;
 };
 
 bool use_tile_reserve(BclExecState &job) noexcept {
@@ -1070,24 +1054,6 @@ bool wait_cl_events(unsigned threads, uint32_t core_mask, uint32_t hub_mask, uin
     }
 }
 
-/* Publish what the GPU and the CPU have at the start of a list that the binner stopped in. A page table entry that is
- * not the buffer's page, or a first word of zero (Halt), says why. */
-[[gnu::cold, clang::minsize]] void report_stall(const ClJobReq &req) noexcept {
-    kpi_IOLockLock(g.lock);
-    const auto *bo = g.addresses->holder(g.bos, req.bcl_start);
-    last_stall[0] = uint64_t{req.bcl_start} << 32 | g.core0.rd32(kCleCt0Ca);
-    last_stall[1] = uint64_t{g.hub.rd32(kHubIntSts)} << 32 | g.pt[req.bcl_start >> 12];
-    last_stall[2] = last_stall[3] = 0u;
-    if (bo && bo->mem && bo->kvaddr) {
-        const uint32_t offset = req.bcl_start - bo->gpu_va;
-        IOByteCount length = 0;
-        last_stall[2] = kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(reinterpret_cast<IOMemoryDescriptor *>(bo->mem),
-                                                                         offset, &length, 0u);
-        last_stall[3] = *reinterpret_cast<const uint64_t *>((reinterpret_cast<uintptr_t>(bo->kvaddr) + offset) & ~7ULL);
-    }
-    kpi_IOLockUnlock(g.lock);
-}
-
 bool finish_bcl_hw(const ClJobReq &req, BclExecState &st) noexcept {
     uint32_t poll_rem_us = 500000u;
     ClProgress progress{};
@@ -1128,7 +1094,6 @@ bool finish_bcl_hw(const ClJobReq &req, BclExecState &st) noexcept {
          g.core0.rd32(kPtbBpca), g.core0.rd32(kPtbBpcs),
          req.bcl_start, req.bcl_end, req.qms,
          st.overflow.regions());
-    report_stall(req);
     st.ok = false;
     st.active = false;
     return false;
@@ -1204,7 +1169,7 @@ bool submit_cl_locked(const ClJobReq &req, uint64_t *elapsed_us) noexcept {
 
 }  // namespace
 
-[[gnu::cold, clang::minsize]] bool init() noexcept {
+bool init() noexcept {
     if (g.online) return true;
 
     g.lock = kpi_IOLockAlloc();
@@ -1327,8 +1292,6 @@ bool submit_cl_locked(const ClJobReq &req, uint64_t *elapsed_us) noexcept {
 }
 
 bool is_online() noexcept { return g.online; }
-uint64_t last_fault[11];
-uint64_t last_stall[4];
 
 void query_info(DeviceInfo &out) noexcept {
     mem_zero(&out, sizeof(out));
@@ -2032,33 +1995,6 @@ void unpin_locked(const QueuedJob &j) noexcept {
     }
 }
 
-/* Publish which buffer is at the address of a page fault: one that the job does not list, the end of one that it
- * does, or none any more (zeros). */
-[[gnu::cold, clang::minsize]] void report_fault_locked(const QueuedJob &job, uint64_t address) noexcept {
-    const auto *at = g.addresses->holder(g.bos, address);
-    const auto *before = g.addresses->holder(g.bos, address - BufferIndex::stride);
-    bool listed = false, before_listed = false;
-    last_fault[0] = job.seqno;
-    last_fault[1] = address;
-    last_fault[2] = last_fault[3] = 0u;
-    if (at) {
-        for (uint32_t i = 0; i < job.bo_count; ++i) listed |= job.bo_handles[i] == at->handle;
-        last_fault[2] = at->gpu_va;
-        last_fault[3] = at->size_bytes;
-    }
-    last_fault[9] = 0u;
-    if (before) {
-        for (uint32_t i = 0; i < job.bo_count; ++i) before_listed |= job.bo_handles[i] == before->handle;
-        last_fault[9] = pack(before->gpu_va, static_cast<uint32_t>(before->size_bytes));
-    }
-    const bool inside = address < BufferIndex::extent;
-    const uint32_t freed = inside ? g.addresses->retired[address / BufferIndex::stride] : 0u;
-    last_fault[8] = freed ? static_cast<uint32_t>(last_fault[8]) - freed : ~0ULL;
-    last_fault[10] = pack(inside ? g.pt[address >> 12] : 0u, job.type | job.desktop << 8 | before_listed << 16);
-    /* A fault while two jobs overlap fails both, and only one of them may list the buffer. */
-    last_fault[4] = last_fault[4] << 1 | listed;
-}
-
 struct SyncSpan {
     void *kvaddr;
     size_t size;
@@ -2203,12 +2139,10 @@ void worker_thread(void *) noexcept {
 
         bool paired = false;
         bool ok = !job.cancelled && g.online;
-        JobFault fault = JobFault::None;
-        uint64_t fault_address = 0;
+        g.fault = JobFault::None;
         if (ok) {
             kpi_IOLockLock(g.hw_lock);
-            g.fault = cur_bcl.fault;    /* a direct job may have run in between */
-            g.fault_address = cur_bcl.fault_address;
+            g.fault = JobFault::None;   /* a direct job may have run in between */
             if (job.type == kJobTfu || job.type == kJobCsd) {
                 uint64_t dt = 0;
                 ok = job.type == kJobTfu ? submit_tfu_locked(job.tfu, &dt) : submit_csd_locked(job.csd, &dt);
@@ -2316,7 +2250,6 @@ void worker_thread(void *) noexcept {
                                 if (pref_bcl.active && !pref_bcl.done) {
                                     vlog("[pectin:gpu] BCL(pipe) timeout ct0cs=0x%08x sts=0x%08x\n",
                                          g.core0.rd32(kCleCt0Cs), g.core0.rd32(kCtlIntSts));
-                                    report_stall(pref.cl);
                                     pref_bcl.ok = false;
                                 }
                                 break;
@@ -2363,8 +2296,6 @@ void worker_thread(void *) noexcept {
                             if (pref_bcl.active || !pref_bcl.ok) {
                                 pref_bcl.active = false;
                                 pref_bcl.ok = false;
-                                pref_bcl.fault = g.fault;
-                                pref_bcl.fault_address = g.fault_address;
                                 retire_tiles(pref_bcl, reset_ok);
                             }
                         }
@@ -2419,8 +2350,6 @@ void worker_thread(void *) noexcept {
                     }
                 }
             }
-            fault = g.fault;
-            fault_address = g.fault_address;
             kpi_IOLockUnlock(g.hw_lock);
         } else {
             retire_tiles(cur_bcl, true);
@@ -2431,14 +2360,12 @@ void worker_thread(void *) noexcept {
                 cpu_cache_clean_inv(spans[i].kvaddr, spans[i].size);
             }
         }
-        if (ok) fault = JobFault::None;
-        else if (fault == JobFault::None) fault = JobFault::Other;
         kpi_IOLockLock(g.lock);
-        if (fault == JobFault::PageFault) report_fault_locked(job, fault_address);
         unpin_locked(job);
         if (paired) unpin_locked(pref);
         kpi_IOLockUnlock(g.lock);
 
+        const JobFault fault = ok ? JobFault::None : g.fault != JobFault::None ? g.fault : JobFault::Other;
         if (!ok && !job.cancelled) __atomic_add_fetch(&g.faults[unsigned(fault)], paired ? 2 : 1, __ATOMIC_RELAXED);
         kpi_IOLockLock(q.lock);
         q.storage->history.retire(job.seqno, ok, job.cancelled, fault);

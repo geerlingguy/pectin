@@ -42,7 +42,7 @@ bool Interrupts::route(unsigned vector, IOInterruptHandlerFn handler, void *argu
 
 void prepare() noexcept { uartlog::init(); }
 namespace {
-struct Connection { Interface port; bool closed; };
+struct Connection { Interface port; bool closed, localUser; };
 Connection &connection(void *client) {
     auto *end=static_cast<uint8_t *>(client)+board->clientBytes;
     return *reinterpret_cast<Connection *>(end-sizeof(Connection));
@@ -202,7 +202,7 @@ IOReturn invoke(void *client, uint32_t op, IOExternalMethodArguments *args,
         args->structureInputSize!=sizeof(RP1Request) || args->structureOutputSize!=sizeof(RP1Reply))
         return kIOReturnBadArgument;
     if (!accepts(connection(client).port,op)) return kIOReturnUnsupported;
-    if (op!=RP1Inventory && kpi_kauth_getuid()!=0) return kIOReturnNotPrivileged;
+    if (!permits(op,connection(client).localUser,kpi_kauth_getuid())) return kIOReturnNotPrivileged;
     RP1Request request;
     mem_copy(&request,args->structureInput,sizeof(request));
     if (!valid(op,request)) return kIOReturnBadArgument;
@@ -254,6 +254,7 @@ IOReturn open(void *self, task_t task, void *security, uint32_t type, OSDictiona
     mem_zero(client,b.clientBytes);
     kpi_IOUserClient_ctor(client,b.clientClass.as_meta());
     connection(client).port=port;
+    connection(client).localUser=!kpi_IOUserClient_clientHasPrivilege(security,"local"); // kIOClientPrivilegeLocalUser
     install_vptr(client,b.clientMethods);
     kpi_OSMetaClass_instanceConstructed(b.clientClass.as_meta());
     if (kpi_IOUserClient_initWithTask4(client,task,security,type,props) && kpi_IOService_attach(client,provider)) {

@@ -400,6 +400,10 @@ bool ControlLink::prepare_station(ReceiveData receive_data, ExternalAuth auth, R
         !exchange(infra, true, nullptr, value, sizeof(value), false) ||
         !station_iovar("mpc", 0) || !station_iovar("roam_off", 1)) return false;
     (void)station_iovar("allmulti", 1);
+    // Without beacons for this long, the firmware ends the association. confirms_peer() relies on it.
+    constexpr uint32_t beacon_timeout_seconds = 8;
+    if (!station_iovar("bcn_timeout", beacon_timeout_seconds))
+        klog("[pectin:wifi] firmware keeps its own beacon timeout\n");
     input_ = receive_data;
     external_auth_ = auth;
     roam_started_ = roam;
@@ -633,6 +637,24 @@ bool ControlLink::read_rate(uint32_t &mbps) noexcept {
     return true;
 }
 
+bool ControlLink::read_nrate(uint32_t &word) noexcept {
+    uint8_t raw[4]{};
+    if (station_ != Station::Connected || nrate_refused_) return false;
+    if (!iovar(kGetIovar, "nrate", raw, sizeof(raw))) {
+        nrate_refused_ = firmware_status_ != 0;
+        return false;
+    }
+    word = load_le32(raw);
+    return true;
+}
+
+bool ControlLink::read_chanspec(uint16_t &chanspec) noexcept {
+    uint8_t raw[4]{};
+    if (station_ != Station::Connected || !iovar(kGetIovar, "chanspec", raw, sizeof(raw))) return false;
+    chanspec = load_le16(raw);
+    return chanspec != 0;
+}
+
 bool ControlLink::set_country(const char country[3]) noexcept {
     if (!country || country[0] < 'A' || country[0] > 'Z' || country[1] < 'A' || country[1] > 'Z')
         return false;
@@ -673,6 +695,11 @@ void ControlLink::log_current_peer() noexcept {
 bool ControlLink::read_bssid(uint8_t *current) noexcept {
     constexpr uint32_t get_bssid = 23; // WLC_GET_BSSID
     return exchange(get_bssid, false, nullptr, current, 6, false) && unicast_bssid(current);
+}
+
+bool ControlLink::confirms_peer() noexcept {
+    uint8_t current[6]{};
+    return station_ == Station::Connected && read_bssid(current) && same_bytes(current, bssid_, sizeof(current));
 }
 
 bool ControlLink::confirm_wpa2_roam(StationBss &bss, uint8_t *request_rsn, unsigned &request_bytes) noexcept {

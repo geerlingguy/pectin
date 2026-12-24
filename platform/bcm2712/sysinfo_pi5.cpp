@@ -345,6 +345,15 @@ void publish() noexcept {
     if (verbose && gencmd_line("version", 3u, ver, sizeof(ver)))
         klog("[pectin:sysinfo] VideoCore firmware: %s\n", ver);
 
+    /* An EEPROM update replaces the settings too, so rpi-eeprom needs the current ones. */
+    char config[1024];
+    uint32_t status = 1u;
+    if (mbox::gencmd("bootloader_config", config, sizeof(config), &status) && status == 0u) {
+        uint32_t len = 0;
+        while (config[len]) ++len;
+        set_data(chosen, "bootloader-config", config, len + 1u);
+    }
+
     publish_production_status(chosen);
     kpi_OSObject_release(reinterpret_cast<const OSObject *>(chosen));
     publish_product_name(dt_plane);

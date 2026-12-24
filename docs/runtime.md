@@ -44,6 +44,10 @@ To charge a rechargeable clock battery, add `dtparam=rtc_bbat_vchg=` with the ch
 
 The green ACT LED follows `dtparam=act_led_trigger=` as on Raspberry Pi OS: `mmc0` (the default) lights it while the microSD card is in use, and `heartbeat`, `timer`, `default-on` and `none` work too. `dtparam=act_led_activelow=` is honoured. For any other trigger the LED stays in its `default-state`.
 
+### Settings in the startup EEPROM
+
+macOS shows the version of the Raspberry Pi bootloader in System Information. Its current settings are in the `bootloader-config` property of `IODeviceTree:/chosen`, where anyone can read them. Raspberry Pi OS exposes them through its device tree too. Pectin asks the firmware once during startup, because the settings only change with a restart. A program doesn’t get access to the firmware this way. The firmware’s answer ends after 1,023 characters, so don’t use one of 1,000 or more to write settings back.
+
 ## Build and verify
 
 Run these commands from the repository root.
@@ -190,7 +194,7 @@ macOS 26B131 loads no kernel extensions here, so a driver for external PCIe hard
 - **Driver slot.** The last 64 KiB of the driver data region, which pectin did not use. When an installer has set its entry point, pectin calls it once after PCIe starts and before the display does. As built, nothing runs.
 - **Trust cache entries.** 32 spare entries match no program. An installer swaps them for the hashes of its own programs. AMFI enforcement stays as it is. Writing to BOOT already requires administrator rights and already decides what the kernel trusts, so this grants nothing new.
 - **Desktop.** WindowServer’s Metal driver asks `/Library/GPUBundles/AddonDesktop.bundle` for a device first, if that bundle is installed.
-- **Display sharing.** An add-on can read the primary output’s picture and cursor, for example to show the desktop on another card. It can also draw into the hidden one of the two screen buffers and flip to it. Only one client can flip at a time, WindowServer or an add-on, and it keeps the buffers until it releases them. An add-on never waits. macOS still needs a display on one of the Pi’s HDMI ports, or it stops drawing.
+- **Display sharing.** An add-on can read the primary output’s picture and cursor, for example to show the desktop on another card. It can also draw into the hidden one of the two screen buffers and flip to it. Only one client can flip at a time, WindowServer or an add-on, and it keeps the buffers until it releases them. An add-on never waits. While an add-on reads the primary output, macOS keeps drawing it without a monitor, at 1920 × 1080 when none was plugged in at startup. An add-on can also pass on the EDID of the monitor on its card, and the desktop then takes that size. A monitor plugged in later takes over. The desktop goes away about 30 seconds after the add-on stops reading.
 
 Loading a driver from a separate file on BOOT was the alternative. It needs memory, mappings and a loader before the root volume is available. The slot costs 64 KiB of an unused region and limits an add-on to that size. A new `kernel_2712.img` has an empty slot, so install the add-on again after each update.
 

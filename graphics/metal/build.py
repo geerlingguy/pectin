@@ -225,7 +225,7 @@ def link(arch: str, webkit: Path) -> Path:
     # Compile the same surface and buffer planner as the kernel driver.
     hevc_objs = []
     sources = [] if arch != "arm64" else [PROJECT / "drivers/video/hevc_layout.c",
-              hevc / "plugin" / "hook.c", *(hevc / "src" / (n + ".c") for n in ("provider", "engine", "kept", "software", "sand", "kern_v3d")),
+              hevc / "plugin" / "hook.c", *(hevc / "src" / (n + ".c") for n in ("provider", "engine", "pace", "kept", "software", "sand", "kern_v3d")),
               *(hevc / "lib" / (n + ".c") for n in ("params", "slice", "decoder", "emit"))]
     for c in sources:
         o = WORK / f"hevc_{c.stem}.arm64.o"

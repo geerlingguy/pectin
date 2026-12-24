@@ -27,6 +27,7 @@ struct kept {
     enum kept_kind kind;
     bool broken, reset, disposable;             // lengths wrong, first after a jump, nothing in its temporal layer needs it
     unsigned temporal;
+    bool joins;                                 // TSA or STSA: its temporal layer can start here
     unsigned length;                            // bytes of the NAL length
     struct kept_sets *sets;
     uint32_t width, height, depth, full_range, left, top;   // visible part, depth 0: not known
