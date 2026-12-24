@@ -12,11 +12,19 @@ struct PhysicalRun {
 struct PageTable {
     static constexpr uint64_t unit = 4096;
     static constexpr uint64_t limit = uint64_t{1} << 36;
-    static constexpr uint32_t writable = (1u << 29) | (1u << 28);
+    static constexpr uint32_t valid = 1u << 28;
+    static constexpr uint32_t writable = (1u << 29) | valid;
     volatile uint32_t *entries;
 
     void clear(uint32_t first, uint32_t count) const noexcept {
         while (count) entries[first + --count] = 0;
+    }
+
+    // V3D fetches a little more than a shader or copy reads: the uniform
+    // stream the next word, the TFU 64 bytes. Behind a buffer that ends with
+    // its page that must find a page too. Writes there still fault.
+    void guard(uint32_t page, uint64_t address) const noexcept {
+        entries[page] = valid | static_cast<uint32_t>(address / unit);
     }
 
     template<class Next>

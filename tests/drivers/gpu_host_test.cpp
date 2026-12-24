@@ -112,6 +112,10 @@ static void page_table() {
         return {at ? 0x8000u : 0x1000u, 4096};
     }));
     assert(values[1] == 0x30000001 && values[2] == 0x30000008 && values[3] == 0);
+    table.guard(3, 0x6001000);
+    assert(values[3] == 0x10006001 && values[2] == 0x30000008 && values[4] == 77);
+    table.clear(1, 3);
+    untouched();
 }
 
 static void addresses() {
