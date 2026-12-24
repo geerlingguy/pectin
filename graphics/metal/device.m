@@ -887,6 +887,7 @@ struct RvFcVal { char name[64]; int index; unsigned dt; unsigned size; uint8_t b
     uint64_t _fcSet[2];   /* fragment function constants, for the log (WindowServer: resolved against the AIR) */
     uint32_t _fc[128];
     void *_mfrp;          /* struct mfrp_pipeline: application pipeline translated from AIR */
+    BOOL _fragmentConfig; /* application pipeline of QuartzCore's generic shader: mfrp_pipeline_desc.fs_config */
     void *_rvAir;         /* WindowServer: RvWsAir, a QuartzCore pass run from its AIR (rv_ws_air_draw) */
     int _rvAirState;      /* 0 none, 1 AIR found, 2 mfrp pipeline made, -1 failed (hand path, logged) */
     /* tile render pipeline (MTLTileRenderPipelineDescriptor): its tile function as an mfcs kernel
@@ -8676,6 +8677,7 @@ static int gPectinPresentSeq = 0;
     PectinV3DDevice *_device;
     struct mfrp_pass *_pass;
     struct mfrp_draw_state _st;
+    BOOL _fragmentConfig;
     uint8_t *_bytes[2][MFCS_MAX_BUFFERS];
     NSUInteger _bytesCap[2][MFCS_MAX_BUFFERS];
     id *_keep;
@@ -9105,6 +9107,7 @@ PECTIN_APP_FALLBACK("render command encoder")
     }
     [self rvKeep:pso];
     _st.pipeline = (struct mfrp_pipeline *)((PectinV3DRenderPipelineState *)pso)->_mfrp;
+    _fragmentConfig = ((PectinV3DRenderPipelineState *)pso)->_fragmentConfig;
 }
 - (void)setDepthStencilState:(id)dss {
     _st.depth_compare = 7; _st.depth_write = 0; _st.stencil_enabled = 0;
@@ -9417,6 +9420,17 @@ enum { RV_STAGE_FRAGMENT = 2, RV_STAGE_TILE = 4 };
     if (!_st.pipeline) { [self rvFail:"draw without an application render pipeline"]; return; }
     if (_fillMode != 0) { [self rvFail:"MTLTriangleFillModeLines is not supported"]; return; }
     if (_visMode != 0) { [self rvFail:"visibility result (occlusion query) counting is not supported"]; return; }
+    _st.fs_config_size = 0;
+    if (_fragmentConfig) {
+        const struct mfcs_buffer *mb = &_st.fs.buffers[0];
+        const PectinV3DBuffer *b = _bufs[1][0];
+        const uint8_t *config = mb->bytes ? mb->bytes : b && b->_contents ? (const uint8_t *)b->_contents + mb->offset : NULL;
+        const uint32_t length = mb->bytes ? mb->bytes_len : mb->size;
+        if (config) {
+            _st.fs_config_size = (uint8_t)(length < FRAGMENT_CONFIG_SIZE ? length : FRAGMENT_CONFIG_SIZE);
+            memcpy(_st.fs_config, config, _st.fs_config_size);
+        }
+    }
     char err[360];
     struct mfrp_draw_state args;
     if (!mfrp_draw(_pass, [self rvArgumentResources:&args], dr, err, sizeof(err))) { [self rvFail:err]; return; }
@@ -12906,6 +12920,10 @@ static id rv_new_air_render_pipeline(PectinV3DDevice *dev, id desc, NSError **er
     d.fs_bitcode = fbc ? [fbc bytes] : NULL;
     d.fs_size = fbc ? [fbc length] : 0;
     rv_rp_desc_state(&d, desc);
+    /* Core Animation in an application draws with the same generic shader as WindowServer. Compiled as a whole it takes
+     * longer than Safari waits for its GPU process. */
+    int texture, blend;
+    d.fs_config = pectin_has_prefix(d.vs_name, "Vfx") && rv_qc_frag_grammar(d.fs_name, &texture, &blend) == 2;
     const int linked_ok =
         rv_rp_linked(desc, @selector(vertexLinkedFunctions), "vertex", vs_linked, &d.vs_linked_count, why, sizeof(why)) &&
         rv_rp_linked(desc, @selector(fragmentLinkedFunctions), "fragment", fs_linked, &d.fs_linked_count, why, sizeof(why));
@@ -12951,6 +12969,7 @@ static id rv_new_air_render_pipeline(PectinV3DDevice *dev, id desc, NSError **er
             PectinV3DRenderPipelineState *pso = [[PectinV3DRenderPipelineState alloc] init];
             pso->_device = dev;
             pso->_mfrp = mp;
+            pso->_fragmentConfig = d.fs_config != 0;
             if (vn) pso->_vertName = [vn retain];
             if (fn) pso->_fragName = [fn retain];
             NSString *lbl = rv_msg_o(desc, @selector(label));
