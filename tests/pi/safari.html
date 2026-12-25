@@ -1,0 +1,40 @@
+<!doctype html><!-- SPDX-License-Identifier: GPL-3.0-or-later. Icons, clips and WebGL as pages use them; page-expected.png shows how it looks --><meta charset=utf-8><title>Safari GPU test</title>
+<style>body{font:14px system-ui;margin:8px;background:#fff;color:#0f0f0f}.r{display:flex;gap:10px;margin:6px 0;align-items:center}.c{width:104px;font-size:11px;text-align:center}.c>div{height:56px;display:flex;align-items:center;justify-content:center}
+svg{fill:currentcolor}.pic{width:48px;height:48px;background:linear-gradient(45deg,red,blue)}pre{font:12px ui-monospace;margin:4px 0}</style>
+<div class=r id=a></div><div class=r id=b></div><div class=r id=g></div><div class=r id=d></div><pre id=log></pre>
+<script>
+const M='<path d="M20 5H4a1 1 0 000 2h16a1 1 0 100-2Zm0 6H4a1 1 0 000 2h16a1 1 0 000-2Zm0 6H4a1 1 0 000 2h16a1 1 0 000-2Z"/>'
+const L='<path clip-rule="evenodd" fill-rule="evenodd" d="M11 2a9 9 0 105.641 16.01.966.966 0 00.152.197l3.5 3.5a1 1 0 101.414-1.414l-3.5-3.5a1 1 0 00-.197-.153A8.96 8.96 0 0020 11a9 9 0 00-9-9Zm0 2a7 7 0 110 14 7 7 0 010-14Z"/>'
+const D='<path d="M12 4a2 2 0 100 4 2 2 0 000-4Zm0 6a2 2 0 100 4 2 2 0 000-4Zm0 6a2 2 0 100 4 2 2 0 000-4Z"/>'
+const svg=(p,a='',s=24)=>`<svg xmlns="http://www.w3.org/2000/svg" width="${s}" height="${s}" viewBox="0 0 24 24" ${a}>${p}</svg>`
+const add=(r,n,h)=>{const e=document.createElement('div');e.className='c';e.innerHTML=`<div>${h}</div>${n}`;document.getElementById(r).append(e);return e.firstChild}
+const png=(()=>{const c=document.createElement('canvas');c.width=c.height=64;const x=c.getContext('2d');for(let i=0;i<64;i++){x.fillStyle=`hsl(${i*37},80%,50%)`;x.fillRect(i%8*8,(i>>3)*8,8,8)}return c.toDataURL()})()
+add('a','1 menu svg',svg(M));add('a','2 search svg',svg(L));add('a','3 dots svg',svg(D));add('a','4 menu 48px',svg(M,'',48))
+add('a','5 focusable, no events',svg(M,'focusable=false aria-hidden=true style="pointer-events:none;display:inherit;width:24px;height:24px"'))
+add('a','6 own layer',`<span style="will-change:transform">${svg(M)}</span>`);add('a','7 div layer 24px',`<div style="width:24px;height:24px;will-change:transform">${svg(L)}</div>`)
+add('a','8 opacity .6',`<span style="opacity:.6">${svg(M)}</span>`);add('a','9 fixed',`<div style="position:relative;transform:translateZ(0);width:40px;height:40px;border-radius:50%;background:#eee;overflow:hidden;padding:8px;box-sizing:border-box">${svg(D)}</div>`)
+add('b','10 img',`<img width=48 height=48 src="${png}">`);add('b','11 img round',`<img width=48 height=48 style="border-radius:50%" src="${png}">`)
+add('b','12 round parent',`<div style="border-radius:50%;overflow:hidden;width:48px;height:48px"><img width=48 height=48 src="${png}"></div>`)
+add('b','13 round layer',`<div style="border-radius:50%;overflow:hidden;width:48px;height:48px;will-change:transform"><img width=48 height=48 src="${png}"></div>`)
+add('b','14 clip-path',`<div class=pic style="clip-path:circle(50%)"></div>`);add('b','15 mask svg',`<div class=pic style="-webkit-mask:url('data:image/svg+xml,${encodeURIComponent(svg(M,'',48))}')"></div>`)
+add('b','16 svg as img',`<img width=48 height=48 src="data:image/svg+xml,${encodeURIComponent(svg(L,'',48))}">`);add('b','17 blur',`<div class=pic style="filter:blur(3px)"></div>`)
+add('b','18 backdrop',`<div class=pic style="position:relative"><div style="position:absolute;inset:12px;backdrop-filter:blur(4px);background:#fff8"></div></div>`)
+// 28-31 change eight times in place, one second apart: each must end at 8 with its icon
+{const cells=[['28 text and icon',''],['29 own layer','will-change:transform'],['30 opacity layer','will-change:opacity;opacity:.9'],['31 round picture','']].map(([n,s])=>{const e=add('d',n,`<div style="width:90px;height:40px;display:flex;align-items:center;${s}"></div>`).firstChild;return e})
+ const step=i=>{cells.forEach((e,k)=>{e.innerHTML=i%2?`<b>${i}</b>`:`<b>${i}</b>`+(k==3?`<img width=36 height=36 style="border-radius:50%" src="${png}">`:svg([M,L,D][k]))});if(i<8)setTimeout(step,1000,i+1)};step(1)}
+const lines=[],say=s=>{lines.push(s);document.getElementById('log').textContent=lines.join('\n')}
+say('dpr '+devicePixelRatio+'  '+navigator.userAgent)
+function two(){const c=add('g','19 canvas 2D','<canvas width=96 height=96 style="width:48px;height:48px"></canvas>').firstChild,x=c.getContext('2d');x.fillStyle='#080';x.beginPath();x.arc(48,48,40,0,7);x.fill()
+ const p=x.getImageData(48,48,1,1).data;say('19 canvas 2D centre '+[...p]+'  expected 0,136,0,255')}
+function gl(n,name,o,then){const c=add('g',n+' '+name,'<canvas width=96 height=96 style="width:48px;height:48px"></canvas>').firstChild,g=c.getContext(o.v2?'webgl2':'webgl',o);if(!g){say(n+' no context');return}
+ if(n==20){const i=g.getExtension('WEBGL_debug_renderer_info');say('GPU '+(i?g.getParameter(i.UNMASKED_RENDERER_WEBGL):g.getParameter(g.RENDERER)))}
+ g.clearColor(0,0,1,1);g.clear(g.COLOR_BUFFER_BIT|g.DEPTH_BUFFER_BIT);if(then)then(g)
+ const p=new Uint8Array(4);g.readPixels(48,40,1,1,g.RGBA,g.UNSIGNED_BYTE,p);say(`${n} ${name}: centre ${[...p]}  expected ${then?'255,128,0,255':'0,0,255,255'}  error ${g.getError()}  lost ${g.isContextLost()}`)}
+function tri(g){const s=(t,x)=>{const h=g.createShader(t);g.shaderSource(h,x);g.compileShader(h);if(!g.getShaderParameter(h,g.COMPILE_STATUS))say('shader: '+g.getShaderInfoLog(h));return h}
+ const p=g.createProgram();g.attachShader(p,s(g.VERTEX_SHADER,'attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}'));g.attachShader(p,s(g.FRAGMENT_SHADER,'precision mediump float;void main(){gl_FragColor=vec4(1.,.5,0.,1.);}'))
+ g.linkProgram(p);if(!g.getProgramParameter(p,g.LINK_STATUS))say('link: '+g.getProgramInfoLog(p));g.useProgram(p)
+ g.bindBuffer(g.ARRAY_BUFFER,g.createBuffer());g.bufferData(g.ARRAY_BUFFER,new Float32Array([-.9,-.9,.9,-.9,0,.9]),g.STATIC_DRAW);const l=g.getAttribLocation(p,'p');g.enableVertexAttribArray(l);g.vertexAttribPointer(l,2,g.FLOAT,false,0,0);g.drawArrays(g.TRIANGLES,0,3)}
+const run=f=>{try{f()}catch(e){say('exception '+e)}}
+run(two);run(()=>gl(20,'WebGL clear',{}));run(()=>gl(21,'triangle',{},tri));run(()=>gl(22,'no antialias',{antialias:false},tri));run(()=>gl(23,'no depth',{antialias:false,depth:false},tri));run(()=>gl(24,'keep buffer',{antialias:false,preserveDrawingBuffer:true},tri));run(()=>gl(25,'opaque',{antialias:false,alpha:false},tri));run(()=>gl(26,'WebGL 2',{v2:1},tri))
+run(()=>{const e=add('g','27 animated','<canvas width=96 height=96 style="width:48px;height:48px"></canvas>').firstChild,g=e.getContext('webgl');let n=0;const f=()=>{g.clearColor(0,(n++%60)/60,.5,1);g.clear(16384);requestAnimationFrame(f)};f()})
+</script>
