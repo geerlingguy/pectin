@@ -1,7 +1,7 @@
 <!doctype html><!-- SPDX-License-Identifier: GPL-3.0-or-later. Icons, clips and WebGL as pages use them; page-expected.png shows how it looks --><meta charset=utf-8><title>Safari GPU test</title>
 <style>body{font:14px system-ui;margin:8px;background:#fff;color:#0f0f0f}.r{display:flex;gap:10px;margin:6px 0;align-items:center}.c{width:104px;font-size:11px;text-align:center}.c>div{height:56px;display:flex;align-items:center;justify-content:center}
 svg{fill:currentcolor}.pic{width:48px;height:48px;background:linear-gradient(45deg,red,blue)}pre{font:12px ui-monospace;margin:4px 0}</style>
-<div class=r id=a></div><div class=r id=b></div><div class=r id=g></div><pre id=log></pre>
+<div class=r id=a></div><div class=r id=b></div><div class=r id=g></div><div class=r id=d></div><pre id=log></pre>
 <script>
 const M='<path d="M20 5H4a1 1 0 000 2h16a1 1 0 100-2Zm0 6H4a1 1 0 000 2h16a1 1 0 000-2Zm0 6H4a1 1 0 000 2h16a1 1 0 000-2Z"/>'
 const L='<path clip-rule="evenodd" fill-rule="evenodd" d="M11 2a9 9 0 105.641 16.01.966.966 0 00.152.197l3.5 3.5a1 1 0 101.414-1.414l-3.5-3.5a1 1 0 00-.197-.153A8.96 8.96 0 0020 11a9 9 0 00-9-9Zm0 2a7 7 0 110 14 7 7 0 010-14Z"/>'
@@ -19,6 +19,9 @@ add('b','13 round layer',`<div style="border-radius:50%;overflow:hidden;width:48
 add('b','14 clip-path',`<div class=pic style="clip-path:circle(50%)"></div>`);add('b','15 mask svg',`<div class=pic style="-webkit-mask:url('data:image/svg+xml,${encodeURIComponent(svg(M,'',48))}')"></div>`)
 add('b','16 svg as img',`<img width=48 height=48 src="data:image/svg+xml,${encodeURIComponent(svg(L,'',48))}">`);add('b','17 blur',`<div class=pic style="filter:blur(3px)"></div>`)
 add('b','18 backdrop',`<div class=pic style="position:relative"><div style="position:absolute;inset:12px;backdrop-filter:blur(4px);background:#fff8"></div></div>`)
+// 28-31 change eight times in place, one second apart: each must end at 8 with its icon
+{const cells=[['28 text and icon',''],['29 own layer','will-change:transform'],['30 opacity layer','will-change:opacity;opacity:.9'],['31 round picture','']].map(([n,s])=>{const e=add('d',n,`<div style="width:90px;height:40px;display:flex;align-items:center;${s}"></div>`).firstChild;return e})
+ const step=i=>{cells.forEach((e,k)=>{e.innerHTML=i%2?`<b>${i}</b>`:`<b>${i}</b>`+(k==3?`<img width=36 height=36 style="border-radius:50%" src="${png}">`:svg([M,L,D][k]))});if(i<8)setTimeout(step,1000,i+1)};step(1)}
 const lines=[],say=s=>{lines.push(s);document.getElementById('log').textContent=lines.join('\n')}
 say('dpr '+devicePixelRatio+'  '+navigator.userAgent)
 function two(){const c=add('g','19 canvas 2D','<canvas width=96 height=96 style="width:48px;height:48px"></canvas>').firstChild,x=c.getContext('2d');x.fillStyle='#080';x.beginPath();x.arc(48,48,40,0,7);x.fill()
