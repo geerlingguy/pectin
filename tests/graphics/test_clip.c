@@ -69,6 +69,29 @@ int main(void)
    }
    mfrp_pipeline_destroy(p);
    puts("PASS a fragment function past the 64th of its stage, and a bool truncated to a bool");
+   d.fs_name = "samples_fragment";
+   d.vs_name = "packed_vertex";
+   d.layout[0].stride = 4;
+   d.attr[0].format = d.attr[1].format = 1;
+   d.attr[1].offset = 2;
+   uint32_t size[2] = {0};
+   for (int i = 0; i < 2; ++i) {
+      d.sample_count = i ? 4 : 1;
+      p = mfrp_pipeline_create(&d, err, sizeof(err));
+      v = p ? rp_get_variant(p, &key, err, sizeof(err)) : NULL;
+      if (!v || v->rp.msaa != (i == 1)) {
+         fprintf(stderr, "sample count %u failed: %s\n", d.sample_count, err);
+         return 1;
+      }
+      size[i] = v->rp.fs.qpu_count;
+      mfrp_pipeline_destroy(p);
+   }
+   d.sample_count = 1;
+   if (size[1] >= size[0]) {
+      fprintf(stderr, "get_num_samples is not a constant: %u and %u instructions\n", size[0], size[1]);
+      return 1;
+   }
+   puts("PASS get_num_samples is the sample count of the pass");
    d.fs_bitcode = NULL;
    d.fs_size = 0;
    d.fs_name = NULL;

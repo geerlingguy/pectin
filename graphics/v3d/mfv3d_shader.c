@@ -1344,6 +1344,16 @@ lower_single_sample_mask(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
+static bool
+lower_sample_count(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   if (in->intrinsic != nir_intrinsic_load_rasterization_samples_amd)
+      return false;
+   b->cursor = nir_before_instr(&in->instr);
+   nir_def_replace(&in->def, nir_imm_int(b, *(const bool *)data ? V3D_MAX_SAMPLES : 1));
+   return true;
+}
+
 /* alphaToOneEnabled: colour output 0's alpha is written as 1, at any sample count, the other
  * outputs' alpha as the shader computes it (measured on Apple GPUs). The V3D compiler's
  * sample_alpha_to_one would set every target's. */
@@ -1382,8 +1392,10 @@ fs_stage(struct mf_device *dev, nir_shader *fs,
    out->rt_uint = rt_mode != 0;
 
    /* Fragment shader first: the VS key needs the FS input slots. */
+   bool msaa = ms && ms->msaa;
+   NIR_PASS(_, fs, nir_shader_intrinsics_pass, lower_sample_count, nir_metadata_control_flow, &msaa);
    prepare_nir(fs);
-   if (!(ms && ms->msaa) && (fs->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)))
+   if (!msaa && (fs->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)))
       NIR_PASS(_, fs, nir_shader_intrinsics_pass, lower_single_sample_mask, nir_metadata_control_flow, NULL);
    /* alpha to one with output 0 the only colour output: the compiler's (at the TLB write, after
     * alpha to coverage read the shader's alpha); with more outputs: output 0's alone (mfrp

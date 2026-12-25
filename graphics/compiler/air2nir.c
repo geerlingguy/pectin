@@ -3880,6 +3880,11 @@ emit_call(struct ctx *c, LLVMValueRef inst)
          return;
       }
    }
+   /* the pass's sample count: mfv3d writes it in when it compiles for a pass */
+   if (!strcmp(name, "air.get_num_samples.i32") && b->shader->info.stage == MESA_SHADER_FRAGMENT) {
+      set_def(c, inst, nir_load_rasterization_samples_amd(b));
+      return;
+   }
    if (starts(name, "air.get_num_mip_levels_")) {
       int dim = parse_tex_dim_suffix(name + 23);
       if (dim >= 0) {
