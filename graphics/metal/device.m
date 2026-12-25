@@ -12285,7 +12285,8 @@ PECTIN_RESOLVE_FALLBACK
              gDev.ver / 10, gDev.ver % 10, gDev.iprev);
     return [NSString stringWithUTF8String:name];
 }
-- (BOOL)isDepth24Stencil8PixelFormatSupported { return YES; }
+/* NO as on every Apple GPU: V3D loads and stores no packed 24-bit depth here */
+- (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
 - (NSUInteger)readWriteTextureSupport { return 1; }
 - (NSUInteger)argumentBuffersSupport { return 0; /* Tier 1 */ }
 /* V3D backs threadgroup memory with a GPU buffer. The limit covers all bindings combined. */
