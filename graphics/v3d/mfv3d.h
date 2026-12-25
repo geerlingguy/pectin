@@ -530,6 +530,7 @@ struct mf_job {
     * positions (Metal's: (0.375, 0.125), (0.875, 0.375), (0.125, 0.625), (0.625, 0.875)), keeps
     * every sample of every target and of depth/stencil; loads and stores move all samples
     * (struct mf_rt_target), a depth/stencil surface is 2x as wide and tall as the pass */
+   bool counting;                 /* the last draw had an occlusion counter */
    bool msaa;
    /* layered pass: 'layers' layers rendered from per-layer tile lists (the binner sorts
     * primitives by their geometry shader's layer); each target's layer k at k * layer_stride,
@@ -699,6 +700,9 @@ struct mf_draw {
    /* buffers the shaders reach by address (argument buffers): in the job's BO list only */
    struct mf_bo *const *used;
    uint32_t used_count;
+   /* occlusion query: the GPU adds the samples that pass to this 32-bit counter (NULL: not counted) */
+   struct mf_bo *counter_bo;
+   uint32_t counter_offset;
 };
 
 /* General pipeline for mf_job_begin_targets passes: 'nrt' colour targets of

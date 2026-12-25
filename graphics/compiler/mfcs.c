@@ -7058,6 +7058,10 @@ struct mfrp_pass {
    uint8_t zs_clear_stencil;
    struct mf_zs_target zs[2];   /* depth and stencil, independently loaded and stored */
    struct mf_bo *zs_scratch[2];
+   uint8_t *vis_results;
+   size_t vis_size;
+   struct mf_bo *vis_bo;           /* the GPU's counters, for the offsets in vis_at */
+   uint32_t *vis_at, nvis;
    uint32_t njobs, draws_done;
    uint32_t barriers;              /* jobs ended by mfrp_pass_barrier */
    void (*prepare_split)(void *);
@@ -7855,10 +7859,22 @@ rp_release_shadows_locked(struct mfrp_pass *ps)
    ps->nshadow = ps->nshadow_copied = 0;
 }
 
+/* The hardware takes 16 counters in a row, each row at a multiple of 1024 bytes (Mesa v3dv_query.c). */
+#define RP_MAX_COUNTERS 1024u
+
+static uint32_t
+rp_counter_offset(uint32_t i)
+{
+   return i / 16 * 1024 + i % 16 * 4;
+}
+
 static void
 rp_pass_free_locked(struct mfrp_pass *ps)
 {
    mf_job_destroy(&ps->job);
+   if (ps->vis_bo)
+      mf_bo_destroy(&g_dev, ps->vis_bo);
+   free(ps->vis_at);
    for (unsigned i = 0; i < 2; ++i)
       if (ps->zs_scratch[i])
          rp_bo_give_locked(ps->zs_scratch[i]);
@@ -9036,6 +9052,68 @@ rp_record_clip(const struct mfrp_pass *ps, struct rp_qc_bounds *q, const struct 
       q->clip = (struct mf_rect){d->sc_x0, d->sc_y0, d->sc_x1, d->sc_y1};
 }
 
+void
+mfrp_pass_set_visibility(struct mfrp_pass *ps, void *results, size_t size)
+{
+   ps->vis_results = results;
+   ps->vis_size = size;
+}
+
+/* The counter for a result's offset, or ~0u with a reason. */
+static uint32_t
+rp_counter_locked(struct mfrp_pass *ps, uint32_t offset, char *err, size_t err_size)
+{
+   for (uint32_t i = ps->nvis; i-- > 0;)
+      if (ps->vis_at[i] == offset)
+         return i;
+   if (!ps->vis_results || offset % 8 || offset > ps->vis_size || ps->vis_size - offset < 8) {
+      snprintf(err, err_size, "visibility result at offset %u: no 8 bytes for it in the pass's result buffer", offset);
+      return ~0u;
+   }
+   if (ps->nvis == RP_MAX_COUNTERS) {
+      snprintf(err, err_size, "more than %u visibility results in one render pass", RP_MAX_COUNTERS);
+      return ~0u;
+   }
+   if (!ps->vis_bo) {
+      const uint32_t size = rp_counter_offset(RP_MAX_COUNTERS);
+      ps->vis_at = malloc(RP_MAX_COUNTERS * sizeof(*ps->vis_at));
+      ps->vis_bo = ps->vis_at ? mf_bo_create(&g_dev, size, "mfrp_counters") : NULL;
+      if (!ps->vis_bo || !ps->vis_bo->map) {
+         snprintf(err, err_size, "out of GPU memory for visibility results");
+         return ~0u;
+      }
+      memset(ps->vis_bo->map, 0, size);
+   }
+   ps->vis_at[ps->nvis] = offset;
+   return ps->nvis++;
+}
+
+int
+mfrp_pass_count_at(struct mfrp_pass *ps, uint32_t offset, char *err, size_t err_size)
+{
+   pthread_mutex_lock(&g_lock);
+   const bool ok = rp_counter_locked(ps, offset, err, err_size) != ~0u;
+   pthread_mutex_unlock(&g_lock);
+   return ok;
+}
+
+/* The last job has run: hand its counts over. */
+static bool
+rp_write_visibility_locked(struct mfrp_pass *ps)
+{
+   if (!ps->nvis)
+      return true;
+   if (g_dev.ops->bo_sync && !g_dev.ops->bo_sync(g_dev.backend, ps->vis_bo))
+      return false;
+   for (uint32_t i = 0; i < ps->nvis; i++) {
+      uint32_t count;
+      memcpy(&count, (const uint8_t *)ps->vis_bo->map + rp_counter_offset(i), sizeof(count));
+      const uint64_t result = count;
+      memcpy(ps->vis_results + ps->vis_at[i], &result, sizeof(result));
+   }
+   return true;
+}
+
 int
 mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct mfrp_draw *dr, char *err,
           size_t err_size)
@@ -9272,6 +9350,13 @@ mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct m
          }
          d.stencil_two_sided = memcmp(df[0], df[1], sizeof(*df[0])) != 0;
       }
+   }
+   if (st->visibility) {
+      const uint32_t c = rp_counter_locked(ps, st->visibility - 1, err, err_size);
+      if (c == ~0u)
+         goto out_free;
+      d.counter_bo = ps->vis_bo;
+      d.counter_offset = rp_counter_offset(c);
    }
    d.prim_type = prim;
    d.first_vertex = dr->vertex_start;
@@ -9638,6 +9723,9 @@ mfrp_pass_end_mip(struct mfrp_pass *ps, const struct mfcs_texture *root, uint64_
          ok = 0;
       } else if (!shared && !rp_submit_render(ps, &sub)) {
          snprintf(err, err_size, "render job submit failed (kr 0x%x)", rp_last_kr());
+         ok = 0;
+      } else if (!rp_write_visibility_locked(ps)) {
+         snprintf(err, err_size, "visibility results could not be read back");
          ok = 0;
       } else {
          rp_zs_invalidate(ps);

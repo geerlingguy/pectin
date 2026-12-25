@@ -922,6 +922,7 @@ mf_job_draw_new_bos(const struct mf_job *job, const struct mf_draw *draw)
    note_bo(&nb, draw->index_bo);
    for (uint32_t i = 0; i < draw->used_count; i++)
       note_bo(&nb, draw->used[i]);
+   note_bo(&nb, draw->counter_bo);
    return nb.fresh;
 }
 
@@ -1591,6 +1592,15 @@ mf_job_draw(struct mf_job *job, const struct mf_draw *draw)
          b.alpha_blend_dst_factor = V3D_BLEND_FACTOR_INV_SRC_ALPHA;
       }
    }
+   }
+   if (draw->counter_bo || job->counting) {
+      if (draw->counter_bo)
+         mf_job_add_bo(job, draw->counter_bo);
+      mf_cl_emit(bcl, OCCLUSION_QUERY_COUNTER, counter) {
+         if (draw->counter_bo)
+            counter.address = mf_addr(draw->counter_bo, draw->counter_offset);
+      }
+      job->counting = draw->counter_bo != NULL;
    }
    /* Sample coverage mask: the hardware does not reset it to "all samples",
     * so without this packet every fragment is masked out (v3dvx_cmd_buffer.c

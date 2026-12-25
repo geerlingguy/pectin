@@ -46,6 +46,18 @@ define <4 x float> @facing_fragment(i8 zeroext %front) {
   ret <4 x float> %c
 }
 
+; Only a single-sampled pass keeps the facing test.
+declare i32 @air.get_num_samples.i32()
+define <4 x float> @samples_fragment(i8 zeroext %front) {
+  %n = call i32 @air.get_num_samples.i32()
+  %four = icmp eq i32 %n, 4
+  %b = trunc i8 %front to i1
+  %f = select i1 %b, float 1.0, float 0.5
+  %g = select i1 %four, float 0.25, float %f
+  %c = insertelement <4 x float> zeroinitializer, float %g, i32 0
+  ret <4 x float> %c
+}
+
 define <{ <4 x half>, float }> @depth_fragment() {
   ret <{ <4 x half>, float }> <{ <4 x half> zeroinitializer, float 0.25 }>
 }
@@ -59,7 +71,7 @@ define <{ <4 x half>, float }> @depth_fragment() {
 !5 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4"}
 !6 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"ushort2"}
 ; Libraries can list hundreds of functions of one stage. Look past the 64th.
-!air.fragment = !{!7, !15, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !19}
+!air.fragment = !{!7, !15, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !19, !22}
 !7 = !{ptr @clip_fragment, !8, !10}
 !8 = !{!9}
 !9 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
@@ -75,3 +87,4 @@ define <{ <4 x half>, float }> @depth_fragment() {
 !19 = !{ptr @facing_fragment, !8, !20}
 !20 = !{!21}
 !21 = !{i32 0, !"air.front_facing", !"air.arg_type_name", !"bool"}
+!22 = !{ptr @samples_fragment, !8, !20}
