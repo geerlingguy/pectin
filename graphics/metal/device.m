@@ -8692,7 +8692,8 @@ static int gPectinPresentSeq = 0;
     id *_keep;
     NSUInteger _nkeep, _capKeep;
     uint32_t _rtW, _rtH;
-    NSUInteger _fillMode, _visMode;
+    NSUInteger _fillMode;
+    PectinV3DBuffer *_visBuf;   /* visibilityResultBuffer (kept by rvKeep:) */
     uint32_t _draws;
     BOOL _failed, _ended;
     NSString *_label;
@@ -9017,8 +9018,10 @@ PECTIN_APP_FALLBACK("render command encoder")
         if (!w || ma->width < w) w = ma->width;
         if (!h || ma->height < h) h = ma->height;
     }
-    if (rv_msg_o(desc, @selector(visibilityResultBuffer)) && !bad) {
-        /* only an error when a draw turns occlusion counting on (setVisibilityResultMode) */
+    id vis = bad ? nil : rv_msg_o(desc, @selector(visibilityResultBuffer));
+    if (vis && pectin_is_cls(vis, "PectinV3DBuffer")) {
+        _visBuf = (PectinV3DBuffer *)vis;
+        [self rvKeep:vis];
     }
     /* what the pass descriptor asks for that V3D cannot do - a rasterization rate map (variable
      * rasterization rate), custom sample positions (areProgrammableSamplePositionsSupported NO: V3D's
@@ -9056,6 +9059,7 @@ PECTIN_APP_FALLBACK("render command encoder")
     } else {
         _pass = mfrp_pass_begin(&pd, err, sizeof(err));
         if (_pass) mfrp_pass_set_prepare_split(_pass, rv_mirror_prepare_render, &_mir);
+        if (_pass && _visBuf) mfrp_pass_set_visibility(_pass, rv_buf_cpu(_visBuf), _visBuf->_length);
         if (!_pass) {
             char m[400];
             snprintf(m, sizeof(m), "render pass: %s", err);
@@ -9077,7 +9081,6 @@ PECTIN_APP_FALLBACK("render command encoder")
     }
     _st.viewport[2] = _rtW; _st.viewport[3] = _rtH; _st.viewport[5] = 1.0;
     _fillMode = 0;
-    _visMode = 0;
     _tilePso = nil;   /* (kept by rvKeep:) */
     if (_tileCE) { [_tileCE release]; _tileCE = nil; }
 }
@@ -9157,7 +9160,14 @@ PECTIN_APP_FALLBACK("render command encoder")
 - (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b {
     _st.stencil_ref_front = f; _st.stencil_ref_back = b;
 }
-- (void)setVisibilityResultMode:(NSUInteger)mode offset:(NSUInteger)off { (void)off; _visMode = mode; }
+/* V3D counts samples: a count is also a valid boolean result */
+- (void)setVisibilityResultMode:(NSUInteger)mode offset:(NSUInteger)off {
+    _st.visibility = 0;
+    if (_failed || _ended || !_pass || !mode) return;
+    char err[360] = "setVisibilityResultMode: the offset is too large";
+    if (off >= UINT32_MAX || !mfrp_pass_count_at(_pass, (uint32_t)off, err, sizeof(err))) { [self rvFail:err]; return; }
+    _st.visibility = (uint32_t)off + 1u;
+}
 /* ---- resources ---- */
 static struct mfrp_stage_bindings *rv_stage(PectinV3DAppRenderEncoder *e, int s) {
     return s ? &e->_st.fs : &e->_st.vs;
@@ -9428,7 +9438,6 @@ enum { RV_STAGE_FRAGMENT = 2, RV_STAGE_TILE = 4 };
     if (!_pass) { [self rvFail:"draw in a render pass that could not be set up"]; return; }
     if (!_st.pipeline) { [self rvFail:"draw without an application render pipeline"]; return; }
     if (_fillMode != 0) { [self rvFail:"MTLTriangleFillModeLines is not supported"]; return; }
-    if (_visMode != 0) { [self rvFail:"visibility result (occlusion query) counting is not supported"]; return; }
     _st.fs_config_size = 0;
     if (_fragmentConfig) {
         const struct mfcs_buffer *mb = &_st.fs.buffers[0];
@@ -9621,13 +9630,15 @@ RV_TILE_SETTERS
     if (_failed) { mfrp_pass_abort(p); return NO; }
     char err[360];
     uint64_t us = 0;
+    /* the results are written when the pass ends: earlier work that uses the buffer has to be done */
+    if (_visBuf) (void)rv_buf_cpu(_visBuf);
     rv_mirror_prepare_render(&_mir);
     _mir.uploaded = 0;
     const double t0 = rv_host_seconds();
     // Mirrors require CPU writeback now. A private target can keep the
     // tile lists, constants and texture copies alive until its last use.
     PectinV3DTexture *root = rv_tex_root(_colorTexs[0]);
-    if (!_mir.n && _cb && root && !root->_parentBuf && !root->_iosurface &&
+    if (!_mir.n && !_visBuf && _cb && root && !root->_parentBuf && !root->_iosurface &&
         !_resolveTexs[0] && _pd.color[0].store)
         mfrp_enqueue(p, &_cb->_renderTicket);
     uint64_t stored;
@@ -12285,7 +12296,8 @@ PECTIN_RESOLVE_FALLBACK
              gDev.ver / 10, gDev.ver % 10, gDev.iprev);
     return [NSString stringWithUTF8String:name];
 }
-- (BOOL)isDepth24Stencil8PixelFormatSupported { return YES; }
+/* NO as on every Apple GPU: V3D loads and stores no packed 24-bit depth here */
+- (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
 - (NSUInteger)readWriteTextureSupport { return 1; }
 - (NSUInteger)argumentBuffersSupport { return 0; /* Tier 1 */ }
 /* V3D backs threadgroup memory with a GPU buffer. The limit covers all bindings combined. */
