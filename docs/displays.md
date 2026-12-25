@@ -4,7 +4,7 @@
 
 Some TVs cut off the edges of an HDMI picture. If macOS expects this from your TV, **System Settings → Displays** shows an **Underscan** slider that shrinks the desktop until the menu bar and the Dock are visible. macOS remembers the setting for each display. The HDMI signal stays the same and the display hardware does the scaling.
 
-pectin uses the rule of macOS 27.2.1 to decide when the slider appears, based on what the display reports in its EDID.
+pectin uses the same rule as macOS to decide when the slider appears, based on what the display reports in its EDID.
 
 | Display | Slider |
 | --- | --- |

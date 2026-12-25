@@ -89,6 +89,20 @@ constexpr ByteView find_ie(ByteView ies, uint8_t id) noexcept {
     return {};
 }
 
+// 802.11d: the country that a router announces.
+constexpr bool router_country(ByteView ies, char (&code)[3]) noexcept {
+    const auto element = find_ie(ies, 7);
+    if (element.count < 5) return false;
+    const char first = static_cast<char>(element.bytes[2]), second = static_cast<char>(element.bytes[3]);
+    const auto letter = [](char c) { return c >= 'A' && c <= 'Z'; };
+    // Codes with X are placeholders, except for Kosovo.
+    if (!letter(first) || !letter(second) || (first == 'X' && second != 'K')) return false;
+    code[0] = first;
+    code[1] = second;
+    code[2] = 0;
+    return true;
+}
+
 constexpr bool dhcp_frame(ByteView frame) noexcept {
     constexpr unsigned ethernet = 14, ipv4_min = 20, udp = 8;
     if (frame.count < ethernet + ipv4_min + udp || net_u16(frame.bytes + 12) != 0x0800) return false;

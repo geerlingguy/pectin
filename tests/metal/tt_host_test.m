@@ -41,37 +41,12 @@ static void astc8(id<MTLDevice> dev) {
   CHECK(view && !memcmp(out, bytes + 2 * 256 + 16, 16), "ASTC linear view reads the same block");
   CHECK(![tex newTextureViewWithPixelFormat:MTLPixelFormatRGBA32Float], "ASTC blocks are not 16-byte pixels");
 }
-static void astc_sizes(id<MTLDevice> dev) {
-  static const struct { MTLPixelFormat f; unsigned w, h; } sizes[] = {
-    { MTLPixelFormatASTC_4x4_LDR, 4, 4 }, { MTLPixelFormatASTC_5x4_sRGB, 5, 4 }, { MTLPixelFormatASTC_5x5_LDR, 5, 5 },
-    { MTLPixelFormatASTC_6x5_sRGB, 6, 5 }, { MTLPixelFormatASTC_6x6_LDR, 6, 6 }, { MTLPixelFormatASTC_8x5_sRGB, 8, 5 },
-    { MTLPixelFormatASTC_8x6_LDR, 8, 6 }, { MTLPixelFormatASTC_10x5_sRGB, 10, 5 }, { MTLPixelFormatASTC_10x6_LDR, 10, 6 },
-    { MTLPixelFormatASTC_10x8_sRGB, 10, 8 }, { MTLPixelFormatASTC_10x10_LDR, 10, 10 },
-    { MTLPixelFormatASTC_12x10_sRGB, 12, 10 }, { MTLPixelFormatASTC_12x12_LDR, 12, 12 },
-  };
-  CHECK(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("isASTCPixelFormatsSupported")), "ASTC support is reported");
-  for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
-    const unsigned w = sizes[i].w, h = sizes[i].h, bw = (61 + w - 1) / w, bh = (31 + h - 1) / h;
-    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:sizes[i].f width:61 height:31 mipmapped:NO];
-    d.usage = MTLTextureUsageShaderRead;
-    id<MTLTexture> tex = [dev newTextureWithDescriptor:d];
-    uint8_t bytes[16 * 16 * 8], out[16 * 16 * 8], last[16];
-    pat(bytes, sizeof(bytes), i); memset(out, 0, sizeof(out));
-    [tex replaceRegion:MTLRegionMake2D(0, 0, 61, 31) mipmapLevel:0 withBytes:bytes bytesPerRow:16 * bw];
-    [tex getBytes:out bytesPerRow:16 * bw fromRegion:MTLRegionMake2D(0, 0, 61, 31) mipmapLevel:0];
-    const unsigned x = (bw - 1) * w, y = (bh - 1) * h;
-    [tex getBytes:last bytesPerRow:16 fromRegion:MTLRegionMake2D(x, y, 61 - x, 31 - y) mipmapLevel:0];
-    CHECK(tex && !memcmp(out, bytes, 16 * bw * bh) && !memcmp(last, bytes + 16 * (bw * bh - 1), 16),
-          "ASTC %ux%u: %ux%u blocks and the partial last one", w, h, bw, bh);
-  }
-}
 
 int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
   if (argc < 2 || !dlopen(argv[1], RTLD_NOW)) { printf("dlopen failed: %s\n", dlerror()); return 2; }
   id<MTLDevice> dev = (__bridge id)CFBridgingRetain(class_createInstance(objc_getClass(PECTIN_DEVICE_CLASS), 0));
   (void)ivar_obj;
   astc8(dev);
-  astc_sizes(dev);
   /* 2D array 5x4, 3 slices */
   MTLTextureDescriptor *td = [MTLTextureDescriptor new];
   td.textureType = MTLTextureType2DArray; td.pixelFormat = MTLPixelFormatRGBA8Unorm; td.width = 5; td.height = 4; td.arrayLength = 3;

@@ -65,13 +65,13 @@ final class PreparationTests: XCTestCase {
 
     func testExternalDrive() {
         let disk: Report = ["DeviceIdentifier": "disk7", "WholeDisk": true, "Internal": false,
-                            "WritableMedia": true, "TotalSize": Int64(64_000_000_000),
+                            "WritableMedia": true, "TotalSize": Drive.minimumBytes(intelApps: false),
                             "VirtualOrPhysical": "Physical", "DeviceBlockSize": 512]
         XCTAssertTrue(Drive.allowed(disk, name: "disk7", excluding: []))
         XCTAssertFalse(Drive.allowed(disk, name: "disk7", excluding: ["disk7"]))
         XCTAssertFalse(Drive.allowed(disk, name: "disk7s1", excluding: []))
         let invalid: Report = ["Internal": true, "WholeDisk": false, "WritableMedia": false, "DeviceBlockSize": 4096,
-                               "VirtualOrPhysical": "Virtual", "TotalSize": Int64(31_000_000_000)]
+                               "VirtualOrPhysical": "Virtual", "TotalSize": Drive.minimumBytes(intelApps: false) - 512]
         for (key, value) in invalid {
             var changed = disk
             changed[key] = value

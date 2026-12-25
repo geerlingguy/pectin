@@ -45,7 +45,9 @@ If you [route debug output to GPIO14/15](uart.md#use-the-40-pin-header), the con
 
 ## GPIO, I²C and SPI
 
-Applications use [RP1IO.h](../drivers/gpio/RP1IO.h) and IOKit. Anyone can query controller inventory. Pin operations and bus transfers require root. Serial ports use ordinary macOS device permissions.
+Applications use [RP1IO.h](../drivers/gpio/RP1IO.h) and IOKit. Anyone can query controller inventory. Serial ports use ordinary macOS device permissions.
+
+**Pins and buses work without `sudo` for a user who is logged in on the Pi’s desktop.** This includes that user’s SSH sessions. Everyone else needs root. The driver asks macOS with `kIOClientPrivilegeLocalUser` when an app opens the connection, so there is nothing to set up. Every program of a logged-in user can use the pins. We chose this over a managed `gpio` group, as on Raspberry Pi OS, and over running whole apps as root.
 
 1. Match the desired controller with `IOServiceMatching` using `RP1_GPIO_SERVICE`, `RP1_I2C_SERVICE` or `RP1_SPI_SERVICE`.
 2. Open connection type 0 with `IOServiceOpen`. Send a zero-initialized `RP1Request` with `version = RP1Version` using `IOConnectCallStructMethod`. Allow space for a full `RP1Reply`.

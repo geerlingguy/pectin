@@ -20,9 +20,9 @@ struct PageTable {
         while (count) entries[first + --count] = 0;
     }
 
-    // V3D fetches a little more than a shader or copy reads: the uniform
-    // stream the next word, the TFU 64 bytes. Behind a buffer that ends with
-    // its page that must find a page too. Writes there still fault.
+    // V3D reads a little past what a job asks for: the next word of the
+    // uniform stream, or 64 bytes in the TFU. The page behind a buffer must
+    // be mapped for that. Writes to it still fault.
     void guard(uint32_t page, uint64_t address) const noexcept {
         entries[page] = valid | static_cast<uint32_t>(address / unit);
     }

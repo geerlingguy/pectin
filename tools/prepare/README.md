@@ -13,8 +13,8 @@ On an Apple silicon Mac, install Xcode and [Homebrew](https://brew.sh/). Use a c
 1. Review the required tools. The command offers to install missing Homebrew packages with your permission. It downloads the compiler inputs and installs Python build modules inside the project's ignored build directory.
 2. Select a macOS release. Choose a local IPSW or a download directory. The default is Downloads. The command checks the entire archive against Apple's SHA-256 digest. It preserves the IPSW and resumes interrupted downloads using a separate partial file.
 3. Choose the external drive or SD card to erase. It needs 512-byte logical sectors and at least 32 GB, or 64 GB to run Intel apps. The Mac’s built-in SD reader is supported. Internal SSDs, the Mac’s startup drive and drives holding the source files are excluded.
-4. Choose Apple's Setup Assistant or create an administrator now. For a pre-created account, choose whether to sign in automatically. You can also enable Remote Login (SSH) on the Pi (and optionally install an SSH public key from `~/.ssh/*.pub` into `authorized_keys`), choose the HDMI startup display (`pectin` logo or verbose `-v` text), choose UART logging (`brief`, `verbose`/`firmware`, or `off`, and the UART connector when debugging is enabled), and optionally select a quieter fan curve. All extra options start off.
-5. Enter the new account password if requested. Approve the Mac administrator prompt to install system-owned files into temporary disk images. The Mac creates a macOS volume group and a separate iBoot container, installs the graphics bundle on Data and copies the system libraries, Safari and related services into Preboot. If Rosetta is installed on the Mac, it also prepares [Rosetta 2](../../docs/rosetta.md) for the Pi. To install it on the Mac first, run `softwareupdate --install-rosetta`. It verifies both containers before offering to erase the destination.
+4. On drives of at least 64 GB, choose whether to run [Intel apps](../../docs/rosetta.md). They need about 6 GB and use Apple’s Rosetta 2. Then choose Apple's Setup Assistant or create an administrator now. For a pre-created account, choose whether to sign in automatically. You can also enable Remote Login (SSH) on the Pi (and optionally install an SSH public key from `~/.ssh/*.pub` into `authorized_keys`), choose the HDMI startup display (`pectin` logo or verbose `-v` text), choose UART logging (`brief`, `verbose`/`firmware`, or `off`, and the UART connector when debugging is enabled), and optionally select a quieter fan curve. All extra options start off.
+5. Enter the new account password if requested. Approve the Mac administrator prompt to install system-owned files into temporary disk images. The Mac creates a macOS volume group and a separate iBoot container, installs the graphics bundle on Data and copies the system libraries, Safari and related services into Preboot. If you chose Intel apps, it also prepares [Rosetta 2](../../docs/rosetta.md) for the Pi. It verifies both containers before offering to erase the destination.
 6. Check the drive name, size and partitions. **The entire selected drive will be erased.** Type `ERASE` and press Return, then approve the disk writer. You can retry a typo or press Return on an empty line to cancel. Wait for the ejection message before unplugging the drive.
 7. Connect the drive to the Pi and power it on. The firmware loads `kernel_2712.img` directly. New drives have four partitions in order — Pectin Store, BOOT, Pectin System and iBootSystemContainer. There is no installer reboot or setup partition.
 
@@ -24,7 +24,7 @@ Use an APFS checkout for sparse disk images and copy-on-write cloning. Allow rou
 
 Leave the Pi powered on while macOS prepares the account. The progress bar can pause for several minutes at both 50% and 100%. Even with a pre-created account and automatic login, macOS may show Setup Assistant and then ask you to sign in manually. Use the short account name and password you chose for the Pi.
 
-One Raspberry Pi 500+ took about **13 minutes** to reach the desktop on a fresh installation of macOS 27.2.1. These times include answering setup questions and can vary.
+One Raspberry Pi 500+ took about **13 minutes** to reach the desktop on a fresh installation. These times include answering setup questions and can vary.
 
 | Time since power-on | What appeared |
 | --- | --- |
@@ -37,6 +37,10 @@ One Raspberry Pi 500+ took about **13 minutes** to reach the desktop on a fresh 
 | 13 min | Desktop |
 
 This test used **Other Sign-In Options → Sign In Later in Settings → Skip** for the Apple Account and **Not Now → Confirm** for FileVault. It did not test Apple Account sign-in or disk encryption.
+
+## Faster memory
+
+macOS runs faster with a [different memory setting in the bootloader](../../docs/memory.md). You set it once per Pi.
 
 ## Sign-in and SSH
 

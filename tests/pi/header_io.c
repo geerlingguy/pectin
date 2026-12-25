@@ -1,5 +1,6 @@
 // Pi 5 fixture with UART0, I2C1 and SPI0 enabled. The active tests
 // require an empty header, except for TX/RX when using --loopback.
+// Run --logged-out over SSH while the same user is not logged in on the Pi.
 #include "../../drivers/gpio/RP1IO.h"
 #include <IOKit/IOKitLib.h>
 #include <fcntl.h>
@@ -110,9 +111,10 @@ static void active(io_connect_t c,io_connect_t i2c,io_connect_t spi0) {
 int main(int argc,char **argv) {
     setbuf(stdout,NULL);
     alarm(12);
-    int privileged=argc==2 && !strcmp(argv[1],"--empty-header");
+    int empty=argc==2 && !strcmp(argv[1],"--empty-header");
+    int denied=argc==2 && !strcmp(argv[1],"--logged-out");
     int loop=argc==2 && !strcmp(argv[1],"--loopback");
-    CHECK(argc==1 || privileged || loop);
+    CHECK(argc==1 || empty || denied || loop);
     io_connect_t c=connectController(RP1_GPIO_SERVICE);
     io_connect_t i2c=connectController(RP1_I2C_SERVICE);
     io_connect_t spi=connectController(RP1_SPI_SERVICE);
@@ -128,11 +130,13 @@ int main(int argc,char **argv) {
     call(i2c,RP1SPITransfer,(RP1Request){0},kIOReturnUnsupported);
     call(spi,RP1Read,(RP1Request){.target=17},kIOReturnUnsupported);
     puts("RP1 parent and controller isolation passed");
-    if (privileged) {
-        CHECK(!geteuid());
+    if (empty) {
         active(c,i2c,spi);
+    } else if (denied) {
+        CHECK(geteuid());
+        call(c,RP1Claim,(RP1Request){.target=17},kIOReturnNotPrivileged);
+        puts("A user who is not logged in cannot use the pins");
     } else {
-        if (geteuid()) call(c,RP1Read,(RP1Request){.target=17},kIOReturnNotPrivileged);
         serialTest(loop);
     }
     CHECK(!IOServiceClose(spi));

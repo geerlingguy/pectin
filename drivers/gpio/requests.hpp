@@ -11,6 +11,10 @@ constexpr bool accepts(Interface port, unsigned op) {
     if (port==Interface::spi) return op==RP1SPITransfer;
     return op==RP1Watch || (op>=RP1Claim && op<=RP1Edges);
 }
+// Anyone can look. Using the pins takes a user who is logged in on this Mac, or root.
+constexpr bool permits(unsigned op, bool localUser, uint32_t uid) {
+    return op==RP1Inventory || localUser || !uid;
+}
 
 constexpr bool valid(unsigned op, const RP1Request &r) {
     if (r.timeoutMs && (op!=RP1Edges || r.timeoutMs>1000)) return false;

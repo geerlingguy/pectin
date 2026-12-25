@@ -52,7 +52,8 @@ Space *current=nullptr;
 
 // No PiSP job, no peer on the shared translation cache.
 bool peaceful() noexcept {
-    if (!isp.valid() || isp.rd32(0)!=0x02252700u) return false;
+    // The last four bits are the minor revision: 0 on the 8 GB Pi 5, 1 on the Pi 500+.
+    if (!isp.valid() || (isp.rd32(0)&~15u)!=0x02252700u) return false;
     for (unsigned i=0;i<2;++i) if (isp.rd32(0x14) || isp.rd32(0x10)) return false;
     return !read(Reg::control4) && !read(Reg::control5);
 }
@@ -230,7 +231,7 @@ bool usable() noexcept {
     uint32_t on=1;
     (void)kpi_PE_parse_boot_argn("pi5_hevc_irq",&on,sizeof(on));
     return __atomic_load_n(&life,__ATOMIC_ACQUIRE)!=dead_state &&
-        __atomic_load_n(&pectin::hevc::identity_valid,__ATOMIC_ACQUIRE)==2u &&
+        __atomic_load_n(&pectin::hevc::identity_valid,__ATOMIC_ACQUIRE)!=0u &&
         on!=0u;
 }
 bool suitable() noexcept {
@@ -250,14 +251,11 @@ bool start() noexcept {
     if (!healthy()) return false;
     if ((!root && !table(root,root_page)) || (!fault && !table(fault,illegal_page)) ||
         (!isp.valid() && !isp.map(0x1000880000ull,0x18u)) || !hw::bus::map_once()) return false;
-    // One clock vote per boot. From here every failure is final.
+    // Both clocks are requested once per boot. From here every failure is final.
     uint32_t version=0;
-    MUST(mbox::hevc_clock_hold(true,&version,&apb));
+    MUST(mbox::hevc_clocks_hold(version,apb));
     MUST(version==0x202u && apb);
-    mbox::IspClockReport clock;
-    const bool ready=mbox::isp_clock_check(clock);
-    mbox::isp_clock_publish(clock);
-    MUST(ready && mbox::fixture_clocks_live() && peaceful());
+    MUST(mbox::hevc_clocks_live() && peaceful());
     // The exact disabled C0 state, so nobody else has ever set up IOMMU2.
     MUST(read(Reg::debug)==debug_c0 && read(Reg::misc)==misc_c0 && !read(Reg::control) && !read(Reg::shoot));
     MUST(!read(Reg::root) && !read(Reg::illegal) && !read(Reg::start));
@@ -297,7 +295,7 @@ Ran run(Space &s,const hfe_write (&one)[HFE_PHASE1_WRITES],const hfe_write (&two
     t={0,0,0,0};
     if (__atomic_load_n(&life,__ATOMIC_ACQUIRE)!=running) return Ran::dead;
     // Heat, under-voltage or throttling only refuse this job. A lost clock is final.
-    if (!mbox::fixture_clocks_live() || !fit()) { MUST(mbox::hevc_clock_owned()); return Ran::refused; }
+    if (!mbox::hevc_clocks_live() || !fit()) { MUST(mbox::hevc_clocks_owned()); return Ran::refused; }
     MUST(peaceful() && translating());
     MUST(select(s));
     MUST(irqbus::apb(apb,60)==0x202u);
@@ -309,11 +307,11 @@ Ran run(Space &s,const hfe_write (&one)[HFE_PHASE1_WRITES],const hfe_write (&two
     MUST(peaceful() && translating() && clean());
     // The vendor driver treats this as a failed picture on a healthy decoder.
     if (line.consumed!=commands) return Ran::stream;
-    if (!mbox::fixture_clocks_live()) { MUST(mbox::hevc_clock_owned()); return Ran::refused; }
+    if (!mbox::hevc_clocks_live()) { MUST(mbox::hevc_clocks_owned()); return Ran::refused; }
     MUST(phase(two,HFE_PHASE2_WRITES,0x54u));
     t.rebuild=micros(line.began,line.ended);
     t.total=micros(began,line.ended);
-    MUST(mbox::hevc_clock_owned() && peaceful() && translating() && clean());
+    MUST(mbox::hevc_clocks_owned() && peaceful() && translating() && clean());
     return Ran::done;
 }
 #undef MUST

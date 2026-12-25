@@ -14,20 +14,6 @@ void copy_bytes(uint8_t *out, const uint8_t *in, size_t count) noexcept {
 
 } // namespace
 
-// Firmware API >= 2 and the Apple 26B131 reader share this 2.4/5 GHz encoding.
-unsigned wcl_primary_channel(uint16_t chanspec) noexcept {
-    const unsigned center = chanspec & 0xffu;
-    const unsigned band = chanspec & 0xc000u;
-    const unsigned width = (chanspec >> 11) & 7u;
-    const unsigned sideband = (chanspec >> 8) & 7u;
-    if ((band != 0 && band != 0xc000u) || width < 2 || width > 5 || (band == 0 && width > 3)) return 0;
-    const unsigned subchannels = 1u << (width - 2);
-    if (sideband >= subchannels) return 0;
-    const int primary = static_cast<int>(center + 4 * sideband) - static_cast<int>(2 * (subchannels - 1));
-    if (band == 0) return primary >= 1 && primary <= 14 ? primary : 0;
-    return primary > 14 && primary <= 196 ? primary : 0;
-}
-
 bool WclScanRequest::channel_at(unsigned index, WclChannel &out) const noexcept {
     if (!channels.bytes || index >= channel_count || index >= channels.count / kChannelStride) return false;
     const auto *channel = channels.bytes + index * kChannelStride;
@@ -82,8 +68,9 @@ size_t write_wcl_beacon(const ScanBss &bss, uint8_t *destination, size_t capacit
     store_le16(destination + 0x36, static_cast<uint16_t>(bss.snr));
     store_le16(destination + 0x38, bss.beacon_interval);
     store_le16(destination + 0x3a, bss.capability);
-    // The version-109 record carries SSID, PHY noise and SNR.
-    const unsigned flags = 0x3002u | ((bss.firmware_flags & 4u) << 4);
+    // The version-109 record carries SSID, PHY noise and SNR. macOS ignores the RSSI unless it is marked valid.
+    const bool rssi_valid = !(bss.firmware_flags & 0x10u);
+    const unsigned flags = 0x3002u | ((bss.firmware_flags & 4u) << 4) | (rssi_valid ? 0x4000u : 0u);
     store_le32(destination + 0x40, flags);
     copy_bytes(destination + kWclBeaconHeaderBytes, ies.bytes, ies.count);
     return kWclBeaconHeaderBytes + ies.count;

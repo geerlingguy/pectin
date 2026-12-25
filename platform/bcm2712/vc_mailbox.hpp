@@ -99,20 +99,11 @@ struct EdidMode {
 bool prepare() noexcept;
 bool init() noexcept;
 bool is_ready() noexcept;
-// Once per boot, after the caller validates and owns the decoder resources.
-// Requires pi5_hevc_hold=1. Enable only, no rate vote, release or reset.
-// Consume a true result immediately for the authorized identity probe only.
-bool fixture_clocks_live() noexcept;
-bool hevc_clock_owned() noexcept;   // the same without the momentary thermal limit
-bool hevc_clock_hold(bool require_on,uint32_t *version,volatile uint32_t **mapping) noexcept;
-// Read-only clock evidence, separate from DT, idle and ownership validation.
-// Prepare any mapping before this check. Publish only after the gated reads.
-struct IspClockReport {
-    uint32_t result,valid,history,first,rate1,last,rate2,hz,cmdLength,cmdStatus;
-    uint32_t temperature,throttle,maximum;
-};
-[[nodiscard]] bool isp_clock_check(IspClockReport &r) noexcept;
-void isp_clock_publish(const IspClockReport &r) noexcept;
+// Switches the HEVC and ISP clocks on, once per start, after the caller has
+// validated the device tree. Then the decoder's version and registers are valid.
+[[nodiscard]] bool hevc_clocks_hold(uint32_t &version,volatile uint32_t *&mapping) noexcept;
+bool hevc_clocks_live() noexcept;
+bool hevc_clocks_owned() noexcept;  // the same without the momentary thermal limit
 bool get_physical_wh(uint32_t *out_w, uint32_t *out_h) noexcept;
 bool alloc_framebuffer(uint32_t width, uint32_t height, uint32_t depth, FramebufferInfo &out,
                        bool double_buffer = true) noexcept;

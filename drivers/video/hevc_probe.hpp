@@ -23,9 +23,13 @@ struct Tree : firmware::Tree {
         constexpr auto m = "/axi/iommu@5100", c = "/axi/iommuc@5b00";
         constexpr auto m4 = "/axi/iommu@5200", m5 = "/axi/iommu@5280";
         static constexpr uint32_t windows[] = {0,0,0,0,16,0,16,0,16,0,1,0,20,0,20,0,4,0,24,0,24,0,4,0,28,0,28,0,4,0};
-        const auto model = get("", "compatible");
-        if (!(text(model, "raspberrypi,5-model-b\0brcm,bcm2712") ||
-              text(model, "raspberrypi,5-compute-module\0brcm,bcm2712"))) return 0u;
+        // The chip decides, not the board: its name ends the list on every model.
+        static constexpr char chip[] = "\0brcm,bcm2712";
+        auto model = get("", "compatible");
+        if (model.size < sizeof(chip)) return 0u;
+        model.bytes += model.size - sizeof(chip);
+        model.size = sizeof(chip);
+        if (!text(model, chip)) return 0u;
         uint32_t r = 1u;
         if (enabled("") && enabled(axi) && text(get(axi,"compatible"), "simple-bus") &&
             cells(get("","#address-cells"), {2u}) && cells(get("","#size-cells"), {2u}) &&

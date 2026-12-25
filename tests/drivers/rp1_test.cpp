@@ -142,6 +142,8 @@ int main() {
         assert(accepts(Interface::i2c, op) == (op == RP1Inventory || op == RP1I2CTransfer));
         assert(accepts(Interface::spi, op) == (op == RP1Inventory || op == RP1SPITransfer));
         assert(accepts(Interface::gpio, op) == (op <= RP1Edges || op == RP1Watch));
+        assert(permits(op, true, 501) && permits(op, false, 0));
+        assert(permits(op, false, 501) == (op == RP1Inventory));
     }
     puts("PASS RP1 discovery, bus restoration, ranges and controller isolation");
 }

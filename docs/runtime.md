@@ -16,10 +16,11 @@ Run commands from the repository root. Place the inputs under `inputs/` or set `
 
 | Input path | Required contents |
 | --- | --- |
-| `apple/` | Unpacked `vma2_raw.img`, `DeviceTree.vma2macosap.bin` and the four 26B131 trust caches named by [the kernel builder](../kernel/build.py) in `CACHES`, each with the suffix `.trustcache` |
+| `apple/` | Unpacked `vma2_raw.img`, `DeviceTree.vma2macosap.bin` and the four trust caches named by [the kernel builder](../kernel/build.py) in `CACHES`, each with the suffix `.trustcache` |
+| [`apple/RosettaUpdateAuto.pkg`](https://swcdn.apple.com/content/downloads/12/32/142-52991-A_BIRZ7O16Y9/8ytqjji028dhsw6906iryimzipi6kkvcam/RosettaUpdateAuto.pkg) | Rosetta 2. Only needed for [Intel apps](rosetta.md) |
 | `firmware/` | The [device trees](#device-trees), `bcm4345c0_fw.hpp` and the `brcmfmac43455-sdio` files ending in `.bin`, `.clm_blob` and `.txt` |
 | [`mesa-26.3.2.tar.xz`](https://archive.mesa3d.org/mesa-26.3.2.tar.xz) | Original Mesa archive, checked by [the Mesa build](../third_party/mesa/build.sh) |
-| [`llvm-project-23.1.7.src.tar.xz`](https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/llvm-project-23.1.7.src.tar.xz) | Original LLVM archive for [Metal in Intel apps](rosetta.md), checked by [the LLVM build](../third_party/llvm/build.sh). Only needed if Rosetta 2 is installed on the Mac |
+| [`llvm-project-23.1.7.src.tar.xz`](https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/llvm-project-23.1.7.src.tar.xz) | Original LLVM archive for [Metal in Intel apps](rosetta.md), checked by [the LLVM build](../third_party/llvm/build.sh). Only needed with `apple/RosettaUpdateAuto.pkg` |
 | `pydeps/` | Python modules for Mako, MarkupSafe, packaging and PyYAML |
 | `webkit/` | Unmodified [CMBaseObjectSPI.h](https://raw.githubusercontent.com/WebKit/WebKit/956f84cfdc69442db08021f699979c0f62757b34/Source/ThirdParty/libwebrtc/Source/webrtc/webkit_sdk/WebKit/CMBaseObjectSPI.h) and [VTVideoDecoderSPI.h](https://raw.githubusercontent.com/WebKit/WebKit/956f84cfdc69442db08021f699979c0f62757b34/Source/ThirdParty/libwebrtc/Source/webrtc/webkit_sdk/WebKit/VTVideoDecoderSPI.h) for HEVC. The build checks both [SHA-256 digests](../media/hevc/spi/HEADERS.sha). |
 | `tf-a-2.16.0.tar.gz` | Gzipped Git archive of TF-A commit `87cc230066271910096e025cf07376dba6c361d8` with the commit ID preserved and files at the archive root |
@@ -43,6 +44,10 @@ The external PCIe link runs at up to Gen 2 by default, as on Raspberry Pi OS. Ad
 To charge a rechargeable clock battery, add `dtparam=rtc_bbat_vchg=` with the charging voltage in microvolts to `config.txt`, for example `3000000`. pectin applies it when the clock starts, as Raspberry Pi OS does. Without the setting, or with `0`, the charger stays off. Do not enable it for a battery that is not rechargeable.
 
 The green ACT LED follows `dtparam=act_led_trigger=` as on Raspberry Pi OS: `mmc0` (the default) lights it while the microSD card is in use, and `heartbeat`, `timer`, `default-on` and `none` work too. `dtparam=act_led_activelow=` is honoured. For any other trigger the LED stays in its `default-state`.
+
+### Settings in the startup EEPROM
+
+macOS shows the version of the Raspberry Pi bootloader in System Information. Its current settings are in the `bootloader-config` property of `IODeviceTree:/chosen`, where anyone can read them. Raspberry Pi OS exposes them through its device tree too. Pectin asks the firmware once during startup, because the settings only change with a restart. A program doesn’t get access to the firmware this way. The firmware’s answer ends after 1,023 characters, so don’t use one of 1,000 or more to write settings back.
 
 ## Build and verify
 
@@ -69,7 +74,7 @@ To check the files against an **existing** manifest before regenerating it, run 
 | --- | --- |
 | `BOOT/` | Copy the files into the existing BOOT volume. Keep the drive’s `cmdline.txt` and merge any local `config.txt` settings. |
 | `Library/GPUBundles/` | `/Library/GPUBundles/` on the macOS Data volume |
-| `Library/Apple/usr/` | `/Library/Apple/usr/` on the macOS Data volume, for [Intel apps](rosetta.md). Present if Rosetta is installed on the Mac. |
+| `Library/Apple/usr/` | `/Library/Apple/usr/` on the macOS Data volume, for [Intel apps](rosetta.md). Present if the build has `apple/RosettaUpdateAuto.pkg`. |
 | `SHA256SUMS` | Keep with the build for checking installed files |
 
 **Update the kernel and signed `PectinMetal.bundle` together.** The kernel expects the plug-in name, class and signature hashes from the same build. Renaming an older bundle won’t work. A random boot seed makes kernel images differ between builds. Compare a deployed file with its own build manifest.
@@ -80,7 +85,7 @@ The [compatibility rules](../kernel/translation/compatibility_26b131.py) adapt A
 
 The [MIT license](../LICENSE) covers original pectin code and documentation. A built kernel incorporates Apple software and device firmware supplied separately. The board’s device trees also have their own licensing terms.
 
-- **macOS.** See [Section 2.J of Apple’s macOS agreement](https://www.apple.com/legal/sla/docs/macOSGoldenGate.pdf#page=5) for hardware restrictions.
+- **macOS.** See [Section 2.J of Apple’s macOS agreement](https://www.apple.com/legal/sla/docs/macOS27.pdf#page=5) for hardware restrictions. The agreement also covers Rosetta 2.
 - **Firmware.** The [Cypress terms](../third_party/licenses/cypress.txt) limit binary distribution to use with Cypress integrated circuits. The [Bluetooth package](https://github.com/RPi-Distro/bluez-firmware/blob/6851250bf9d51ff50e3c5b2cf2111e2419d4335b/debian/copyright#L6-L12) describes permission to distribute firmware with BlueZ. That permission does not establish a right to redistribute the Bluetooth firmware in a pectin image.
 - **HEVC.** The [HM reference license](../third_party/licenses/hm.txt) grants no patent rights.
 
@@ -150,11 +155,11 @@ When upgrading an existing BOOT partition, keep `framebuffer_depth=32` and `fram
 
 The first native HDMI mode can change the framebuffer even at the same resolution. The driver copies the live Stage 1 frame once, centered at its original size, so the boot image survives until macOS draws. The [XNU console](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/console/video_console.c) receives a kernel mapping. [IOBootFramebuffer](https://github.com/apple-oss-distributions/IOGraphics/blob/main/IOGraphicsFamily/IOBootFramebuffer.cpp) uses the physical boot record.
 
-Compare `boot frame` and `Native KMS boot mode active` in the [UART log](uart.md) with the display. HDMI may briefly lose sync. On the Pi 500+ at 1080p60 (26B131), macOS took about 30 seconds to present its first frame after the switch. During that interval the monitor previously showed black. With `copied=1`, it showed the pectin logo until the Apple logo appeared.
+Compare `boot frame` and `Native KMS boot mode active` in the [UART log](uart.md) with the display. HDMI may briefly lose sync. On the Pi 500+ at 1080p60, macOS took about 30 seconds to present its first frame after the switch. During that interval the monitor previously showed black. With `copied=1`, it showed the pectin logo until the Apple logo appeared.
 
 ### Desktop compositing
 
-macOS 26B131 runs here from Apple’s virtual machine kernel. On a virtual display, QuartzCore draws the desktop in 64-bit RGBA16Float. The Pi’s display output reads 32-bit BGRA, so every frame was drawn at twice the size and then converted. The kernel therefore [reports](../kernel/runtime/vmm_identity.hpp) `kern.hv_vmm_present` as 0 to WindowServer and to the Bluetooth daemon. All other processes still see a virtual machine. WindowServer then draws in BGRA, and the GPU writes finished tiles straight to the display buffer.
+macOS runs here from Apple’s virtual machine kernel. On a virtual display, QuartzCore draws the desktop in 64-bit RGBA16Float. The Pi’s display output reads 32-bit BGRA, so every frame was drawn at twice the size and then converted. The kernel therefore [reports](../kernel/runtime/vmm_identity.hpp) `kern.hv_vmm_present` as 0 to WindowServer and to the Bluetooth daemon. All other processes still see a virtual machine. WindowServer then draws in BGRA, and the GPU writes finished tiles straight to the display buffer.
 
 This identity changes how the desktop is drawn.
 
@@ -185,12 +190,12 @@ The BCM2712 GIC-400 signals interrupts to each core directly, and macOS takes th
 
 ### Add-on drivers
 
-macOS 26B131 loads no kernel extensions here, so a driver for external PCIe hardware would need its own pectin build. An empty add-on slot avoids that. An installer fills the slot in an installed `kernel_2712.img`, and can empty it again. [addon_slot.h](../kernel/runtime/addon_slot.h) defines the interface.
+macOS loads no kernel extensions here, so a driver for external PCIe hardware would need its own pectin build. An empty add-on slot avoids that. An installer fills the slot in an installed `kernel_2712.img`, and can empty it again. [addon_slot.h](../kernel/runtime/addon_slot.h) defines the interface.
 
 - **Driver slot.** The last 64 KiB of the driver data region, which pectin did not use. When an installer has set its entry point, pectin calls it once after PCIe starts and before the display does. As built, nothing runs.
 - **Trust cache entries.** 32 spare entries match no program. An installer swaps them for the hashes of its own programs. AMFI enforcement stays as it is. Writing to BOOT already requires administrator rights and already decides what the kernel trusts, so this grants nothing new.
 - **Desktop.** WindowServer’s Metal driver asks `/Library/GPUBundles/AddonDesktop.bundle` for a device first, if that bundle is installed.
-- **Display sharing.** An add-on can read the primary output’s picture and cursor, for example to show the desktop on another card. It can also draw into the hidden one of the two screen buffers and flip to it. Only one client can flip at a time, WindowServer or an add-on, and it keeps the buffers until it releases them. An add-on never waits. macOS still needs a display on one of the Pi’s HDMI ports, or it stops drawing.
+- **Display sharing.** An add-on can read the primary output’s picture and cursor, for example to show the desktop on another card. It can also draw into the hidden one of the two screen buffers and flip to it. Only one client can flip at a time, WindowServer or an add-on, and it keeps the buffers until it releases them. An add-on never waits. While an add-on reads the primary output, macOS keeps drawing it without a monitor, at 1920 × 1080 when none was plugged in at startup. An add-on can also pass on the EDID of the monitor on its card, and the desktop then takes that size. A monitor plugged in later takes over. The desktop goes away about 30 seconds after the add-on stops reading.
 
 Loading a driver from a separate file on BOOT was the alternative. It needs memory, mappings and a loader before the root volume is available. The slot costs 64 KiB of an unused region and limits an add-on to that size. A new `kernel_2712.img` has an empty slot, so install the add-on again after each update.
 

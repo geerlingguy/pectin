@@ -113,7 +113,7 @@ def main():
             raise SystemExit(f"--boot-uuid {args.boot_uuid!r} is not a UUID")
 
     mem_size = {3: MEM_SIZE, 7: 0x1BC000000, 15: 0x3BC000000}[args.mem_gb]
-    # The screen when no monitor answers: 1080p, for an add-on GPU or screen sharing to show.
+    # The framebuffer when no monitor answers. Only an add-on GPU shows it: macOS uses a virtual display.
     fb_width, fb_height, fb_stride, fb_reserve = 1920, 1080, 7680, 8 * 1024 * 1024
     assert fb_stride * fb_height <= fb_reserve
     fb_fallback_pa = PHYS_BASE + mem_size - fb_reserve

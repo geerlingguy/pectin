@@ -184,8 +184,6 @@ void mfcs_pipeline_set_exact_sampling(struct mfcs_pipeline *p, uint32_t tex_mask
 /* dispatchThreadgroups (grid = NULL) or dispatchThreads (grid = thread
  * count; threads past it do not run). Returns 0 and a message on failure. */
 void mfcs_log_failure(const char *what);   /* to the MFCS_LOG file */
-/* Told about shaders that take long to compile. Set it before mfcs_init. */
-void mfcs_set_notice(void (*notice)(const char *message));
 int mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind,
                   const uint32_t threadgroups[3], const uint32_t threads_per_group[3],
                   const uint32_t *grid, char *err, size_t err_size);

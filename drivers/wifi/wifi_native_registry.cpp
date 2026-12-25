@@ -505,6 +505,43 @@ IOReturn station_rate(void *, uint8_t *data) noexcept {
     return write_rate_data(data, kRateDataBytes, mbps ? mbps : 72u) ? kIOReturnSuccess : kIOReturnBadArgument;
 }
 
+bool current_rate(RateDetails &rate) noexcept {
+    auto &station = *registry.endpoint;
+    kpi_IOLockLock(station.lock);
+    const uint32_t word = station.connected ? station.cached_nrate : 0;
+    kpi_IOLockUnlock(station.lock);
+    rate = decode_nrate(word);
+    return word != 0;
+}
+
+IOReturn station_mcs(void *, uint8_t (&data)[8]) noexcept {
+    RateDetails rate{};
+    if (!current_rate(rate)) return kIOReturnNotReady;
+    write_mcs_data(data, rate);
+    return kIOReturnSuccess;
+}
+
+IOReturn station_vht_mcs(void *, uint8_t (&data)[20]) noexcept {
+    RateDetails rate{};
+    if (!current_rate(rate)) return kIOReturnNotReady;
+    write_vht_mcs_data(data, rate);
+    return kIOReturnSuccess;
+}
+
+IOReturn station_guard_interval(void *, uint8_t *data) noexcept {
+    RateDetails rate{};
+    if (!current_rate(rate)) return kIOReturnNotReady;
+    store_le32(data + 4, rate.guard_ns);
+    return kIOReturnSuccess;
+}
+
+IOReturn station_streams(void *, uint8_t *data) noexcept {
+    RateDetails rate{};
+    if (!current_rate(rate)) return kIOReturnNotReady;
+    store_le32(data + 4, rate.streams);
+    return kIOReturnSuccess;
+}
+
 IOReturn queue_scan(void *, void *data) noexcept {
     if (!data) return kIOReturnBadArgument;
     auto &station = *registry.endpoint;
@@ -701,6 +738,10 @@ IOReturn read_station_rssi(void *, uint8_t *data) noexcept {
     set_vslot(station_table, abi::kStationChannel, station_channel);
     set_vslot(station_table, 485u, station_get_powersave);
     set_vslot(station_table, abi::kStationRate, station_rate);
+    set_vslot(station_table, abi::kStationGuardInterval, station_guard_interval);
+    set_vslot(station_table, abi::kStationMcs, station_mcs);
+    set_vslot(station_table, abi::kStationVhtMcs, station_vht_mcs);
+    set_vslot(station_table, abi::kStationStreams, station_streams);
     set_vslot(station_table, abi::kStationOpMode, station_op_mode);
     set_vslot(station_table, abi::kStationRSSI, read_station_rssi);
     set_vslot(station_table, abi::kStationSupportedChannels, supported_channels);

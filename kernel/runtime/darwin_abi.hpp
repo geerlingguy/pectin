@@ -466,6 +466,7 @@ uint64_t kpi_OSNumber_unsigned64BitValue(const void *self);
 void kpi_IOUserClient_ctor(void *self, const pectin::OSMetaClass *mc);
 bool kpi_IOUserClient_initWithTask4(void *self, pectin::task_t task, void *securityID,
                                     uint32_t type, pectin::OSDictionary *properties);
+pectin::IOReturn kpi_IOUserClient_clientHasPrivilege(void *securityToken, const char *privilege);
 /* IOUserClient async notifications (IOMobileFramebuffer hot-plug callouts). `port` is the kernel
  * send right (ipc_port *) handed to IOUserClient::registerNotificationPort. */
 void kpi_IOUserClient_setAsyncReference64(uint64_t *asyncRef, void *port, uint64_t callback,

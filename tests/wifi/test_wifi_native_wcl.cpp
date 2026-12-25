@@ -1,4 +1,6 @@
+#include "wifi_io80211_26b131.hpp"
 #include "wifi_native_scan_worker.hpp"
+#include "cyw43455_station.hpp"
 #include "wifi_native_channels.hpp"
 #include "wifi_native_wcl_join.hpp"
 
@@ -34,6 +36,7 @@ void test_firmware_channel_inventory() {
     CHECK(parse_firmware_scan_channels({raw, sizeof(raw)}, channels) && channels.count == 3);
     CHECK(channels.entries[0].chanspec == 0x100b && channels.entries[1].chanspec == 0xd068);
     CHECK(channels.entries[2].chanspec == 0x100e);
+    CHECK(!channels.entries[0].widths && channels.entries[1].widths == kChannel80Mhz && !channels.entries[2].widths);
     CHECK(primary_scan_chanspec(104, kChannel5Ghz) == 0xd068);
     CHECK(primary_scan_chanspec(11, kChannel2Ghz) == 0x100b);
     CHECK(!primary_scan_chanspec(104, kChannel2Ghz) && !primary_scan_chanspec(11, 0));
@@ -50,13 +53,16 @@ void test_firmware_channel_inventory() {
 
     uint8_t reply[kSupportedChannelBytes + 1]{};
     reply[kSupportedChannelBytes] = 0x5a;
-    CHECK(write_supported_channels(channels, reply) == 3);
-    CHECK(load_le32(reply) == 1 && load_le32(reply + 4) == 3);
+    CHECK(write_supported_channels(channels, reply) == 4);
+    CHECK(load_le32(reply) == 1 && load_le32(reply + 4) == 4);
     CHECK(load_le32(reply + 8) == 1 && load_le32(reply + 12) == 11);
     CHECK(load_le32(reply + 24) == 104 && load_le32(reply + 28) == 0x112);
+    CHECK(load_le32(reply + 36) == 104 && load_le32(reply + 40) == 0x510);
+    CHECK(wide_channel_flag(0xd826) == kChannelExtensionAbove && wide_channel_flag(0xd926) == kChannel40Mhz &&
+          !wide_channel_flag(0xd068));
     CHECK(reply[kSupportedChannelBytes] == 0x5a);
     store_le32(reply + kChannelIncludeFlagsOffset, kChannel5Ghz);
-    CHECK(write_supported_channels(channels, reply) == 1 && load_le32(reply + 12) == 104);
+    CHECK(write_supported_channels(channels, reply) == 2 && load_le32(reply + 12) == 104);
     store_le32(reply + kChannelExcludeFlagsOffset, kChannelDfs);
     CHECK(!write_supported_channels(channels, reply) && !load_le32(reply + 4));
 
@@ -69,6 +75,29 @@ void test_firmware_channel_inventory() {
     CHECK(channel_country_matches(channels, reply));
     reply[kChannelCountryOffset] = 'D';
     CHECK(!channel_country_matches(channels, reply));
+}
+
+void test_rate_details() {
+    // 802.11ac: MCS 5, one stream, 80 MHz, short guard interval
+    const auto vht = decode_nrate(0x02830015);
+    CHECK(vht.kind == RateDetails::Kind::Vht && vht.mcs == 5 && vht.streams == 1 && vht.width_mhz == 80 &&
+          vht.guard_ns == 400);
+    uint8_t wide[20]{};
+    write_vht_mcs_data(wide, vht);
+    CHECK(load_le32(wide) == 1 && load_le32(wide + 4) == 5 && load_le32(wide + 8) == 1 && load_le32(wide + 12) == 80 &&
+          load_le32(wide + 16) == 400);
+    const auto ht = decode_nrate(0x01010007);
+    CHECK(ht.kind == RateDetails::Kind::Ht && ht.mcs == 7 && ht.streams == 1 && ht.width_mhz == 20 && ht.guard_ns == 800);
+    CHECK(decode_nrate(0x0101000f).streams == 2);
+    uint8_t mcs[8]{};
+    write_mcs_data(mcs, ht);
+    CHECK(load_le32(mcs) == 1 && load_le32(mcs + 4) == 7);
+    write_vht_mcs_data(wide, ht);
+    CHECK(!load_le32(wide) && !load_le32(wide + 8));
+    const auto legacy = decode_nrate(0x0001006c);
+    CHECK(legacy.kind == RateDetails::Kind::Legacy && !legacy.streams);
+    write_mcs_data(mcs, legacy);
+    CHECK(!load_le32(mcs) && !load_le32(mcs + 4));
 }
 
 void test_scan_request() {
@@ -107,6 +136,16 @@ void test_scan_request() {
     store_le32(wire + 0x1318, 2);
     store_le32(wire + 0x54, 401);
     CHECK(!read_wcl_scan_request({wire, sizeof(wire)}, request));
+}
+
+void test_router_country() {
+    const uint8_t ies[]{0, 1, 'n', 7, 6, 'D', 'E', ' ', 1, 13, 20};
+    char code[3]{};
+    CHECK(router_country({ies, sizeof(ies)}, code) && code[0] == 'D' && code[1] == 'E' && !code[2]);
+    CHECK(!router_country({ies, 3}, code) && !router_country({ies, sizeof(ies) - 1}, code) && !router_country({}, code));
+    const uint8_t placeholder[]{7, 3, 'X', 'X', ' '}, kosovo[]{7, 3, 'X', 'K', ' '}, invalid[]{7, 3, 'd', 'e', ' '};
+    CHECK(!router_country({placeholder, sizeof(placeholder)}, code) && !router_country({invalid, sizeof(invalid)}, code));
+    CHECK(router_country({kosovo, sizeof(kosovo)}, code) && code[1] == 'K');
 }
 
 void test_targeted_firmware_scan() {
@@ -240,6 +279,7 @@ void test_beacon_events() {
     events.report(bss);
     bss.chanspec = 0x100b;
     bss.control_channel = 0;
+    bss.firmware_flags = 0x10; // The firmware could not measure the RSSI.
     events.report(bss);
     bss.chanspec = 0x8010; // 6 GHz does not belong to this radio's scan output.
     events.report(bss);
@@ -255,7 +295,8 @@ void test_beacon_events() {
     CHECK(load_le32(beacon + 0x30) == static_cast<uint32_t>(-40));
     CHECK(load_le16(beacon + 0x34) == static_cast<uint16_t>(-93) && load_le16(beacon + 0x36) == 53);
     CHECK(load_le16(beacon + 0x38) == 100 && load_le16(beacon + 0x3a) == 0x431);
-    CHECK(load_le32(beacon + 0x40) == 0x3042);
+    CHECK(load_le32(beacon + 0x40) == 0x7042);
+    CHECK(load_le32(receiver.data[1].data() + 0x40) == 0x3002);
     CHECK(!std::memcmp(beacon + kWclBeaconHeaderBytes, kIes, sizeof(kIes)));
     CHECK(receiver.data[1][0x27] == 11);
     CHECK(receiver.sizes[2] == 4 && load_le32(receiver.data[2].data()) == 0xe0820404u);
@@ -270,7 +311,9 @@ void test_beacon_events() {
 
 int main() {
     test_firmware_channel_inventory();
+    test_rate_details();
     test_scan_request();
+    test_router_country();
     test_targeted_firmware_scan();
     test_join_request();
     test_beacon_events();

@@ -74,10 +74,18 @@ def runtime(inputs, *, intel):
           "51c45e77ddad91a19e96dc8fb75295b2087c279940df2634b23baf71b6dea42c")
     fetch(inputs / "mesa-26.3.2.tar.xz", "https://archive.mesa3d.org/mesa-26.3.2.tar.xz",
           "a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d")
+    # The build supports Intel apps if this package is there.
+    package = inputs / "apple/RosettaUpdateAuto.pkg"
     if intel:
         fetch(inputs / "llvm-project-23.1.7.src.tar.xz",
               "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/llvm-project-23.1.7.src.tar.xz",
               "dad1251bcc0b96000c6dc68097b571b7de9794cb77c30c0adbd35d297de6923c")
+        # Rosetta 2 for 26B131, listed in https://swscan.apple.com/content/catalogs/others/index-rosettaupdateauto-1.sucatalog
+        fetch(package,
+              "https://swcdn.apple.com/content/downloads/12/32/142-52991-A_BIRZ7O16Y9/8ytqjji028dhsw6906iryimzipi6kkvcam/RosettaUpdateAuto.pkg",
+              "25f217b7682ee77d47757078a8cac78a8e4e8eb3ef3a04bddf8453cc0d914f6c")
+    else:
+        package.unlink(missing_ok=True)
     # GitHub's git archive has a top-level prefix. The runtime recipe expects the root tree.
     fetch(inputs / "tf-a-2.16.0.tar.gz",
           "https://codeload.github.com/ARM-software/arm-trusted-firmware/tar.gz/87cc230066271910096e025cf07376dba6c361d8",

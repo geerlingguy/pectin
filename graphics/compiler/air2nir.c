@@ -871,7 +871,10 @@ bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md)
          /* an argument buffer (air.indirect_buffer) is bound like any buffer; the pointers in it are
           * GPU addresses (AV_PTR_GLOBAL) */
          int as = md_find(ops, n, "air.address_space");
-         const int64_t space = as >= 0 ? md_int(ops[as + 1], 0) : -1;
+         /* The iOS simulator passes on functions without this entry. The argument's own
+          * pointer type carries the same number. */
+         const int64_t space = as >= 0 ? md_int(ops[as + 1], 0) :
+                               LLVMGetTypeKind(ty) == LLVMPointerTypeKind ? LLVMGetPointerAddressSpace(ty) : -1;
          /* constant buffers (addrspace 2) become UBOs; device buffers (addrspace 1)
           * become SSBOs in compute kernels (read+write) or UBOs in graphics stages;
           * threadgroup buffers (addrspace 3) map to compute shared memory. */

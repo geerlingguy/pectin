@@ -7,7 +7,7 @@
 #include "sand.h"
 enum mhe_status {
     MHE_OK,
-    MHE_SKIPPED,        // no picture to show, or the stream was closed
+    MHE_SKIPPED,        // no picture to show, no time for it, or the stream was closed
     MHE_LEADING,        // dropped by the standard: RASL after a random access point
     MHE_DAMAGED,        // this sample cannot be decoded
     MHE_NO_REFERENCE,   // dropped until the next random access picture
@@ -42,8 +42,15 @@ enum mhe_status mhe_parameters(struct mhe *e, const uint8_t *hvcc, size_t size);
 // and stays until a later key picture can go to the hardware again.
 // Takes over token on MHE_OK and calls emit for it exactly once. Any other
 // result: token untouched. One caller at a time.
-enum { MHE_HIDDEN = 1, MHE_ASYNCHRONOUS = 2, MHE_RESET = 4 };   // decode without a picture, return at once, first sample after a jump
-enum mhe_status mhe_decode(struct mhe *e, const uint8_t *sample, size_t size, void *token, unsigned flags);
+// shown: when the picture is due, in microseconds, or MHE_NO_TIME.
+enum {
+    MHE_HIDDEN = 1,         // decode without a picture
+    MHE_ASYNCHRONOUS = 2,   // return at once
+    MHE_RESET = 4,          // first sample after a jump
+    MHE_IN_TIME = 8         // for playback at normal speed: skip what there is no time for
+};
+#define MHE_NO_TIME INT64_MIN
+enum mhe_status mhe_decode(struct mhe *e, const uint8_t *sample, size_t size, void *token, int64_t shown, unsigned flags);
 void mhe_finish(struct mhe *e);     // returns when everything submitted was emitted
 // No emit after it returns, also when called from emit itself. Frees e.
 void mhe_destroy(struct mhe *e);

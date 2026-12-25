@@ -273,7 +273,7 @@ static void test_monitor_port_change() {
     CHECK("HDMI1 remains connected", probe(m, true, hdmi1) == Event::kNone);
 }
 
-/* Monitor answers but the firmware gives no framebuffer: retries every 5 s. */
+/* The monitor on an add-on's card stands in for one on this port. */
 static void test_stand_in() {
     uint8_t edid[128];
     make_head(edid, 0x5b11, 7u);
@@ -292,6 +292,11 @@ static void test_stand_in() {
     m.connected(card);
     CHECK("the card's monitor stands in", m.stand_in());
     CHECK("it stays", probe(m, true, card) == Event::kNone);
+    make_head(edid, 0x5b11, 8u);
+    const EdidId resized = edid_id_from(edid, kStandInPorts);
+    CHECK("another identity, seen once", probe(m, true, resized) == Event::kNone);
+    CHECK("another identity is another size", probe(m, true, resized) == Event::kChanged);
+    m.connected(card);
     CHECK("the same monitor on the Pi's port, seen once", probe(m, true, here) == Event::kNone);
     CHECK("the same monitor on the Pi's port is another one", probe(m, true, here) == Event::kChanged);
     m.connected(here);
@@ -303,6 +308,7 @@ static void test_stand_in() {
     CHECK("gone with the add-on", probe(m, false) == Event::kDisconnect && !m.stand_in());
 }
 
+/* Monitor answers but the firmware gives no framebuffer: retries every 5 s. */
 static void test_no_scanout_retry() {
     Monitor m;
     const EdidId a = id_of(1, 1);
@@ -373,11 +379,14 @@ static void test_notify_table() {
     CHECK("bad type rejected", t.register_port(&u1, 12, &p1, rel) == kRetBadArgument);
     CHECK("bad SetNotify type rejected", t.set_notify(&u1, 0x1000, 7, 12, mk) == kRetBadArgument);
     CHECK("register type 0", t.register_port(&u1, 0, &p1, rel) == kRetSuccess && nrel == 0);
-    CHECK("register type 1", t.register_port(&u1, 1, &p2, rel) == kRetSuccess);
+    CHECK("register type 5", t.register_port(&u1, 5, &p2, rel) == kRetSuccess);
     CHECK("type 2 SetNotify accepted, not armed", t.set_notify(&u1, 0x2000, 8, 2, mk) == kRetSuccess && made == 0);
-    CHECK("arm vsync (type 1)", t.set_notify(&u1, 0x2000, 8, 1, mk) == kRetSuccess && made == 1);
+    CHECK("type 1 (power) SetNotify accepted, never sent a vsync",
+          t.set_notify(&u1, 0x2000, 8, 1, mk) == kRetSuccess && made == 0 &&
+          t.for_each_vsync([&](NotifyClient<FakePort> &) {}) == 0);
+    CHECK("arm vsync (type 5)", t.set_notify(&u1, 0x2000, 8, 5, mk) == kRetSuccess && made == 1);
     CHECK("one armed vsync callout", t.for_each_vsync([&](NotifyClient<FakePort> &) {}) == 1);
-    CHECK("disarm vsync (type 1)", t.set_notify(&u1, 0, 0, 1, mk) == kRetSuccess && t.for_each_vsync([&](NotifyClient<FakePort> &) {}) == 0);
+    CHECK("disarm vsync (type 5)", t.set_notify(&u1, 0, 0, 5, mk) == kRetSuccess && t.for_each_vsync([&](NotifyClient<FakePort> &) {}) == 0);
     CHECK("arm hot-plug", t.set_notify(&u1, 0x1000, 7, 0, mk) == kRetSuccess && made == 2);
     NotifyClient<FakePort> *e = t.find(&u1);
     CHECK("async ref built from port/cb/refcon", e && e->hotplug_ref[0] == 1u && e->hotplug_ref[1] == 0x1000 && e->hotplug_ref[2] == 7);

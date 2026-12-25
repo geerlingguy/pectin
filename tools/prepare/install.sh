@@ -70,12 +70,13 @@ if [ "$#" = 12 ]; then
     rosetta=$preboot/Cryptexes/Rosetta
     caches=System/Library/dyld
     mkdir -p "$rosetta/$caches"
-    chown -R 0:0 translations
-    chmod 755 translations/*
     tar -C "$intel" --exclude "./$caches/*" -cf - . | tar -C "$rosetta" -xpf -
     for file in "$intel/$caches"/dyld_shared_cache_x86_64* translations/aot_shared_cache.*; do
         ditto "$file" "$rosetta/$caches/${file##*/}"
     done
+    # In the source folder, root would own them and the installer could not delete them.
+    chown 0:0 "$rosetta/$caches"/aot_shared_cache.*
+    chmod 755 "$rosetta/$caches"/aot_shared_cache.*
     [ -s "$rosetta/$caches/dyld_shared_cache_x86_64" ] && [ -s "$rosetta/$caches/aot_shared_cache.0" ]
 fi
 

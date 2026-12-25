@@ -445,8 +445,7 @@ const char *read_firmware_fdt() noexcept {
             kpi_IORegistryEntry_setPropStr(pe,"Pi5HEVCSibling",desc);
         if (auto *pe=kpi_IOService_getPlatform())
             kpi_IORegistryEntry_setPropU64(pe,"Pi5HEVCReason",reason,32u);
-        const auto pi=valid && hevc::text(tree.get("","compatible"),"raspberrypi,5-model-b\0brcm,bcm2712");
-        __atomic_store_n(&hevc::identity_valid, valid ? (pi ? 2u : 1u) : 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&hevc::identity_valid, valid ? 1u : 0u, __ATOMIC_RELEASE);
         if (auto *pe=kpi_IOService_getPlatform())
             kpi_IORegistryEntry_setPropU64(pe,"Pi5HEVCTreeOK",valid ? 1u : 0u,32u);
         klog("[pectin:hevc] fdt=0x%x domain=%u reset=%u pisp-share=%u power/owner unknown\n",

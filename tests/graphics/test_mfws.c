@@ -1334,6 +1334,61 @@ coverage_test(uint32_t conn, int hardware)
    return coverage_grid(conn, hardware, 64, 64) || coverage_grid(conn, hardware, 448, 128);
 }
 
+/* SwiftUI interpolates its gradients in a perceptual colour space. The colour program of the ramp turns them into the
+ * target's colours, without the alpha that the ramp is multiplied with. */
+static int
+gradient_program(uint32_t conn, int hardware)
+{
+   enum { n = 64, ramp = 256 };
+   struct mf_bo *src = mf_bo_create(&g_dev, 4096, "gradient ramp"), *dst = mf_bo_create(&g_dev, n * n * 4, "gradient");
+   if (!src || !dst) return 2;
+   /* cubes, a matrix whose rows add up to 1, the sRGB curve; 7 float4 per step */
+   static const float matrix[3][3] = { { 4.0f, -3.25f, 0.25f }, { -1.25f, 2.5f, -0.25f }, { 0.0f, -0.75f, 1.75f } };
+   float params[MFWS_CPROG_OPS][7][4] = { { { 3, 3, 3 } } };
+   for (int c = 0; c < 3; ++c) {
+      for (int k = 0; k < 3; ++k) params[1][k][c] = matrix[c][k];
+      const float curve[7] = { 1 / 2.4f, 1.13711902f, 0, 12.92f, 0.0031308f, -0.055f, 0 };
+      for (int k = 0; k < 7; ++k) params[2][k][c] = curve[k];
+   }
+   const float from[4] = { 0.95f, 0.85f, 0.8f, 1.0f }, to[4] = { 0.5f, 0.45f, 0.4f, 0.25f };
+   __fp16 *texel = src->map;
+   uint32_t ref[n * n];
+   for (int x = 0; x < ramp; ++x) {
+      const float t = (x + 0.5f) / ramp, a = from[3] + (to[3] - from[3]) * t;
+      for (int c = 0; c < 4; ++c) texel[4 * x + c] = (__fp16)((from[c] + (to[c] - from[c]) * t) * (c < 3 ? a : 1));
+   }
+   for (int x = 0; x < n; ++x) {
+      const float t = (x + 0.5f) / n, a = from[3] + (to[3] - from[3]) * t;
+      float linear[3], out[4] = { 0, 0, 0, a };
+      for (int c = 0; c < 3; ++c) { const float v = from[c] + (to[c] - from[c]) * t; linear[c] = v * v * v; }
+      for (int c = 0; c < 3; ++c) {
+         const float v = matrix[c][0] * linear[0] + matrix[c][1] * linear[1] + matrix[c][2] * linear[2], m = fabsf(v);
+         const float s = m < 0.0031308f ? 12.92f * m : 1.055f * powf(m, 1 / 2.4f) - 0.055f;
+         out[c] = fminf(fmaxf(copysignf(s, v), 0), 1) * a;
+      }
+      uint32_t p = 0;
+      for (int c = 0; c < 4; ++c) p |= (uint32_t)(out[c] * 255 + 0.5f) << (c < 3 ? 16 - 8 * c : 24);
+      for (int y = 0; y < n; ++y) ref[y * n + x] = p;
+   }
+   if (hardware && !g_dev.ops->bo_sync(g_dev.backend, src)) return 2;
+   struct mfws_surface t = surf(src, ramp, 1, ramp * 8, 8);
+   t.fmt = MFWS_FMT_RGBA16F_RAW;
+   t.normalized = t.linear = 1;
+   t.cprog = 2 | 1 << 5 | 6 << 10;
+   t.cparams = &params[0][0][0];
+   t.cclamp = 1;
+   const struct rtex image = { src->map, ramp, 1, ramp * 8, MFWS_FMT_RGBA16F_RAW, 1, 1 };
+   const struct rdraw draw = { .x1 = n, .y1 = n, .uv = { { 0, 0, 1, 1 } }, .col = { 1, 1, 1, 1 }, .op = MFWS_OP_IMG,
+      .in = { MFWS_IN_TEX }, .t = { &image } };
+   if (!gpu_rdraw(conn, surf(dst, n, n, n * 4, 4), &draw, &t)) return 2;
+   mfws_flush();
+   const int bad = hardware && compare_region("gradient with a colour program", dst->map, ref, n, 0, 0, n, n, 2) > 0;
+   mf_bo_destroy(&g_dev, src);
+   mf_bo_destroy(&g_dev, dst);
+   if (!bad) puts("PASS gradient with a colour program");
+   return bad;
+}
+
 /* Jobs with a large CPU texture take turns with a few upload buffers, each with the bytes of its draw. */
 /* the bytes that the last job names for one of its buffers */
 static uint32_t
@@ -1516,7 +1571,8 @@ main(int argc, char **argv)
    }
    if (hw && argc > 2 && !strcmp(argv[2], "--coverage")) return coverage_test(conn, 1);
    if (hw && argc > 2 && !strcmp(argv[2], "--short")) return short_draws(conn, 1);
-   if (!hw && coverage_test(conn, 0)) return 1;
+   if (hw && argc > 2 && !strcmp(argv[2], "--gradient")) return gradient_program(conn, 1);
+   if (!hw && (coverage_test(conn, 0) || gradient_program(conn, 0))) return 1;
    struct mf_bo *target = mf_bo_create(&g_dev, W * 4 * H, "target");
    struct mf_bo *tex = mf_bo_create(&g_dev, TW * 4 * TH, "tex");
    struct mf_bo *mask = mf_bo_create(&g_dev, TW * TH, "mask");

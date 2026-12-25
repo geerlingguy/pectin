@@ -2,27 +2,25 @@ import CryptoKit
 import Foundation
 
 public enum Requirements {
-    public static func missing(prebuilt: Bool) -> [String] {
+    public static func missing(prebuilt: Bool, intelApps: Bool) -> [String] {
         var tools = ["blacktop/tap/ipsw": "bin/ipsw", "python": "bin/python3"]
         if !prebuilt {
             tools.merge(["make": "bin/gmake", "meson": "bin/meson", "ninja": "bin/ninja",
                          "dtc": "bin/dtc", "llvm": "opt/llvm/bin/llvm-config",
                          "lld": "opt/lld/bin/ld64.lld", "aarch64-elf-gcc": "bin/aarch64-elf-gcc",
                          "aarch64-elf-binutils": "bin/aarch64-elf-objcopy"]) { a, _ in a }
-            // LLVM for Metal in Intel apps, built if this Mac has Rosetta 2.
-            if FileManager.default.fileExists(atPath: "/Library/Apple/usr/libexec/oah/libRosettaRuntime") {
-                tools["cmake"] = "bin/cmake"
-            }
+            // LLVM for Metal in Intel apps.
+            if intelApps { tools["cmake"] = "bin/cmake" }
         }
         return tools.compactMap { name, path in
             FileManager.default.isExecutableFile(atPath: "/opt/homebrew/" + path) ? nil : name
         }.sorted()
     }
 
-    public static func install(prebuilt: Bool) throws {
-        let tools = missing(prebuilt: prebuilt)
+    public static func install(prebuilt: Bool, intelApps: Bool) throws {
+        let tools = missing(prebuilt: prebuilt, intelApps: intelApps)
         if !tools.isEmpty { try Command.run("/opt/homebrew/bin/brew", ["install"] + tools) }
-        guard missing(prebuilt: prebuilt).isEmpty else { throw SetupError("Check your Homebrew installation.") }
+        guard missing(prebuilt: prebuilt, intelApps: intelApps).isEmpty else { throw SetupError("Check your Homebrew installation.") }
     }
 }
 

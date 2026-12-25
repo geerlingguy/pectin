@@ -14,32 +14,40 @@ static inline void unpack(const uint8_t *src, uint16_t *dst) {
         vst3q_u16(dst, s);
     }
 }
+// Row by row, although the picture is stored in columns of 128 bytes: written in
+// columns, every row is a new line and often a new page. Reading then jumps, so
+// the rows to come are fetched early.
+static inline void soon(const uint8_t *s) { __builtin_prefetch(s + 8 * 128); __builtin_prefetch(s + 8 * 128 + 64); }
 static void plane8(const uint8_t *src, uint32_t pitch, uint32_t x, uint32_t width,
                    uint8_t *dst, size_t stride, uint32_t rows) {
-    for (uint32_t end = x + width; x < end;) {
-        uint32_t in = x % 128, n = 128 - in < end - x ? 128 - in : end - x;
-        const uint8_t *s = src + (size_t)(x / 128) * pitch + in;
+    for (; rows; rows--, src += 128, dst += stride) {
         uint8_t *d = dst;
-        if (n == 128) for (uint32_t r = 0; r < rows; r++, s += 128, d += stride) vst1q_u8_x4(d, vld1q_u8_x4(s)), vst1q_u8_x4(d + 64, vld1q_u8_x4(s + 64));
-        else for (uint32_t r = 0; r < rows; r++, s += 128, d += stride) memcpy(d, s, n);
-        dst += n;
-        x += n;
+        for (uint32_t at = x, end = x + width, n; at < end; at += n, d += n) {
+            const uint32_t in = at % 128;
+            const uint8_t *s = src + (size_t)(at / 128) * pitch;
+            n = 128 - in < end - at ? 128 - in : end - at;
+            soon(s);
+            if (n == 128) vst1q_u8_x4(d, vld1q_u8_x4(s)), vst1q_u8_x4(d + 64, vld1q_u8_x4(s + 64));
+            else memcpy(d, s + in, n);
+        }
     }
 }
 static void plane10(const uint8_t *src, uint32_t pitch, uint32_t x, uint32_t width,
                     uint8_t *dst, size_t stride, uint32_t rows) {
-    for (uint32_t end = x + width; x < end;) {
-        uint32_t in = x % 96, n = 96 - in < end - x ? 96 - in : end - x;
-        const uint8_t *s = src + (size_t)(x / 96) * pitch;
+    for (; rows; rows--, src += 128, dst += stride) {
         uint8_t *d = dst;
-        if (n == 96) for (uint32_t r = 0; r < rows; r++, s += 128, d += stride) unpack(s, (uint16_t *)d);
-        else for (uint32_t r = 0; r < rows; r++, s += 128, d += stride) {
-            uint16_t row[96];
-            unpack(s, row);
-            memcpy(d, row + in, n * 2);
+        for (uint32_t at = x, end = x + width, n; at < end; at += n, d += n * 2) {
+            const uint32_t in = at % 96;
+            const uint8_t *s = src + (size_t)(at / 96) * pitch;
+            n = 96 - in < end - at ? 96 - in : end - at;
+            soon(s);
+            if (n == 96) unpack(s, (uint16_t *)d);
+            else {
+                uint16_t row[96];
+                unpack(s, row);
+                memcpy(d, row + in, n * 2);
+            }
         }
-        dst += n * 2;
-        x += n;
     }
 }
 bool sand_convert(const struct sand_picture *p, const struct sand_planes *o, uint32_t from, uint32_t to) {

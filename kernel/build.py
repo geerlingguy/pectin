@@ -86,16 +86,10 @@ def main():
     run("interfaces/build.py", "--kc-ref", translated, "--kc-in", shim,
         "--kc-out", drivers, "--build-dir", WORK / "objects")
     patch.finish(drivers, WORK / "vma2_arm64_e.img", linked)
-    usr = OUTPUT / "Library/Apple/usr"
-    # "make INTEL=" leaves out Intel apps, also on a Mac with Rosetta 2.
-    skip = os.environ.get("INTEL") == ""
-    if skip:
-        shutil.rmtree(usr, ignore_errors=True)
-    translators = [] if skip else adapt.install(adapt.MAC, usr)
-    if skip:
-        print("Building without support for Intel apps.")
-    elif not translators:
-        print("Rosetta 2 is not installed on this Mac. This build does not run Intel apps.")
+    with adapt.unpacked(APPLE / adapt.PACKAGE) as usr:
+        translators = adapt.install(usr, OUTPUT / "Library/Apple/usr")
+    if not translators:
+        print(f"Missing {APPLE / adapt.PACKAGE}. This build does not run Intel apps.")
     records = [] if os.environ.get("PECTIN_SETUP") == "1" else profile["records"]
     caches = [APPLE / (name + ".trustcache") for name in CACHES]
     common = ["--extra-args", profile["arguments"], "--sip-config", profile["configuration"],

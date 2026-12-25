@@ -1,6 +1,6 @@
 #pragma once
 
-#include "cyw43455_scan.hpp"
+#include "wifi_native_channels.hpp"
 
 namespace pectin::wifi::native {
 
@@ -33,7 +33,6 @@ struct WclScanRequest {
 };
 
 bool read_wcl_scan_request(ByteView wire, WclScanRequest &out) noexcept;
-unsigned wcl_primary_channel(uint16_t chanspec) noexcept;
 size_t write_wcl_beacon(const ScanBss &bss, uint8_t *destination, size_t capacity) noexcept;
 uint32_t wcl_scan_status(uint32_t firmware_status) noexcept;
 

@@ -1,8 +1,10 @@
 #include "engine.h"
+#include "pace.h"
 #include "../lib/hevcfe.h"
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 enum { JOBS = 64, SPARE = 8, EXTRA_FRAMES = 3, SLICE_US = 50000,
@@ -14,7 +16,7 @@ struct job {
     void *token;
     enum mhe_status status;
     bool hardware, hidden, asynchronous;
-    uint64_t serial;
+    uint64_t serial, since;         // since: when it was submitted
     uint32_t uses;                  // frames it writes or reads
     uint8_t frame, bitstream;
     uint32_t full_range;
@@ -52,6 +54,8 @@ struct mhe {
     unsigned epoch;                 // hardware jobs from before the last failure count no more
     unsigned falls, good;
     uint64_t last;                  // newest serial
+    struct pace pace;
+    uint64_t ready;                 // when the worker turned to the oldest job
     // Worker side.
     struct kept_list kept;
     void *software;
@@ -74,6 +78,7 @@ struct mhe {
 _Static_assert(offsetof(struct mhe, command.fifo) - offsetof(struct mhe, command.job) >= sizeof(struct mh_job), "layout");
 
 static void release(struct mhe *e);
+static uint64_t now_us(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000; }
 
 // ---- hvcC ----
 struct hvcc { const uint8_t *data; size_t size, at; unsigned arrays, left, type; };
@@ -333,6 +338,9 @@ static void finish_one(struct mhe *e) {
             e->busy[j->bitstream] = false;
             for (unsigned i = 0; i < MH_MAX_FRAMES; i++) if (j->uses >> i & 1) e->uses[i]--;
             if (++e->good >= GOOD && !e->forever) e->falls = 0;
+            const uint64_t now = now_us(), from = e->ready > j->since ? e->ready : j->since;
+            pace_took(&e->pace, (uint32_t)(now - from < UINT32_MAX ? now - from : UINT32_MAX));
+            e->ready = now;
             if (!e->soft && !j->overlap && e->software) {       // back in hardware for good
                 pthread_mutex_unlock(&e->lock);
                 close_software(e);
@@ -373,6 +381,7 @@ static void emit_one(struct mhe *e) {
     pthread_mutex_unlock(&e->lock);
     e->client.emit(e->client.context, j.token, j.status, j.taken, j.asynchronous);
     pthread_mutex_lock(&e->lock);
+    e->ready = now_us();            // the client may take its time
     e->pending--;
     pthread_cond_broadcast(&e->change);
 }
@@ -561,6 +570,7 @@ static enum mhe_status submit(struct mhe *e, const struct hfe_picture *p, unsign
     if (!r) {
         j.epoch = e->epoch;
         e->last = j.serial;
+        j.since = now_us();
         enqueue(e, &j);
         for (unsigned i = 0; i < MH_MAX_FRAMES; i++) e->uses[i] += j.uses >> i & 1;
     } else if (!e->orphans) e->busy[bitstream] = false;
@@ -646,17 +656,27 @@ static void never_again(struct mhe *e) {
     e->forever = true;
     pthread_mutex_unlock(&e->lock);
 }
-static enum mhe_status sample(struct mhe *e, struct kept *k, void *token, unsigned flags) {
+// e->lock held. Without temporal layers, the pictures nobody refers to can go.
+static bool too_much(struct mhe *e, const struct kept *k, int64_t at, unsigned flags) {
+    if (k->kind == KEPT_NONE || k->broken || !k->sets || e->soft) return false;
+    const bool layered = k->sets->layers > 1;
+    const unsigned level = layered ? k->temporal : k->disposable, before = e->pace.dropped;
+    if (at != MHE_NO_TIME) pace_seen(&e->pace, at, level);
+    const bool wanted = pace_wants(&e->pace, level, is_key(k), !layered || k->joins, flags & MHE_IN_TIME);
+    if (e->pace.dropped != before) e->client.note("highest layer in time", PACE_ALL - e->pace.dropped);
+    return !wanted;
+}
+static enum mhe_status sample(struct mhe *e, struct kept *k, void *token, unsigned flags, bool skip) {
     pthread_mutex_lock(&e->lock);
     if (flags & MHE_RESET) hfe_resync(&e->fe);
     int bitstream = -1;
-    while (!e->closing && !e->soft && bitstream < 0) {
+    while (!e->closing && !e->soft && !skip && bitstream < 0) {
         for (int i = 0; i < MH_MAX_BITSTREAMS && bitstream < 0; i++) if (!e->busy[i]) bitstream = i;
         if (bitstream < 0) progress(e);
     }
     if (e->closing) { pthread_mutex_unlock(&e->lock); return MHE_SKIPPED; }
-    const bool soft = e->soft;
-    if (!soft) e->busy[bitstream] = true;
+    const bool soft = e->soft, hard = !soft && !skip;
+    if (hard) e->busy[bitstream] = true;
     pthread_mutex_unlock(&e->lock);
 
     struct hfe_fifo fifo = {e->command.fifo, MHE_FIFO_LIMIT, 0};
@@ -670,7 +690,7 @@ static enum mhe_status sample(struct mhe *e, struct kept *k, void *token, unsign
         unsigned type = nal[0] >> 1 & 63;
         if ((nal[0] & 1) || nal[1] >> 3) continue;                      // other layers
         if (type < 32) {
-            if (r) continue;                                            // only the sets matter now
+            if (r || skip) continue;                                    // only the sets matter now
             if (done) { r = MHE_DAMAGED; continue; }                    // one picture per sample
             enum mhe_status s = slice(e, nal, n, (unsigned)bitstream, &bytes, &fifo);
             if (s == MHE_OK) building = true;
@@ -701,7 +721,7 @@ static enum mhe_status sample(struct mhe *e, struct kept *k, void *token, unsign
         return submit(e, &picture, (unsigned)bitstream, bytes, token, k, flags);
     }
     if (r) hfe_resync(&e->fe);
-    if (!soft) {
+    if (hard) {
         pthread_mutex_lock(&e->lock);
         if (!e->orphans) e->busy[bitstream] = false;
         pthread_mutex_unlock(&e->lock);
@@ -721,7 +741,7 @@ static bool may_return(struct mhe *e) {
     }
     return !e->forever && !e->orphans;
 }
-enum mhe_status mhe_decode(struct mhe *e, const uint8_t *data, size_t size, void *token, unsigned flags) {
+enum mhe_status mhe_decode(struct mhe *e, const uint8_t *data, size_t size, void *token, int64_t shown, unsigned flags) {
     pthread_mutex_lock(&e->lock);
     if (e->closing) { pthread_mutex_unlock(&e->lock); return MHE_SKIPPED; }
     e->references++;
@@ -753,13 +773,14 @@ enum mhe_status mhe_decode(struct mhe *e, const uint8_t *data, size_t size, void
         pthread_mutex_lock(&e->lock);
         const bool back = e->soft && is_key(k) && may_return(e);
         if (back) e->soft = false;
+        const bool skip = too_much(e, k, shown, flags);
         pthread_mutex_unlock(&e->lock);
         if (back) {
             hfe_resync(&e->fe);
             // The pictures leading a CRA refer to ones the hardware never saw.
             e->overlap = k->kind == KEPT_CRA && !k->reset;
         }
-        r = sample(e, k, token, flags);
+        r = sample(e, k, token, flags, skip);
         if (back && !r) e->client.note("hardware again", 0);
     }
     // Refused and skipped samples wait their turn behind the pictures before

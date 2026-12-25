@@ -1,6 +1,7 @@
 import Foundation
 import PectinSetup
 
+let rosettaLicense = "https://www.apple.com/legal/sla/docs/macOS27.pdf"
 let usage = """
 Usage: ./pectin-prepare [options]
        ./pectin-prepare build [options]
@@ -19,6 +20,8 @@ Usage: ./pectin-prepare [options]
   --uart-log MODE               UART logging: brief (default), verbose, firmware, or off
   --uart-console PORT           UART connector: debug (UART10) or header (40-pin GPIO14/15)
   --fan-curve MODE              Fan curve: default (firmware) or quiet (55/65/72/78 °C)
+  --intel-apps                  Run Intel apps with Apple's Rosetta 2 (about 6 GB, drives of at least 64 GB)
+                                License: \(rosettaLicense)
   --disk diskN                  Select a whole drive or SD card
   --skip-verify                 Skip drive read-back after writing and syncing
   --help                        Show this message
@@ -115,6 +118,7 @@ func run(_ args: [String]) throws {
     var verify = true
     var autoLogin = false
     var ssh = false
+    var intelApps = false
     while let key = rest.popFirst() {
         if action == "prepare", key == "--skip-verify", verify {
             verify = false
@@ -126,6 +130,10 @@ func run(_ args: [String]) throws {
         }
         if action == "prepare", key == "--ssh", !ssh {
             ssh = true
+            continue
+        }
+        if action != "remove-installer-volumes", key == "--intel-apps", !intelApps {
+            intelApps = true
             continue
         }
         guard allowed.contains(key), options[key] == nil, let value = rest.popFirst(),
@@ -165,7 +173,7 @@ func run(_ args: [String]) throws {
             guard let match = drives.first(where: { $0.name == name }) else { throw SetupError("Ineligible destination \(name).") }
             return match
         }
-        return try drives[pick("Choose a drive or SD card", drives.map(\.label), defaultFirst: false)]
+        return try drives[pick("Which drive or SD card do you want to use?", drives.map(\.label), defaultFirst: false)]
     }
 
     if action == "remove-installer-volumes" {
@@ -183,20 +191,31 @@ func run(_ args: [String]) throws {
         throw SetupError("Install Homebrew from https://brew.sh and run this command again.")
     }
     let runtime = options["--runtime"].map(file)
-    let tools = Requirements.missing(prebuilt: runtime != nil)
-    if !tools.isEmpty {
+    func installTools() throws {
+        let tools = Requirements.missing(prebuilt: runtime != nil, intelApps: intelApps)
+        if tools.isEmpty { return }
         print("Required tools: brew install " + tools.joined(separator: " "))
         guard try ask("Install these tools now? [y/N]").lowercased() == "y" else { throw SetupError("Cancelled.") }
-        try Requirements.install(prebuilt: runtime != nil)
+        try Requirements.install(prebuilt: runtime != nil, intelApps: intelApps)
     }
+    func chooseIntelApps() throws {
+        if !intelApps && isatty(STDIN_FILENO) == 1 {
+            intelApps = try pick("Do you want to run Intel apps on the Pi?", [
+                "No",
+                "Yes, with Apple's Rosetta 2 (about 6 GB)\n     License: \(rosettaLicense)"
+            ]) == 1
+        }
+        try installTools()
+    }
+    try installTools()
     let releases = Catalog.releases
     var selected: Release?
     var local = options["--ipsw"]
     if let build = options["--build"] {
         selected = try Catalog.resolve(build)
     } else if local == nil && options["--downloads"] == nil {
-        let index = try pick("Choose macOS", releases.map(\.label) + ["Use a local IPSW"])
-        if index == releases.count { local = try ask("IPSW path:") }
+        let index = try pick("Which macOS do you want to install?", releases.map(\.label) + ["An IPSW file I already have"])
+        if index == releases.count { local = try ask("Where is the IPSW file?") }
         else { selected = releases[index] }
     }
     let release: Release
@@ -209,40 +228,46 @@ func run(_ args: [String]) throws {
     } else {
         guard let choice = selected ?? releases.first else { throw SetupError("No supported releases.") }
         release = choice
-        let path = try options["--downloads"] ?? ask("Download directory [~/Downloads]:")
+        let path = try options["--downloads"] ?? ask("Where should the download be saved? [~/Downloads]")
         print("Downloading or verifying \(release.label)…")
         archive = try release.download(to: file(path.isEmpty ? "~/Downloads" : path))
     }
     let request = Preparation(release: release, archive: archive, runtime: runtime)
     if action == "build" {
-        try request.assemble(for: nil, account: nil) { _ in }
+        try chooseIntelApps()
+        try request.assemble(for: nil, account: nil, intelApps: intelApps) { _ in }
         return
     }
     var sshKey = try options["--ssh-key"].map { try validatedSSHPublicKey(file($0)) }
     let sources = [archive] + [runtime, sshKey].compactMap { $0 }
     let drive = try selectDrive(sources)
+    if drive.bytes >= Drive.minimumBytes(intelApps: true) { try chooseIntelApps() }
+    else if intelApps { throw SetupError("--intel-apps requires a drive of at least 64 GB.") }
     var account = options["--account"]
     if account == nil && isatty(STDIN_FILENO) == 1 {
-        if try pick("Account setup", ["Apple Setup Assistant on first boot", "Create an administrator now"]) == 1 {
-            account = try ask("Short account name:")
+        if try pick("How do you want to create your account?", [
+            "On the Pi, with Apple's Setup Assistant",
+            "Now, as an administrator"
+        ]) == 1 {
+            account = try ask("What should the short account name be?")
             guard account?.isEmpty == false else { throw SetupError("An account name is required.") }
-            autoLogin = try pick("Sign in at startup", [
-                "Require a password",
-                "Sign in automatically (anyone with the drive can access the account and recover its password)"
+            autoLogin = try pick("Do you want the Pi to sign in automatically?", [
+                "No, ask for the password",
+                "Yes (anyone with the drive can access the account and recover its password)"
             ]) == 1
         }
         if !ssh {
-            ssh = try pick("Remote Login on the Pi", ["Keep SSH off", "Enable SSH over the network"]) == 1
+            ssh = try pick("Do you want to turn on Remote Login (SSH)?", ["No", "Yes"]) == 1
         }
     }
     if let user = account, ssh, sshKey == nil && isatty(STDIN_FILENO) == 1 {
         let keys = discoveredSSHPublicKeys()
-        let items = ["None (password login only)"]
+        let items = ["None, use only the password"]
             + keys.map { "~/.ssh/\($0.lastPathComponent)" }
-            + ["Enter another public key path"]
-        let choice = try pick("SSH public key for \(user)", items)
+            + ["Another key"]
+        let choice = try pick("Which SSH public key do you want to add for \(user)?", items)
         if choice == items.count - 1 {
-            let path = try ask("Public key path (.pub):")
+            let path = try ask("Where is the public key file (.pub)?")
             guard !path.isEmpty else { throw SetupError("A public key path is required.") }
             sshKey = try validatedSSHPublicKey(file(path))
         } else if choice > 0 {
@@ -252,8 +277,8 @@ func run(_ args: [String]) throws {
     var hdmiBoot = options["--hdmi-boot"] ?? "logo"
     if options["--hdmi-boot"] == nil && isatty(STDIN_FILENO) == 1 {
         let modes = ["logo", "verbose"]
-        let choice = try pick("HDMI startup display", [
-            "pectin logo (default)",
+        let choice = try pick("What should the display show while the Pi starts?", [
+            "Pectin logo",
             "Verbose kernel text (-v)"
         ])
         hdmiBoot = modes[choice]
@@ -262,18 +287,18 @@ func run(_ args: [String]) throws {
     if options["--uart-log"] == nil && isatty(STDIN_FILENO) == 1 {
         if hdmiBoot == "verbose" {
             let modes = ["brief", "firmware", "off"]
-            let choice = try pick("UART logging (macOS kernel text is on HDMI)", [
-                "Brief startup errors (default)",
-                "Brief errors + Pi firmware logs",
-                "Off"
+            let choice = try pick("What should be logged over UART (serial port)?", [
+                "Only startup errors (best choice if you're not sure)",
+                "Startup errors and Pi firmware logs (for troubleshooting with a serial cable)",
+                "Nothing"
             ])
             uartLog = modes[choice]
         } else {
             let modes = ["brief", "verbose", "off"]
-            let choice = try pick("UART logging", [
-                "Brief startup errors (default)",
-                "Full kernel and firmware logs",
-                "Off"
+            let choice = try pick("What should be logged over UART (serial port)?", [
+                "Only startup errors (best choice if you're not sure)",
+                "All kernel and firmware logs (for troubleshooting with a serial cable)",
+                "Nothing"
             ])
             uartLog = modes[choice]
         }
@@ -284,9 +309,9 @@ func run(_ args: [String]) throws {
     var uartConsole = options["--uart-console"] ?? "debug"
     if (uartLog == "verbose" || uartLog == "firmware") && options["--uart-console"] == nil && isatty(STDIN_FILENO) == 1 {
         let ports = ["debug", "header"]
-        let choice = try pick("UART connector", [
-            "Dedicated debug connector (UART10)",
-            "40-pin GPIO header (pins 6/8/10, disables UART0 for apps)"
+        let choice = try pick("Which UART connector do you want to use?", [
+            "Debug connector (UART10)",
+            "40-pin GPIO header, pins 6, 8 and 10 (apps can't use UART0)"
         ])
         uartConsole = ports[choice]
     }
@@ -296,9 +321,9 @@ func run(_ args: [String]) throws {
     var fanCurve = options["--fan-curve"] ?? "default"
     if options["--fan-curve"] == nil && isatty(STDIN_FILENO) == 1 {
         let curves = ["default", "quiet"]
-        let choice = try pick("Fan curve", [
-            "Stock firmware curve (50/60/67.5/75 °C)",
-            "Quieter curve (55/65/72/78 °C)"
+        let choice = try pick("Which fan curve do you want to use?", [
+            "Standard (50/60/67.5/75 °C)",
+            "Quieter (55/65/72/78 °C)"
         ])
         fanCurve = curves[choice]
     }
@@ -311,9 +336,11 @@ func run(_ args: [String]) throws {
     else if uartLog == "off" { print("UART logging: off.") }
     if uartConsole == "header" { print("UART connector: 40-pin GPIO header (GPIO14/15; UART0 disabled for apps).") }
     if fanCurve == "quiet" { print("Fan curve: quieter curve (55/65/72/78 °C).") }
+    if intelApps { print("Intel apps: included, with Rosetta 2.") }
     print("Preparing \(release.label) for Raspberry Pi. The drive hasn't been changed.")
     try request.assemble(for: drive, account: account, autoLogin: autoLogin, ssh: ssh, sshKey: sshKey,
-                         hdmiBoot: hdmiBoot, uartLog: uartLog, uartConsole: uartConsole, fanCurve: fanCurve) { plan in
+                         hdmiBoot: hdmiBoot, uartLog: uartLog, uartConsole: uartConsole, fanCurve: fanCurve,
+                         intelApps: intelApps) { plan in
         guard try Drive.list(protecting: sources + [file(".")]).contains(drive) else {
             throw SetupError("The destination changed. Start over.")
         }

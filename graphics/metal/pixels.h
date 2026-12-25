@@ -5,28 +5,9 @@
 #include <stdint.h>
 #include <string.h>
 
-typedef struct {
-    size_t width, height;
-} PectinBlock;
-
-// Texels per block. MTLPixelFormatASTC_4x4_sRGB (186) to ASTC_12x12_sRGB (200) and
-// MTLPixelFormatASTC_4x4_LDR (204) to ASTC_12x12_LDR (218); 191 and 209 are unused.
-static inline PectinBlock pectin_block(size_t format) {
-    static const PectinBlock astc[] = {
-        {4, 4}, {5, 4}, {5, 5}, {6, 5}, {6, 6}, {1, 1}, {8, 5}, {8, 6},
-        {8, 8}, {10, 5}, {10, 6}, {10, 8}, {10, 10}, {12, 10}, {12, 12},
-    };
-    if (format >= 186 && format <= 200) return astc[format - 186];
-    if (format >= 204 && format <= 218) return astc[format - 204];
-    return (PectinBlock){1, 1};
-}
-
-static inline bool pectin_compressed(size_t format) {
-    return pectin_block(format).width > 1;
-}
-
-static inline bool pectin_same_block(size_t a, size_t b) {
-    return pectin_block(a).width == pectin_block(b).width && pectin_block(a).height == pectin_block(b).height;
+// MTLPixelFormatASTC_8x8_sRGB and MTLPixelFormatASTC_8x8_LDR.
+static inline size_t pectin_block_side(size_t format) {
+    return format == 194 || format == 212 ? 8 : 1;
 }
 
 static inline size_t pectin_blocks(size_t extent, size_t side) {
@@ -43,7 +24,7 @@ static inline size_t pectin_bpp(size_t format) {
         format == 240 || format == 241 || format == 501 || format == 505 || format == 562) return 2;
     if ((format >= 103 && format <= 105) || format == 110 || (format >= 112 && format <= 115) ||
         format == 260 || format == 552 || format == 553) return 8;
-    if (pectin_compressed(format)) return 16; // bytes per compressed block
+    if (pectin_block_side(format) > 1) return 16; // bytes per compressed block
     if (format >= 123 && format <= 125) return 16;
     return 4;
 }

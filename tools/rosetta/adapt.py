@@ -1,4 +1,4 @@
-"""Adapt the Mac's own copy of Rosetta 2 to the Cortex-A76.
+"""Adapt Apple's Rosetta 2 to the Cortex-A76.
 
 Apple cores have a mode for x86 floating point that the Cortex-A76 lacks. The patch makes both translators,
 the one for programs and the one that runs ahead of time, replace the instructions that need it, see hook.c.
@@ -14,9 +14,10 @@ import subprocess
 import tempfile
 
 HERE = Path(__file__).resolve().parent
-MAC = Path("/Library/Apple/usr")
 RUNTIME, AOT = FILES = ("libexec/oah/libRosettaRuntime", "lib/libRosettaAot.dylib")
 LINKS = ("runtime", "debugserver", "translate_tool")
+PACKAGE = "RosettaUpdateAuto.pkg"
+HELPER = "usr/libexec/rosetta/oahd-helper"
 
 # emit_word, with None for the call that grows the buffer. The hook replaces the first instruction.
 EMIT_WORD = [
@@ -74,7 +75,7 @@ def patch(data):
     pattern = b"".join(rb"[\s\S]{3}[\x94-\x97]" if word is None else re.escape(struct.pack("<I", word)) for word in EMIT_WORD)
     found = [match.start() - start for match in re.finditer(pattern, data[:start + sections_end]) if match.start() >= start]
     if len(found) != 1 or found[0] % 4:
-        raise ValueError("Unknown version of Rosetta. Update macOS on this Mac")
+        raise ValueError("Unknown version of Rosetta")
     emit_word, address = found[0], (sections_end + 15) & ~15
     code = hook(address, emit_word)
     end = address + len(code)
@@ -87,9 +88,19 @@ def patch(data):
 
 
 def translators(usr):
-    """The two files that contain a translator, or none if Rosetta is not installed there."""
+    """The two files that contain a translator, or none if they are missing."""
     files = [usr / name for name in FILES]
     return files if all(path.is_file() for path in files) else []
+
+
+@contextmanager
+def unpacked(package):
+    """The /Library/Apple/usr folder in Apple's package, or an empty one without the package."""
+    with tempfile.TemporaryDirectory() as directory:
+        contents = Path(directory) / "contents"
+        if package.is_file():
+            subprocess.run(["pkgutil", "--expand-full", package, contents], check=True)
+        yield contents / PACKAGE / "Payload/Library/Apple/usr"
 
 
 def install(source, target):
@@ -102,7 +113,9 @@ def install(source, target):
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_bytes(patch((source / name).read_bytes()))
         output.chmod(0o755)
-        subprocess.run(["codesign", "-f", "-s", "-", "--preserve-metadata=identifier", output], check=True, capture_output=True)
+        # libRosettaRuntime names no macOS version, so codesign on macOS 15 would put a SHA-1 signature first.
+        # The kernel's trust cache takes the first one, but macOS uses SHA-256.
+        subprocess.run(["codesign", "-f", "-s", "-", "--digest-algorithm=sha256", "--preserve-metadata=identifier", output], check=True, capture_output=True)
     for name in LINKS:
         (target / "libexec/oah" / name).symlink_to("/usr/libexec/rosetta/" + name)
     return translators(target)
@@ -139,18 +152,18 @@ def copy_libraries(intel, target):
             job.result()
 
 
-def translate(dyld, usr, target):
-    """Translate the x86_64 system libraries with the Mac's own helper and the patched translator in usr."""
+def translate(dyld, system, usr, target):
+    """Translate the x86_64 system libraries with the helper in macOS for the Pi and the patched translator in usr."""
     libraries = sorted(path for path in dyld.glob("dyld_shared_cache_x86_64*") if path.suffix not in (".atlas", ".map"))
     if not libraries:
         raise ValueError("Missing the Intel system libraries")
     target.mkdir()
     with tempfile.TemporaryDirectory(dir=target.parent) as directory, ThreadPoolExecutor(4) as pool:
         helper = Path(directory) / "oahd-helper"
-        shutil.copyfile("/usr/libexec/rosetta/oahd-helper", helper)
+        shutil.copyfile(system / HELPER, helper)
         shutil.copyfile(usr / AOT, helper.with_name("translator.dylib"))
         helper.chmod(0o755)
-        for command in (["install_name_tool", "-change", MAC / AOT, "@executable_path/translator.dylib"],
+        for command in (["install_name_tool", "-change", "/Library/Apple/usr/" + AOT, "@executable_path/translator.dylib"],
                         ["codesign", "-f", "-s", "-"]):
             subprocess.run([*command, helper], check=True, capture_output=True)
         jobs = []

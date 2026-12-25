@@ -1,5 +1,5 @@
-// Constants that end with their buffer. V3D fetches the word after the last one a shader reads, so the page behind
-// the buffer must be mapped. Every second buffer is freed first, which leaves nothing behind the others.
+// Constants at the end of a buffer and just past it, where Apple's GPUs read 0. V3D also fetches the next word, so the
+// page behind the buffer must be mapped. Every second buffer is freed first, which leaves nothing behind the others.
 // clang -fobjc-arc -framework Foundation -framework Metal prefetch.m -o prefetch
 // ./prefetch [part of the GPU's name]
 #import <Foundation/Foundation.h>
@@ -10,7 +10,7 @@ enum { Bytes = 256 * 1024, Buffers = 64 };
 static NSString *const source = @"#include <metal_stdlib>\n"
 "using namespace metal;\n"
 "kernel void run(constant uint4 *in [[buffer(0)]], device uint4 *out [[buffer(1)]],\n"
-"                uint i [[thread_position_in_grid]]) { out[i] = in[16383] + i; }\n";
+"                uint i [[thread_position_in_grid]]) { out[i] = in[16383] + in[16384] + i; }\n";
 
 int main(int argc, char **argv) { @autoreleasepool {
     id<MTLDevice> device = nil;

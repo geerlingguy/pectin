@@ -18,7 +18,10 @@ import apfs
 import layout
 import prepare
 import restore
+import sources
 from rosetta import adapt
+
+ROSETTA = prepare.ROOT / "inputs/apple" / adapt.PACKAGE
 
 
 class Tests(unittest.TestCase):
@@ -65,7 +68,7 @@ class Tests(unittest.TestCase):
             progress.stream("Extracting", io.BytesIO(b"short"), 100, out.write)
 
     def test_map(self):
-        for size in (32_000_000_000, 123_060_879_360, 64 << 30, 512_110_190_592, 4_000_000_000_000):
+        for size in (layout.MIN_DRIVE, 123_060_879_360, 64 << 30, 512_110_190_592, 4_000_000_000_000):
             root = uuid4()
             start, end, parts = layout.partition_map(size, root)
             self.assertEqual(start[510:512], b"\x55\xaa")
@@ -88,7 +91,7 @@ class Tests(unittest.TestCase):
             gap = size - len(end) - parts[-1][3]
             self.assertGreaterEqual(gap, 0)
             self.assertLess(gap, 1 << 20)
-        for bad in [4 << 30, (40 << 30) + 1]:
+        for bad in [4 << 30, layout.MIN_DRIVE - 512, layout.MIN_DRIVE + 1]:
             with self.assertRaises(ValueError):
                 layout.partition_map(bad, uuid4())
 
@@ -154,7 +157,7 @@ class Tests(unittest.TestCase):
         source = Path(__file__).with_name("install.sh").read_text()
         start = source.index('if [ "$#" = 12 ]; then')
         section = source[start:source.index("\nfi\n", start) + 4]
-        script = "notice() { :; }\nchown() { :; }\ndata=Data preboot=Preboot intel=Intel\n" + section
+        script = "notice() { :; }\nchown() { echo \"$@\" >> owners; }\ndata=Data preboot=Preboot intel=Intel\n" + section
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             caches = Path("System/Library/dyld")
@@ -178,6 +181,10 @@ class Tests(unittest.TestCase):
             self.assertEqual({p.name: p.read_text() for p in (rosetta / caches).iterdir()},
                              {"dyld_shared_cache_x86_64": "libraries", "aot_shared_cache.0": "adapted"})
             self.assertEqual((rosetta / "usr/lib/test.dylib").read_text(), "library")
+            self.assertEqual((rosetta / caches / "aot_shared_cache.0").stat().st_mode & 0o777, 0o755)
+            owners = (root / "owners").read_text()
+            self.assertNotRegex(owners, r"(^|\s)(translations|rosetta)")
+            self.assertIn(f"{rosetta.relative_to(root) / caches}/aot_shared_cache.0", owners)
             usr = root / "Data/Library/Apple/usr"
             self.assertEqual(len(adapt.translators(usr)), 2)
             self.assertTrue((usr / "libexec/oah/runtime").is_symlink())
@@ -185,7 +192,34 @@ class Tests(unittest.TestCase):
             subprocess.run(["/bin/sh", "-eu", "-c", script, "install", *map(str, range(10))], cwd=root, check=True)
             self.assertFalse((root / "Preboot/Cryptexes").exists())
 
-    def test_rosetta_needs_a_large_drive(self):
+    @unittest.skipUnless(ROSETTA.is_file(), "Rosetta is not downloaded")
+    def test_rosetta_has_only_a_sha256_signature(self):
+        with tempfile.TemporaryDirectory() as tmp, adapt.unpacked(ROSETTA) as usr:
+            for path in adapt.install(usr, Path(tmp) / "usr"):
+                text = subprocess.run(["codesign", "-dvvv", path], check=True, capture_output=True, text=True).stderr
+                self.assertIn("\nHash choices=sha256\n", text)
+
+    def test_intel_apps_need_a_matching_runtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            command = ["prepare.py", "--build", "26B131", "--ipsw", tmp, "--work", tmp, "--intel-apps", "--runtime", tmp]
+            with patch.object(prepare.sys, "argv", command), self.assertRaisesRegex(ValueError, "does not support Intel apps"):
+                prepare.main()
+
+    def test_rosetta_is_only_there_if_wanted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp) / "apple" / adapt.PACKAGE
+            package.parent.mkdir()
+            (Path(tmp) / "pydeps").mkdir()
+            (Path(tmp) / "pydeps/.ready").touch()
+            for intel in (True, False):
+                package.touch()
+                with patch.object(sources, "fetch") as fetch:
+                    sources.runtime(Path(tmp), intel=intel)
+                self.assertEqual(package in [call.args[0] for call in fetch.call_args_list], intel)
+                self.assertEqual(package.exists(), intel)
+        self.assertNotEqual(prepare.source_key("26B131", True), prepare.source_key("26B131", False))
+
+    def test_rosetta_is_optional(self):
         with tempfile.TemporaryDirectory() as tmp:
             runtime = Path(tmp) / "runtime"
             (runtime / "BOOT").mkdir(parents=True)
@@ -197,15 +231,15 @@ class Tests(unittest.TestCase):
                 (usr / name).write_bytes(b"translator")
             self.assertEqual({p for p in prepare.receipt(runtime, "26B131")["sha256"] if p.startswith("Library/Apple")},
                              {"Library/Apple/usr/" + name for name in adapt.FILES})
-            for size, expected in [(32_000_000_000, 0), (64_000_000_000, 1)]:
-                work = Path(tmp) / str(size)
+            for intel in (False, True):
+                work = Path(tmp) / str(intel)
                 work.mkdir()
                 with patch.object(layout, "volume"), patch.object(layout.apfs, "iboot"), \
                      patch.object(layout, "rosetta", side_effect=InterruptedError) as rosetta, \
                      patch.object(layout.apfs, "system", side_effect=InterruptedError):
                     with self.assertRaises(InterruptedError):
-                        layout.assemble(work, None, runtime, size, None)
-                self.assertEqual(rosetta.call_count, expected)
+                        layout.assemble(work, None, runtime, 64_000_000_000, None, intel=intel)
+                self.assertEqual(rosetta.call_count, intel)
 
     def test_installed_boot_files(self):
         with tempfile.TemporaryDirectory() as tmp:

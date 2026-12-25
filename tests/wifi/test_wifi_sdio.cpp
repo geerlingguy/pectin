@@ -71,6 +71,26 @@ void native_rssi_response() {
           bytes[native::kRssiBytes] == 0x5a);
 }
 
+void native_link_quality_report() {
+    uint8_t event[native::kLinkQualityBytes];
+    std::memset(event, 0x5a, sizeof(event));
+    CHECK(native::write_link_quality(event, {-63, -92, 7, 9}));
+    // WCLNetManager::handleLqmUpdate reads these fields to keep the connection.
+    CHECK(sizeof(event) == 592 && event[560] && event[561]);
+    CHECK(event[128] && load_le32(event + 120) != 0);
+    CHECK(load_le32(event + 108) == 7 && load_le32(event + 100) == 0 && load_le32(event + 116) == 9);
+    CHECK(event[0] == 1 && load_le32(event + 4) == 0xffffffc1);
+    CHECK(event[11] == 1 && load_le16(event + 12) == 29);
+    CHECK(event[14] == 1 && load_le16(event + 16) == 0xffa4);
+    // Unknown fields stay empty, so macOS does not take them for measurements.
+    CHECK(event[8] == 0 && event[18] == 0 && event[164] == 0 && event[400] == 0 && event[420] == 0);
+
+    CHECK(native::write_link_quality(event, {-63, 0, 0, 0}));
+    CHECK(event[11] == 0 && event[14] == 0 && load_le32(event + 108) == 0 && load_le32(event + 116) == 0);
+    CHECK(!native::write_link_quality(event, {0, -92, 1, 1}) && !native::write_link_quality(event, {-128, -92, 1, 1}));
+    for (const auto byte : event) CHECK(byte == 0);
+}
+
 void firmware_roam_bss() {
     constexpr uint8_t ssid[]{'P', 'i', '5'};
     constexpr uint8_t peer[]{2, 0x7a, 0xa4, 0x93, 0xcd, 0xe2};
@@ -107,6 +127,7 @@ void firmware_roam_bss() {
 
 void station_frames() {
     native_rssi_response();
+    native_link_quality_report();
     native_availability_and_card_capabilities();
     firmware_roam_bss();
     const uint8_t ssid[]{'P', 'i', 0x20, '5'};

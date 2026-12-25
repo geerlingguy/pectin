@@ -55,8 +55,12 @@ public:
     uint16_t last_disconnect_reason() const noexcept { return last_disconnect_reason_; }
     bool last_disconnect_deauth() const noexcept { return last_disconnect_deauth_; }
     bool read_rssi(int16_t &dbm) noexcept;
+    // The firmware still holds the association, so it received a beacon within its beacon timeout.
+    bool confirms_peer() noexcept;
     bool read_noise(int16_t &dbm) noexcept;
     bool read_rate(uint32_t &mbps) noexcept;
+    bool read_nrate(uint32_t &word) noexcept;
+    bool read_chanspec(uint16_t &chanspec) noexcept;
     bool set_country(const char country[3]) noexcept;
     bool set_radio_power(bool on) noexcept;
     void log_current_peer() noexcept;
@@ -110,6 +114,7 @@ private:
     unsigned station_ssid_bytes_ = 0;
     uint32_t mgmt_id_ = 0;
     bool pairwise_key_ = false;
+    bool nrate_refused_ = false;
     uint8_t group_keys_ = 0;
     ScanReport scan_report_ = nullptr;
     void *scan_context_ = nullptr;
