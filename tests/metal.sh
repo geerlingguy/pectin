@@ -23,7 +23,7 @@ for t in bundle_host_test texture_bindings inline_data ahead_host_test client_me
 done
 mkdir -p client
 cp client_memory client/WindowServer
-cp caps_host_test caps/WindowServer; cp caps_host_test caps/iconservicesagent
+cp caps_host_test caps/WindowServer; cp caps_host_test caps/iconservicesagent; cp caps_host_test caps/com.apple.WebKit.GPU
 failed=0
 run() {
     local name="$1" log
@@ -43,5 +43,6 @@ run caps_app ./caps_host_test "$B"
 [[ "$ARCH" != arm64 ]] || run client_memory_ws ./client/WindowServer "$B"
 run caps_ws ./caps/WindowServer "$B"
 run caps_isa ./caps/iconservicesagent "$B"
+run caps_webkit ./caps/com.apple.WebKit.GPU "$B"
 run stitch ./stitch_refl_test "$B" "$INPUTS/tests/fisheye_coreimage.ci.metal"
 exit "$failed"

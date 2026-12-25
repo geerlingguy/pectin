@@ -5,9 +5,6 @@
 namespace pectin::wifi::native {
 
 inline constexpr size_t kCardCapabilityBytes = 0x1c;
-inline constexpr uint32_t kMessageCountryChanged = 0x0b;
-inline constexpr uint32_t kMessageLinkQuality = 0x27;
-inline constexpr size_t kLinkQualityBytes = 0x250;
 inline constexpr uint32_t kMessageDriverAvailable = 0x37;
 inline constexpr size_t kDriverAvailabilityBytes = 0xf8;
 inline constexpr uint32_t kMessageDeauthDisassoc = 0xcb;
@@ -118,49 +115,6 @@ constexpr bool write_rate_data(uint8_t *destination, size_t capacity, uint32_t m
     return true;
 }
 
-// The firmware's nrate word, decoded like 26B131 AppleBCMWLANCore::getMCS_VHT, getMCS, getNSS and getGUARD_INTERVAL.
-struct RateDetails {
-    enum class Kind : uint8_t { Legacy, Ht, Vht } kind;
-    uint8_t mcs;
-    uint8_t streams;
-    uint16_t width_mhz;
-    uint16_t guard_ns;
-};
-
-constexpr RateDetails decode_nrate(uint32_t word) noexcept {
-    RateDetails out{RateDetails::Kind::Legacy, 0, 0, 0, 800};
-    const uint32_t encoding = (word >> 24) & 7u, width = (word >> 16) & 7u;
-    if (width >= 1 && width <= 4) out.width_mhz = static_cast<uint16_t>(10u << width);
-    if (encoding == 1) {
-        out.kind = RateDetails::Kind::Ht;
-        out.mcs = word & 0x7fu;
-        out.streams = static_cast<uint8_t>(out.mcs < 32 ? out.mcs / 8 + 1 : 0);
-    } else if (encoding == 2) {
-        out.kind = RateDetails::Kind::Vht;
-        out.mcs = word & 0xfu;
-        out.streams = (word >> 4) & 0xfu;
-    } else {
-        return out;
-    }
-    if (word & 0x800000u) out.guard_ns = 400;
-    return out;
-}
-
-constexpr void write_mcs_data(uint8_t (&data)[8], const RateDetails &rate) noexcept {
-    const bool valid = rate.kind != RateDetails::Kind::Legacy;
-    store_le32(data, valid ? 1 : 0);
-    store_le32(data + 4, valid ? rate.mcs : 0);
-}
-
-constexpr void write_vht_mcs_data(uint8_t (&data)[20], const RateDetails &rate) noexcept {
-    const bool valid = rate.kind == RateDetails::Kind::Vht;
-    store_le32(data, valid ? 1 : 0);
-    store_le32(data + 4, valid ? rate.mcs : 0);
-    store_le32(data + 8, valid ? rate.streams : 0);
-    store_le32(data + 12, valid ? rate.width_mhz : 0);
-    store_le32(data + 16, valid ? rate.guard_ns : 0);
-}
-
 constexpr void write_driver_availability(uint8_t (&destination)[kDriverAvailabilityBytes],
                                          bool available, uint32_t reason) noexcept {
     for (auto &byte : destination) byte = 0;
@@ -180,36 +134,6 @@ constexpr bool write_rssi(uint8_t *destination, size_t capacity, int16_t dbm) no
     store_le32(destination + 0x04, 1);
     store_le32(destination + 0x0c, static_cast<uint32_t>(dbm));
     store_le32(destination + 0x1c, static_cast<uint32_t>(dbm));
-    return true;
-}
-
-struct LinkQuality {
-    int16_t rssi;
-    int16_t noise;
-    uint32_t tx_packets; // Packets since the previous report.
-    uint32_t rx_packets;
-};
-
-// 26B131 AppleBCMWLANCore::postLQMEvent. WCLNetManager leaves the network when 60 seconds pass
-// without a report that has beacons, or without one that has traffic.
-constexpr bool write_link_quality(uint8_t (&destination)[kLinkQualityBytes], const LinkQuality &link) noexcept {
-    for (auto &byte : destination) byte = 0;
-    if (link.rssi >= 0 || link.rssi < -127) return false;
-    destination[0] = 1;
-    store_le32(destination + 4, static_cast<uint32_t>(static_cast<int32_t>(link.rssi)));
-    if (link.noise < 0 && link.noise >= -127) {
-        destination[11] = 1;
-        store_le16(destination + 12, static_cast<uint16_t>(link.rssi > link.noise ? link.rssi - link.noise : 0));
-        destination[14] = 1;
-        store_le16(destination + 16, static_cast<uint16_t>(link.noise));
-    }
-    store_le32(destination + 108, link.tx_packets);
-    store_le32(destination + 116, link.rx_packets);
-    store_le32(destination + 120, 1); // Beacons received. The firmware gives no count, only that there were some.
-    destination[128] = 1; // Beacon fields valid.
-    destination[129] = 1; // Packet fields valid.
-    destination[560] = 1;
-    destination[561] = 1;
     return true;
 }
 

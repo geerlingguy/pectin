@@ -16,6 +16,7 @@ struct AddressIndex {
     static_assert(extent % stride == 0 && Arena::base % Arena::group == 0);
 
     uint16_t entries[extent / stride];
+    uint32_t retired[extent / stride]; // when each group was last given back (caller's clock), zero for never
 
     // Called with the allocator lock, only for reservations returned by
     // Arena::take. Retire the index before returning a range to the arena.
@@ -23,7 +24,10 @@ struct AddressIndex {
         fill(range, static_cast<uint16_t>(slot + 1));
     }
 
-    void retire(PageRange range) noexcept { fill(range, 0); }
+    void retire(PageRange range, uint32_t now = 0) noexcept {
+        fill(range, 0);
+        for (auto i = range.first / Arena::group; i < range.end / Arena::group; ++i) retired[i] = now;
+    }
 
     template<class Buffer>
     Buffer *resolve(Buffer *buffers, uint64_t address, uint64_t bytes) const noexcept {
@@ -37,6 +41,14 @@ struct AddressIndex {
             address - buffer.gpu_va > buffer.size_bytes - bytes)
             return nullptr;
         return &buffer;
+    }
+
+    // The buffer whose reservation holds the address, even past its last byte.
+    template<class Buffer>
+    const Buffer *holder(const Buffer *buffers, uint64_t address) const noexcept {
+        if (address >= extent) return nullptr;
+        const auto token = entries[address / stride];
+        return token && token <= Slots && buffers[token - 1].used ? &buffers[token - 1] : nullptr;
     }
 
 private:

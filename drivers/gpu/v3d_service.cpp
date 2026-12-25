@@ -715,7 +715,7 @@ static void publish_entry_classes(uint64_t now) noexcept {
 }
 #endif
 
-void update_perf_stats() noexcept {
+[[clang::minsize]] void update_perf_stats() noexcept {
     if (!live.current()) return;
     static uint64_t prev_us = 0;
     const uint64_t now = now_usec();
@@ -801,6 +801,15 @@ void update_perf_stats() noexcept {
     put_u64("V3DJobTimeouts", cur.timeouts);
     put_u64("V3DJobPageFaults", cur.page_faults);
     put_u64("V3DJobOutOfMemory", cur.out_of_memory);
+    static constexpr const char *fault_keys[] = {
+        "V3DFaultJob", "V3DFaultAddress", "V3DFaultBuffer", "V3DFaultBufferBytes", "V3DFaultListed",
+        "V3DFaultUnit", "V3DFaultStatus", "V3DFaultPosition", "V3DFaultFreedMs", "V3DFaultBefore", "V3DFaultEntry",
+    };
+    for (uint32_t i = 0; i < 11u; ++i) put_u64(fault_keys[i], v3d::last_fault[i]);
+    static constexpr const char *stall_keys[] = {
+        "V3DStallList", "V3DStallEntry", "V3DStallPhysical", "V3DStallWord",
+    };
+    for (uint32_t i = 0; i < 4u; ++i) put_u64(stall_keys[i], v3d::last_stall[i]);
     kpi_IORegistryEntry_setPropObj(live.current(), "PerformanceStatistics",
                                    reinterpret_cast<OSObject *>(dict));
     kpi_OSObject_release(reinterpret_cast<const OSObject *>(dict));

@@ -710,9 +710,17 @@ static inline void rv_tex_refresh_iosurf(PectinV3DTexture *t) {
         r->_contentGen = ++gPectinTexGen;
     }
 }
+/* WindowServer copies a surface again only when its seed moves. An Apple GPU moves it with every write;
+ * here a lock for writing does, also inside the lock that the texture holds. */
+static inline void rv_tex_surface_changed(PectinV3DTexture *root) {
+    void *surface = root->_parentBuf ? root->_parentBuf->_iosurface : root->_iosurface;
+    if (gIsWindowServer || !surface) return;
+    if (IOSurfaceLock(surface, 0u, NULL) == KERN_SUCCESS) IOSurfaceUnlock(surface, 0u, NULL);
+}
 static inline void rv_tex_mark_cpu_wrote(PectinV3DTexture *t) {
     PectinV3DTexture *r = rv_tex_root(t);
     if (!r) return;
+    rv_tex_surface_changed(r);
     r->_cpuDirty = 1;
     r->_gpuNeedsCpuSync = 0;
     r->_uifDirty = 1;
@@ -730,6 +738,7 @@ static inline void rv_tex_new_contents(PectinV3DTexture *t) {
 static inline void rv_tex_finish_gpu_draw(PectinV3DTexture *t, int skippedPostSync, uint64_t gen) {
     PectinV3DTexture *r = rv_tex_root(t);
     if (!r) return;
+    rv_tex_surface_changed(r);
     r->_cpuDirty = 0;
     r->_gpuNeedsCpuSync = skippedPostSync ? 1 : 0;
     r->_uifDirty = 1;
@@ -7657,14 +7666,13 @@ static inline const uint8_t *rv_enc_vbuf(PectinV3DRenderCommandEncoder *e, NSUIn
         ++gRvStatSkips;
         return YES;
     }
-    /* videocolor: a Y'CbCr surface is converted to the display's colour space by the image's colour program, and so
-     * is the ramp of a gradient, which SwiftUI interpolates in a perceptual colour space. Images and windows have
-     * such programs too; they are drawn without. "videocolor" in pectin_off: off. */
+    /* videocolor: a Y'CbCr surface is converted to the display's colour space by the image's colour program. Images
+     * and windows have such programs too; they are drawn without, as before. "videocolor" in pectin_off: off. */
     if (pso->_rvVs == RV_VS_QC_SPC || pso->_rvVs == RV_VS_QC_GEN) {
         const uint8_t *cp = NULL; NSUInteger cl = 0;
         for (int k = 0; k < 2; ++k) {
             PectinV3DTexture *ct = k ? tex1 : tex0;
-            if (!ct || !(ct->_rvYccOrder ? !ct->_rvYccRaw : ct->_pixelFormat == 115u && ct->_height == 1) || !(cops[k][0] | cops[k][1] | cops[k][2] | cops[k][3] | cops[k][4] | cops[k][5]) ||
+            if (!ct || !ct->_rvYccOrder || ct->_rvYccRaw || !(cops[k][0] | cops[k][1] | cops[k][2] | cops[k][3] | cops[k][4] | cops[k][5]) ||
                 rv_off_word("videocolor")) continue;
             if (!cp && _fbufs[4] && _fbufs[4]->_contents && _foffs[4] < _fbufs[4]->_length && !(_foffs[4] & 3u)) {
                 cp = (const uint8_t *)_fbufs[4]->_contents + _foffs[4]; cl = _fbufs[4]->_length - _foffs[4];
@@ -12357,7 +12365,12 @@ PECTIN_RESOLVE_FALLBACK
     /* Mac1/Mac2 imply BC texture compression (none here: isBCTextureCompressionSupported NO),
      * Common2 and Common3 more than this device has (counting occlusion queries, indirect
      * command buffers): applications get Common1 only. Indirect draws and
-     * dispatches themselves work (read at execution time) */
+     * dispatches themselves work (read at execution time).
+     * WebKit starts WebGL only on Mac2. It asks about BC textures separately. */
+    if (family == 2002) {
+        const char *prog = getprogname();
+        return prog && !strcmp(prog, "com.apple.WebKit.GPU");
+    }
     return family == 3001 ? YES : NO;
 }
 /* the MTLFeatureSet values (iOS, tvOS, macOS GPU families 1/2): all of them imply features this

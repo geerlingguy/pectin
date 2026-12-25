@@ -39,9 +39,6 @@ struct NativeStation {
     bool roam_pending{};
     uint64_t tx_ok{};
     uint64_t rx_ok{};
-    uint64_t reported_us{};
-    uint64_t reported_tx{};
-    uint64_t reported_rx{};
     StationEndpoint endpoint;
 };
 
@@ -70,12 +67,6 @@ void post_link_status(StationEndpoint &endpoint, const uint8_t *bssid, bool link
     uint8_t link[kLinkStatusIndBytes];
     write_link_status_ind(link, bssid, link_up, reason);
     post_stock_scan_event(&endpoint.wcl, kMessageLinkStatusInd, {link, sizeof(link)});
-}
-
-void post_link_quality(StationEndpoint &endpoint, const LinkQuality &link) noexcept {
-    uint8_t report[kLinkQualityBytes];
-    if (write_link_quality(report, link))
-        post_stock_scan_event(&endpoint.wcl, kMessageLinkQuality, {report, sizeof(report)});
 }
 
 void post_assoc_success(StationEndpoint &endpoint, const uint8_t *bssid, bool send_connect_complete) noexcept {
@@ -396,7 +387,6 @@ void service_leave_and_abort(NativeStation &station, ControlLink::Station &prev_
     endpoint.connect_complete_sent = false;
     endpoint.cached_rssi = 0;
     endpoint.cached_rate_mbps = 0;
-    endpoint.cached_nrate = 0;
     endpoint.active_beacon_len = 0;
     endpoint.active_rsn_len = 0;
     mem_zero(&endpoint.active_bss, sizeof(endpoint.active_bss));
@@ -436,16 +426,17 @@ void service_country(NativeStation &station) noexcept {
     kpi_IOLockUnlock(endpoint.lock);
     if (!pending) return;
     const bool ok = station.radio.set_country(cc);
-    klog("[pectin:wifi] country %s ok=%u\n", cc, ok);
-    if (!ok) return;
-    FirmwareScanChannels updated;
-    mem_zero(&updated, sizeof(updated));
-    read_firmware_channels(station.radio, updated);
-    if (!updated.count) return;
-    kpi_IOLockLock(endpoint.lock);
-    mem_copy(&endpoint.channels, &updated, sizeof(updated));
-    kpi_IOLockUnlock(endpoint.lock);
-    post_stock_scan_event(&endpoint.wcl, kMessageCountryChanged, {});
+    if (ok) {
+        FirmwareScanChannels updated;
+        mem_zero(&updated, sizeof(updated));
+        read_firmware_channels(station.radio, updated);
+        if (updated.count) {
+            kpi_IOLockLock(endpoint.lock);
+            mem_copy(&endpoint.channels, &updated, sizeof(updated));
+            kpi_IOLockUnlock(endpoint.lock);
+        }
+    }
+    klog("[pectin:wifi] native setCOUNTRY_CODE %s ok=%u\n", cc, ok);
 }
 
 void service_mac_address(NativeStation &station) noexcept {
@@ -558,7 +549,6 @@ void service_join(NativeStation &station, ControlLink::Station &prev_state) noex
     endpoint.connect_complete_sent = false;
     endpoint.cached_rssi = selected.rssi;
     endpoint.cached_rate_mbps = (selected.chanspec & 0xc000u) == 0xc000u ? 433u : 72u;
-    endpoint.cached_nrate = 0;
     kpi_IOLockUnlock(endpoint.lock);
     prev_state = ControlLink::Station::Joining;
 }
@@ -588,16 +578,7 @@ void service_station_state(NativeStation &station, ControlLink::Station &prev_st
         const bool got_rssi = station.radio.read_rssi(rssi);
         const bool got_noise = station.radio.read_noise(noise);
         const bool got_rate = station.radio.read_rate(rate);
-        // The router's channel can be wider than the one both sides agreed on.
-        uint16_t chanspec = 0;
-        uint32_t nrate = 0;
-        const bool got_nrate = station.radio.read_nrate(nrate);
-        const bool got_channel = station.radio.read_chanspec(chanspec) && wcl_primary_channel(chanspec);
-        klog("[pectin:wifi] connected on channel %u (chanspec=%04x router=%04x rate=%u nrate=%08x country=%s)\n",
-             wcl_primary_channel(chanspec), chanspec, endpoint.active_bss.chanspec, rate, nrate,
-             endpoint.channels.country);
         kpi_IOLockLock(endpoint.lock);
-        if (got_channel) endpoint.active_bss.chanspec = chanspec;
         const bool need_assoc = !endpoint.associated;
         const bool need_connect = !endpoint.connect_complete_sent;
         endpoint.associated = true;
@@ -606,15 +587,6 @@ void service_station_state(NativeStation &station, ControlLink::Station &prev_st
         if (got_rssi) endpoint.cached_rssi = rssi;
         if (got_noise) endpoint.cached_noise = noise;
         if (got_rate) endpoint.cached_rate_mbps = rate;
-        if (got_nrate) endpoint.cached_nrate = nrate;
-        char country[3]{};
-        if (endpoint.active_beacon_len > kWclBeaconHeaderBytes &&
-            router_country({endpoint.active_beacon + kWclBeaconHeaderBytes,
-                            endpoint.active_beacon_len - kWclBeaconHeaderBytes}, country) &&
-            (country[0] != endpoint.channels.country[0] || country[1] != endpoint.channels.country[1])) {
-            mem_copy(endpoint.pending_country, country, sizeof(country));
-            endpoint.country_pending = true;
-        }
         kpi_IOLockUnlock(endpoint.lock);
         if (need_assoc) {
             klog("[pectin:wifi] native WCL posting assoc+connect complete (bssid=%012llx)\n",
@@ -636,7 +608,6 @@ void service_station_state(NativeStation &station, ControlLink::Station &prev_st
         endpoint.connect_complete_sent = false;
         endpoint.cached_rssi = 0;
         endpoint.cached_rate_mbps = 0;
-        endpoint.cached_nrate = 0;
         endpoint.active_beacon_len = 0;
         endpoint.active_rsn_len = 0;
         kpi_IOLockUnlock(endpoint.lock);
@@ -691,20 +662,6 @@ TxRingState service_tx_ring(NativeStation &station) noexcept {
         kpi_IOLockUnlock(endpoint.lock);
     }
     return more ? TxRingState::More : TxRingState::Idle;
-}
-
-void service_link_quality(NativeStation &station, int16_t rssi, uint64_t now) noexcept {
-    constexpr uint64_t interval_us = 5000000;
-    if (now - station.reported_us < interval_us || !station.radio.confirms_peer()) return;
-    auto &endpoint = station.endpoint;
-    kpi_IOLockLock(endpoint.lock);
-    const int16_t noise = endpoint.cached_noise;
-    kpi_IOLockUnlock(endpoint.lock);
-    post_link_quality(endpoint, {rssi, noise, static_cast<uint32_t>(station.tx_ok - station.reported_tx),
-                                 static_cast<uint32_t>(station.rx_ok - station.reported_rx)});
-    station.reported_us = now;
-    station.reported_tx = station.tx_ok;
-    station.reported_rx = station.rx_ok;
 }
 
 void wake_native_station(void *context) noexcept {
@@ -762,25 +719,18 @@ void worker(void *context) noexcept {
             if (now - last_telemetry_us >= 1000000u) {
                 last_telemetry_us = now;
                 int16_t rssi = 0, noise = 0;
-                uint32_t rate = 0, nrate = 0;
+                uint32_t rate = 0;
                 const bool got_rssi = station->radio.read_rssi(rssi);
                 const bool got_noise = station->radio.read_noise(noise);
                 const bool got_rate = station->radio.read_rate(rate);
-                const bool got_nrate = station->radio.read_nrate(nrate);
-                if (got_rssi || got_noise || got_rate || got_nrate) {
+                if (got_rssi || got_noise || got_rate) {
                     kpi_IOLockLock(station->endpoint.lock);
                     if (got_rssi) station->endpoint.cached_rssi = rssi;
                     if (got_noise) station->endpoint.cached_noise = noise;
                     if (got_rate) station->endpoint.cached_rate_mbps = rate;
-                    if (got_nrate) station->endpoint.cached_nrate = nrate;
                     kpi_IOLockUnlock(station->endpoint.lock);
                 }
-                if (got_rssi) service_link_quality(*station, rssi, now);
             }
-        } else {
-            station->reported_us = now_usec();
-            station->reported_tx = station->tx_ok;
-            station->reported_rx = station->rx_ok;
         }
         if (irq_ok) {
             if (tx_state == TxRingState::More) continue;
