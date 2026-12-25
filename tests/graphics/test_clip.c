@@ -17,6 +17,16 @@ static unsigned counters(const struct mf_job *job, uint32_t address)
    return n;
 }
 
+/* How many tile lists of the job turn the counter off right after their draws. */
+static unsigned tile_counters_off(const struct mf_job *job)
+{
+   static const uint8_t end[7] = { 21, 0, 92 };   /* branch to the implicit list, then counter address 0 */
+   unsigned n = 0;
+   for (const uint8_t *at = job->indirect.base; at + sizeof(end) <= (const uint8_t *)job->indirect.next; ++at)
+      n += !memcmp(at, end, sizeof(end));
+   return n;
+}
+
 int main(void)
 {
    char err[256] = "";
@@ -82,6 +92,23 @@ int main(void)
    if (!ok || results[0] != 0 || results[1] != 9 || results[2] != 1234 || results[3] != 9) {
       fprintf(stderr, "visibility results failed: %s\n", err);
       return 1;
+   }
+   /* Every tile turns its counter off, also when a later draw without one does not reach that tile. */
+   for (unsigned counted = 0; counted < 2; ++counted) {
+      struct mf_submit_cl sub;
+      ps = mfrp_pass_begin(&pd, err, sizeof(err));
+      if (ps)
+         mfrp_pass_set_visibility(ps, results, sizeof(results));
+      for (unsigned i = 0; ps && i < 2; ++i) {
+         st.visibility = counted && !i;
+         if (!mfrp_draw(ps, &st, &draw, err, sizeof(err)))
+            return fprintf(stderr, "counting draw failed: %s\n", err), 1;
+      }
+      if (!ps || !mf_job_end(&ps->job, &sub) || tile_counters_off(&ps->job) != counted) {
+         fprintf(stderr, "tiles of a pass %s counting: wrong counter state at their end\n", counted ? "with" : "without");
+         return 1;
+      }
+      rp_pass_free_locked(ps);
    }
    mfrp_pipeline_destroy(p);
    puts("PASS visibility results: counted draws, 0 without draws, other bytes unchanged");

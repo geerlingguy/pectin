@@ -1594,8 +1594,10 @@ mf_job_draw(struct mf_job *job, const struct mf_draw *draw)
    }
    }
    if (draw->counter_bo || job->counting) {
-      if (draw->counter_bo)
+      if (draw->counter_bo) {
          mf_job_add_bo(job, draw->counter_bo);
+         job->counted = true;
+      }
       mf_cl_emit(bcl, OCCLUSION_QUERY_COUNTER, counter) {
          if (draw->counter_bo)
             counter.address = mf_addr(draw->counter_bo, draw->counter_offset);
@@ -1902,6 +1904,8 @@ emit_general_tile_list(struct mf_job *job, uint32_t layer)
          set.instance_id = 0;
       }
       mf_cl_emit(cl, BRANCH_TO_IMPLICIT_TILE_LIST, branch);
+      if (job->counted)
+         mf_cl_emit(cl, OCCLUSION_QUERY_COUNTER, counter);
    }
    bool has_store = emit_zs_stores(job, cl, layer);
    for (uint32_t i = 0; i < job->nrt; i++) {
@@ -2002,6 +2006,8 @@ emit_generic_tile_list(struct mf_job *job, bool covered)
          set.instance_id = 0;
       }
       mf_cl_emit(cl, BRANCH_TO_IMPLICIT_TILE_LIST, branch);
+      if (job->counted)
+         mf_cl_emit(cl, OCCLUSION_QUERY_COUNTER, counter);
    }
 
    bool has_store = emit_zs_stores(job, cl, 0);
