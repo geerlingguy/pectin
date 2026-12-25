@@ -9,9 +9,19 @@ int main(void) {
     assert(!pectin_block_range(1, 16, 17, 8));
     assert(!pectin_block_range(8, 7, 17, 8));
     assert(!pectin_block_range(8, 10, 17, 8));
-    assert(pectin_block_region(&compressed, &edge, 8));
+    assert(pectin_block_region(&compressed, &edge, pectin_block(194)));
     assert(pectin_transfer_plan(compressed, edge, (PectinStrides){32, 0}, &blocks));
     assert(blocks.offset == 144 && blocks.rows == 1 && blocks.bytes == 32);
+
+    // 6x5 blocks: 13x11 texels are 3x3 blocks, and the last ones are partial.
+    PectinLevel oblong = {192, 0, 64, 16, 13, 11, 1};
+    PectinBox corner = {6, 5, 0, 7, 6, 1};
+    assert(pectin_block(189).width == 6 && pectin_block(189).height == 5);
+    assert(pectin_block_region(&oblong, &corner, pectin_block(189)));
+    assert(pectin_transfer_plan(oblong, corner, (PectinStrides){32, 0}, &blocks));
+    assert(blocks.offset == 80 && blocks.rows == 2 && blocks.bytes == 32);
+    assert(!pectin_compressed(191) && !pectin_compressed(209) && !pectin_compressed(80));
+    assert(pectin_same_block(186, 204) && !pectin_same_block(189, 187));
 
     // All nonempty boxes in a three-plane view starting partway into a BO.
     // Derive expectations per pixel, independently of the copy loop.

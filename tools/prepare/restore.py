@@ -110,14 +110,10 @@ def unpack(ipsw, build, directory, *, intel):
         with progress.activity("Reading Apple boot components and App cryptex"):
             manifest = identity(archive.read("BuildManifest.plist"), build)
             read_components(archive, manifest, directory)
-        unpack_system(archive, manifest, directory)
+        extract(archive, manifest, directory, "OS", "system.raw", SYSTEM, "macOS")
         extract(archive, manifest, directory, "Cryptex1,SystemOS", "cryptex.raw", CRYPTEX, "system libraries")
         if intel:
             unpack_intel(archive, manifest, directory)
-
-
-def unpack_system(archive, manifest, directory):
-    extract(archive, manifest, directory, "OS", "system.raw", SYSTEM, "macOS")
 
 
 def unpack_intel(archive, manifest, directory):

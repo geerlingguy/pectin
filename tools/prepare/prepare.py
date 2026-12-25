@@ -73,8 +73,8 @@ def verify(runtime, build):
         raise ValueError("Unexpected link in Rosetta")
 
 
-def source_key(build, intel):
-    h = hashlib.sha256(build.encode() + b" with Intel apps" * intel)
+def source_key(build):
+    h = hashlib.sha256(build.encode())
     for recipe in [build + ".json", "prepare.py", "sources.py", "restore.py"]:
         h.update(Path(__file__).with_name(recipe).read_bytes())
     # cmdline.txt is rendered separately for each drive, even on a cache hit.
@@ -87,20 +87,22 @@ def source_key(build, intel):
                 h.update(str(path).encode() + b"\0" + path.read_bytes())
     h.update(Path("Makefile").read_bytes())
     h.update((ROOT / "LICENSE").read_bytes())
+    for path in adapt.translators(adapt.MAC):
+        h.update(path.read_bytes())
     return h.hexdigest()
 
 
-def compile_runtime(directory, build, intel):
+def compile_runtime(directory, build):
     inputs = directory / "inputs"
     runtime = ROOT / "build/output"
     with progress.activity("Checking runtime sources"):
-        key = source_key(build, intel)
+        key = source_key(build)
     stamp = runtime / "sources.sha256"
     if stamp.is_file() and stamp.read_text() == key:
         verify(runtime, build)
         print("Reusing verified installation runtime")
         return runtime
-    sources.runtime(inputs, intel=intel)
+    sources.runtime(inputs, intel=bool(adapt.translators(adapt.MAC)))
     shutil.copyfile(ROOT / "tools/prepare" / (build + ".json"), inputs / "reference.json")
     log = directory / "build.log"
     with log.open("w") as stream, progress.activity("Compiling pectin"):
@@ -129,7 +131,6 @@ def main():
     parser.add_argument("--uart-log", choices=layout.UART_LOGS, default="brief")
     parser.add_argument("--uart-console", choices=layout.UART_CONSOLES, default="debug")
     parser.add_argument("--fan-curve", choices=layout.FAN_CURVES, default="default")
-    parser.add_argument("--intel-apps", action="store_true")
     parser.add_argument("--runtime", type=Path)
     args = parser.parse_args()
     if args.auto_login and not args.account:
@@ -142,8 +143,6 @@ def main():
         parser.error("--uart-console header requires UART logging to be enabled")
     if args.build != "26B131" or os.geteuid() == 0:
         raise ValueError("Expected a supported release and an unprivileged user")
-    if args.intel_apps and args.runtime and not adapt.translators(args.runtime / "Library/Apple/usr"):
-        raise ValueError("This runtime does not support Intel apps. Rebuild it with ./pectin-prepare build --intel-apps")
     if sys.version_info < (3, 11):
         raise ValueError("Install Python 3.11 or newer with Homebrew.")
     if args.runtime is None and any(c in str(ROOT) for c in " ,"):
@@ -152,12 +151,14 @@ def main():
     directory.mkdir(exist_ok=True, parents=True)
     with (directory / "building.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        restore.unpack(args.ipsw, args.build, directory, intel=bool(args.size and args.intel_apps))
+        usr = args.runtime / "Library/Apple/usr" if args.runtime else adapt.MAC
+        restore.unpack(args.ipsw, args.build, directory,
+                       intel=bool(args.size and args.size >= layout.ROSETTA_DRIVE and adapt.translators(usr)))
         if args.runtime:
             runtime = args.runtime.resolve()
             verify(runtime, args.build)
         else:
-            runtime = compile_runtime(directory, args.build, args.intel_apps)
+            runtime = compile_runtime(directory, args.build)
         print(f"Verified installer runtime: {runtime}", flush=True)
         if args.size:
             print("Preparing a direct-boot macOS drive image…", flush=True)
@@ -165,7 +166,7 @@ def main():
             layout.assemble(args.work, directory, runtime, args.size, args.account,
                             auto_login=args.auto_login, ssh=args.ssh, ssh_key=args.ssh_key,
                             hdmi_boot=args.hdmi_boot, uart_log=args.uart_log,
-                            uart_console=args.uart_console, fan_curve=args.fan_curve, intel=args.intel_apps)
+                            uart_console=args.uart_console, fan_curve=args.fan_curve)
 
 
 if __name__ == "__main__":

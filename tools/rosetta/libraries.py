@@ -18,20 +18,19 @@ def main():
     ipsw, output = map(Path, sys.argv[1:])
     usr = ROOT / "build/output/Library/Apple/usr"
     if not adapt.translators(usr):
-        sys.exit("Build pectin with Rosetta first")
+        sys.exit("Build pectin first, on a Mac with Rosetta")
     output.parent.mkdir(parents=True, exist_ok=True)
     output.mkdir()
     dyld = output / "System/Library/dyld"
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
         with zipfile.ZipFile(ipsw) as archive:
             manifest = restore.identity(archive.read("BuildManifest.plist"), "26B131")
-            restore.unpack_system(archive, manifest, Path(directory))
             restore.unpack_intel(archive, manifest, Path(directory))
-        with adapt.mounted(Path(directory) / "intel.raw") as intel, adapt.mounted(Path(directory) / "system.raw") as system:
+        with adapt.mounted(Path(directory) / "intel.raw") as intel:
             with progress.activity("Copying the Intel system libraries"):
                 adapt.copy_libraries(intel, output)
             with progress.activity("Translating the Intel system libraries"):
-                adapt.translate(intel / "System/Library/dyld", system, usr, Path(directory) / "translations")
+                adapt.translate(intel / "System/Library/dyld", usr, Path(directory) / "translations")
         for translation in (Path(directory) / "translations").iterdir():
             translation.rename(dyld / translation.name)
     subprocess.run(["du", "-sh", output], check=True)

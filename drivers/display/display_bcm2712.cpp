@@ -1,7 +1,7 @@
 /* Raspberry Pi 5 (BCM2712) Display bring-up for macOS 27.2.1 (vma2).
  *
  * Provides:
- *   1. Live VideoCore HDMI (or reserved 1920x1080x32 fallback) framebuffer + IOBootFramebuffer.
+ *   1. Live VideoCore HDMI (or reserved 1024x768x32 fallback) framebuffer + IOBootFramebuffer.
  *   2. `PectinMobileFramebuffer` (IOMobileFramebuffer subclass) +
  *      `IOMobileFramebufferPectinUserClient` (IOSurface scanout to the selected display)
  *      so macOS 27 WindowServer / SkyLight / QuartzCore composites frames natively.
@@ -748,7 +748,6 @@ IOReturn mfb_uc_set_notify(void *self, task_t task, uint64_t callback, uint64_t 
 
 // A client that read the state before a change, but armed its callout after it, never hears of
 // it; nor does one whose message was dropped. WindowServer then stays on a virtual display.
-// Unlike Apple: IOMobileGraphicsFamily sends a change only once.
 [[gnu::cold, clang::minsize]] void resend_hotplug_locked() noexcept {
     (void)g_notify.for_each_hotplug([](hotplug::NotifyClient<void> &e) {
         const auto *st = uc_state(const_cast<void *>(e.uc));
@@ -3309,7 +3308,7 @@ void scanout_release(uintptr_t owner) noexcept {
     if (dual_swaps_active() || !d.hvs_cursor_ready || !scanout_setup(d)) return ScanoutResult::kBusy;
     auto result = ScanoutResult::kBusy;
     kpi_IOLockLock(d.fb_lock);
-    // Check the routing again under the lock: enable_dual_presentation() publishes its owner, then takes the display.
+    // Looked at again under the lock: enable_dual_presentation() publishes its owner, then takes the display.
     if (owner && !dual_swaps_active() && d.hvs_cursor_ready && !d.blocked() && !d.scan_broken && d.scan1.valid() &&
         scanout_capacity(d) && (d.scan_owner == 0u || d.scan_owner == owner)) {
         result = ScanoutResult::kBadState;
@@ -3646,7 +3645,7 @@ IOReturn enable_dual_presentation(task_t task, uintptr_t owner) noexcept {
     }
     __atomic_store_n(&g_dual_task, task, __ATOMIC_RELEASE);
     __atomic_store_n(&g_dual_owner, owner, __ATOMIC_RELEASE);
-    // Another client, such as an add-on, may still hold the first display. Every swap there would fail until it lets go.
+    // An add-on may still hold the first display, and every swap there would fail until it lets go.
     kpi_IOLockLock(g_primary.fb_lock);
     const uintptr_t holder = g_primary.scan_owner;
     kpi_IOLockUnlock(g_primary.fb_lock);
@@ -3852,7 +3851,7 @@ void release_dual_presentation(uintptr_t owner) noexcept {
  *
  * The display used to be decided once, in register_display(): if the monitor did not answer at
  * that moment (off, asleep, still starting, or an LT6911UXC receiver restarting on a
- * warm reboot), the firmware brought up no HDMI output, the kext fell back to a RAM
+ * warm reboot), the firmware brought up no HDMI output, the kext fell back to the 1024x768 RAM
  * framebuffer that nothing scans out, told WindowServer a display was connected, and stayed so
  * until the next reboot. Now a thread watches the DDC bus (display_hotplug.hpp). When a monitor
  * answers it reads the EDID, asks the firmware for a framebuffer in the monitor's preferred

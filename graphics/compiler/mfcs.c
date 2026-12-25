@@ -74,6 +74,8 @@ static struct mf_device g_dev;
 static bool g_inited, g_ok;
 static struct mf_bo *g_scratch;
 static FILE *g_log;
+static void (*g_notice)(const char *message);
+static unsigned g_rp_thread_limit;
 
 static void
 logf_(const char *fmt, ...)
@@ -88,9 +90,17 @@ logf_(const char *fmt, ...)
    fflush(g_log);
 }
 
+void
+mfcs_set_notice(void (*notice)(const char *message))
+{
+   g_notice = notice;
+}
+
 static bool
 finish_init_locked(void)
 {
+   /* A process that limits its compile threads (WindowServer) keeps the other cores for drawing. */
+   mf_device_set_strategy_threads(&g_dev, g_rp_thread_limit ? g_rp_thread_limit - 1 : 3);
    g_scratch = mf_bo_create(&g_dev, SCRATCH_SIZE, "mfcs_scratch");
    if (!g_scratch || !g_scratch->map) {
       logf_("mfcs: scratch BO allocation failed");
@@ -164,7 +174,7 @@ enum fmt_id {
    F_D16,       /* MTLPixelFormatDepth16Unorm (250) */
    F_RG16UI,    /* RG16Uint jump-flood coordinates */
    F_INT,       /* every other integer format: fmt_desc.nc channels of .bits bits, .sgn signed */
-   F_ASTC_8X8,  /* 16 bytes per block, TMU only */
+   F_ASTC,      /* 16 bytes per block, TMU only */
    F_RG11B10F,
    F_COUNT
 };
@@ -180,7 +190,7 @@ static const struct fmt_desc k_formats[] = {
    { 20, F_R16UN, 2, 0, 0 },   { 25, F_R16F, 2, 0, 0 },   { 30, F_RG8, 2, 0, 0 },
    { 31, F_RG8, 2, 1, 0 },     { 55, F_R32F, 4, 0, 0 },   { 60, F_RG16UN, 4, 0, 0 },
    { 63, F_RG16UI, 4, 0, 0 },
-   { 194, F_ASTC_8X8, 16, 1, 1 }, { 212, F_ASTC_8X8, 16, 0, 1 },
+   { 194, F_ASTC, 16, 1, 1 }, { 212, F_ASTC, 16, 0, 1 },
    { 65, F_RG16F, 4, 0, 0 },   { 70, F_RGBA8, 4, 0, 1 },  { 71, F_RGBA8, 4, 1, 1 },
    { 80, F_BGRA8, 4, 0, 1 },   { 81, F_BGRA8, 4, 1, 1 },  { 90, F_RGB10A2, 4, 0, 1 },
    { 105, F_RG32F, 8, 0, 0 },  { 110, F_RGBA16UN, 8, 0, 1 }, { 115, F_RGBA16F, 8, 0, 1 },
@@ -197,6 +207,13 @@ static const struct fmt_desc k_formats[] = {
    { 113, F_INT, 8, 0, 1, 4, 16, 0 },  { 114, F_INT, 8, 0, 1, 4, 16, 1 },
    { 123, F_INT, 16, 0, 1, 4, 32, 0 }, { 124, F_INT, 16, 0, 1, 4, 32, 1 },
    { 94, F_RGB10A2, 4, 0, 1 },         { 92, F_RG11B10F, 4, 0, 0 },
+   { 186, F_ASTC, 16, 1, 1 }, { 187, F_ASTC, 16, 1, 1 }, { 188, F_ASTC, 16, 1, 1 }, { 189, F_ASTC, 16, 1, 1 },
+   { 190, F_ASTC, 16, 1, 1 }, { 192, F_ASTC, 16, 1, 1 }, { 193, F_ASTC, 16, 1, 1 }, { 195, F_ASTC, 16, 1, 1 },
+   { 196, F_ASTC, 16, 1, 1 }, { 197, F_ASTC, 16, 1, 1 }, { 198, F_ASTC, 16, 1, 1 }, { 199, F_ASTC, 16, 1, 1 },
+   { 200, F_ASTC, 16, 1, 1 }, { 204, F_ASTC, 16, 0, 1 }, { 205, F_ASTC, 16, 0, 1 }, { 206, F_ASTC, 16, 0, 1 },
+   { 207, F_ASTC, 16, 0, 1 }, { 208, F_ASTC, 16, 0, 1 }, { 210, F_ASTC, 16, 0, 1 }, { 211, F_ASTC, 16, 0, 1 },
+   { 213, F_ASTC, 16, 0, 1 }, { 214, F_ASTC, 16, 0, 1 }, { 215, F_ASTC, 16, 0, 1 }, { 216, F_ASTC, 16, 0, 1 },
+   { 217, F_ASTC, 16, 0, 1 }, { 218, F_ASTC, 16, 0, 1 },
 };
 
 static bool
@@ -271,7 +288,6 @@ struct rp_unit {
 struct variant_key {
    uint32_t raster_reads;
    uint32_t local[3];
-   uint32_t whole[3];             /* of a whole group; local is smaller for a partial one (cs_boxes) */
    uint8_t bounded;               /* dispatchThreads: guard against the thread count */
    uint8_t coarsened;             /* virtual threadgroup > 256 coarsened onto 256x1x1 HW WG */
    uint16_t ib_w, ib_h;           /* explicit compute imageblock dimensions (0 = none) */
@@ -300,7 +316,7 @@ struct mfcs_pipeline {
    char name[128];
    bool retile_ok;
    bool coarsen_ok;
-   bool has_subgroup, has_barrier, bar_in_loop, bar_if_phi;
+   bool has_subgroup, bar_in_loop, bar_if_phi;
    uint32_t buf_used_mask, buf_write_mask;   /* buffers the code touches / writes (declared ones may be neither) */
    uint32_t tex_read_mask, tex_write_mask, tex_query_mask, smp_mask;
    uint32_t exact_tex_mask;   /* mfcs_pipeline_set_exact_sampling */
@@ -383,9 +399,9 @@ scan_template(struct mfcs_pipeline *p)
 {
    bool shape = p->tmpl->info.shared_size > 0 || p->info.tg_buffer_mask;
    bool has_subgroup = false;
-   bool has_barrier = false, bar_in_loop = false, bar_if_phi = false;
+   bool bar_in_loop = false, bar_if_phi = false;
    nir_foreach_function_impl(impl, p->tmpl) {
-      has_barrier |= cf_list_has_wg_barrier(&impl->body, &bar_in_loop, false, &bar_if_phi);
+      cf_list_has_wg_barrier(&impl->body, &bar_in_loop, false, &bar_if_phi);
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type == nir_instr_type_tex) {
@@ -458,7 +474,6 @@ scan_template(struct mfcs_pipeline *p)
     * (vidx = k * 256 + hardware index), so one round of the k loop is whole virtual SIMD-groups */
    p->coarsen_ok = !bar_if_phi;
    p->has_subgroup = has_subgroup;
-   p->has_barrier = has_barrier;
    p->bar_in_loop = bar_in_loop;
    p->bar_if_phi = bar_if_phi;
 }
@@ -1583,7 +1598,12 @@ tmu_format(const struct fmt_desc *f, enum mf_format *mf, uint8_t sw[4], bool *is
    const uint8_t *s = rgba;
    *is32 = false;
    switch (f->id) {
-   case F_ASTC_8X8: *mf = f->srgb ? MF_FORMAT_ASTC_8X8_SRGB : MF_FORMAT_ASTC_8X8; break;
+   case F_ASTC: {
+      /* MTLPixelFormatASTC_4x4_sRGB is 186, ASTC_4x4_LDR 204. Metal has no 191 and 209. */
+      const uint32_t n = f->mtl - (f->srgb ? 186 : 204);
+      *mf = (f->srgb ? MF_FORMAT_ASTC_4X4_SRGB : MF_FORMAT_ASTC_4X4) + n - (n > 4);
+      break;
+   }
    case F_RGBA8:    *mf = f->srgb ? MF_FORMAT_RGBA8_SRGB : MF_FORMAT_RGBA8_UNORM; break;
    case F_BGRA8:    *mf = f->srgb ? MF_FORMAT_BGRA8_SRGB : MF_FORMAT_BGRA8_UNORM; break;
    case F_R8:       if (f->srgb) return 0; *mf = MF_FORMAT_R8_UNORM; s = r; break;
@@ -1871,7 +1891,7 @@ lower_instr(nir_builder *b, nir_instr *instr, void *data)
          snprintf(lc->err, lc->err_size, "texture %u: no texture bound or unsupported pixel format", slot);
          lc->failed = true;
          return false;
-      } else if (f->id == F_ASTC_8X8) {
+      } else if (f->id == F_ASTC) {
          snprintf(lc->err, lc->err_size, "texture %u: ASTC requires a native 2D TMU read or sample", slot);
          lc->failed = true;
          return false;
@@ -4053,29 +4073,6 @@ cs_has_uneven_loop(const nir_shader *tmpl)
    return yes;
 }
 
-/* A partial group's variant answers in whole groups, like a guarded one: they set how far apart the groups
- * are, and the thread's index matches threads_per_threadgroup.
- * Unlike Apple: its GPUs give threads_per_threadgroup and the index by the partial group's own size. */
-static bool
-lower_partial_group(nir_builder *b, nir_intrinsic_instr *in, void *data)
-{
-   const uint32_t *whole = data;
-   const bool index = in->intrinsic == nir_intrinsic_load_local_invocation_index;
-   if (!index && in->intrinsic != nir_intrinsic_load_global_invocation_id)
-      return false;
-   b->cursor = nir_before_instr(&in->instr);
-   nir_def *id = nir_load_local_invocation_id(b);
-   if (index) {
-      nir_def *row = nir_iadd(b, nir_imul_imm(b, nir_channel(b, id, 2), whole[1]), nir_channel(b, id, 1));
-      id = nir_iadd(b, nir_imul_imm(b, row, whole[0]), nir_channel(b, id, 0));
-   } else {
-      nir_def *size = nir_imm_ivec3(b, (int)whole[0], (int)whole[1], (int)whole[2]);
-      id = nir_iadd(b, nir_imul(b, nir_load_workgroup_id(b), size), id);
-   }
-   nir_def_replace(&in->def, nir_u2uN(b, id, in->def.bit_size));
-   return true;
-}
-
 #define CS_SLICE_US 20000.0f
 static struct variant *
 get_variant(struct mfcs_pipeline *p, const struct variant_key *key, char *err, size_t err_size)
@@ -4113,7 +4110,7 @@ get_variant(struct mfcs_pipeline *p, const struct variant_key *key, char *err, s
       .max_units = MF_CS_MAX_TEXTURES,
       .ib_w = key->ib_w,
       .ib_h = key->ib_h,
-      .local = { key->whole[0], key->whole[1], key->whole[2] },
+      .local = { key->local[0], key->local[1], key->local[2] },
       .err = err,
       .err_size = err_size,
    };
@@ -4123,9 +4120,6 @@ get_variant(struct mfcs_pipeline *p, const struct variant_key *key, char *err, s
       logf_("mfcs: %s: %s", p->name, err);
       return NULL;
    }
-   if (memcmp(key->local, key->whole, sizeof(key->local)))
-      NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_partial_group, nir_metadata_control_flow,
-               (void *)key->whole);
    if (p->info.imageblock_pixel_bytes && key->ib_w && key->ib_h) {
       uint32_t ib_bytes = ((uint32_t)key->ib_w * key->ib_h * p->info.imageblock_pixel_bytes + 15u) & ~15u;
       s->info.shared_size = p->info.imageblock_shared_base + ib_bytes;
@@ -4273,53 +4267,6 @@ choose_local(const struct mfcs_pipeline *p, const uint32_t tpg[3], uint32_t loca
    return false;
 }
 
-/* Groups of one size: 'groups' of them from 'first' on, run by variant v. */
-struct cs_box {
-   uint32_t first[3], groups[3];
-   struct variant *v;
-};
-
-/* The boxes of a dispatch of wg workgroups; 0: a variant failed. It is one box, except where a grid of
- * threads cuts groups that have a barrier. V3D's barrier waits for every hardware thread of the group, and
- * one whose 16 threads are all past the grid would skip it behind guard_grid(): the others wait until the
- * GPU is reset. So these run without the guard: along each axis the whole groups, then the partial one at
- * its own size. All variants are compiled before the first box runs. Groups of more than 256 threads too,
- * with a barrier or without: coarsen_workgroup() does not leave out the threads past the grid. */
-static unsigned
-cs_boxes(struct mfcs_pipeline *p, const struct variant_key *key, const uint32_t wg[3], const uint32_t *grid,
-         struct cs_box box[8], char *err, size_t err_size)
-{
-   const uint32_t *tpg = key->whole;
-   if (!grid || !(p->has_barrier || key->coarsened) ||
-       !(grid[0] % tpg[0] || grid[1] % tpg[1] || grid[2] % tpg[2])) {
-      box[0] = (struct cs_box){ .groups = { wg[0], wg[1], wg[2] }, .v = get_variant(p, key, err, err_size) };
-      return box[0].v ? 1 : 0;
-   }
-   unsigned n = 0;
-   for (unsigned partial = 0; partial < 8; partial++) {   /* bit i: the last group along axis i */
-      struct variant_key k = *key;
-      struct cs_box *b = &box[n];
-      bool empty = false;
-      k.bounded = 0;
-      for (unsigned i = 0; i < 3; i++) {
-         const bool last = partial >> i & 1;
-         b->first[i] = last ? grid[i] / tpg[i] : 0;
-         b->groups[i] = last ? 1 : grid[i] / tpg[i];
-         if (last)
-            k.local[i] = grid[i] % tpg[i];
-         empty |= !b->groups[i] || !k.local[i];
-      }
-      if (empty)
-         continue;
-      k.coarsened = k.local[0] * k.local[1] * k.local[2] > V3D_MAX_WG;
-      b->v = get_variant(p, &k, err, err_size);
-      if (!b->v)
-         return 0;
-      n++;
-   }
-   return n;
-}
-
 struct shadow_cache_ent;
 struct cs_shadow_ref {
    struct shadow_cache_ent *cache_ent;
@@ -4333,16 +4280,21 @@ static uint32_t
 tex_byte_span(const struct mfcs_texture *bt)
 {
    const struct fmt_desc *fmt = fmt_lookup(bt->pixel_format);
-   const uint32_t side = fmt && fmt->id == F_ASTC_8X8 ? 8 : 1;
+   enum mf_format mf;
+   uint8_t sw[4];
+   bool is32;
+   uint32_t block_w = 1, block_h = 1;
+   if (fmt && fmt->id == F_ASTC && tmu_format(fmt, &mf, sw, &is32))
+      mf_format_block(mf, &block_w, &block_h);
    const uint32_t ly0 = bt->layers > 1 ? bt->layers : 1;
    /* a 4x multisample texture has twice as many rows as pixels (V3D's sample layout) */
-   uint32_t span = bt->pitch * ((bt->height + side - 1) / side) * ly0 * (bt->kind == MFCS_TEX_2D_MS ? 2 : 1);
+   uint32_t span = bt->pitch * DIV_ROUND_UP(bt->height, block_h) * ly0 * (bt->kind == MFCS_TEX_2D_MS ? 2 : 1);
    const uint32_t lvls = bt->levels > 1 ? (bt->levels < MFCS_MAX_LEVELS ? bt->levels : MFCS_MAX_LEVELS) : 1;
    for (uint32_t l = 1; l < lvls; l++) {
       const uint32_t lh = bt->height >> l ? bt->height >> l : 1;
       const uint32_t ly = bt->kind == MFCS_TEX_3D ? (ly0 >> l ? ly0 >> l : 1) : ly0;
       if (bt->level_offset[l] >= bt->offset) {
-         uint32_t end = (bt->level_offset[l] - bt->offset) + bt->level_pitch[l] * ((lh + side - 1) / side) * ly;
+         uint32_t end = (bt->level_offset[l] - bt->offset) + bt->level_pitch[l] * DIV_ROUND_UP(lh, block_h) * ly;
          if (end > span)
             span = end;
       }
@@ -4381,14 +4333,17 @@ wrap_bo(struct mf_bo *bo, uint32_t handle, uint32_t va)
 #define CS_SAFE_US 200000.0f
 #define CS_UNEVEN_THREADS (256u * 1024u)
 static bool
-cs_run_sliced(const struct cs_box *box, struct mf_compute_dispatch *d, uint64_t *us, unsigned *slices)
+cs_run_sliced(struct variant *v, struct mf_compute_dispatch *d, uint64_t *us, unsigned *slices)
 {
-   struct variant *v = box->v;
-   const uint32_t nx = box->groups[0], ny = box->groups[1], nz = box->groups[2];
+   const uint32_t nx = d->wg_x, ny = d->wg_y, nz = d->wg_z;
    const uint64_t all = (uint64_t)nx * ny * nz;
-   d->pipeline = &v->cp;
+   d->all_x = nx;
+   d->all_y = ny;
+   d->all_z = nz;
    uint64_t done = 0, last = 0;
    float top = 0;   /* peak time per workgroup */
+   *us = 0;
+   *slices = 0;
    while (done < all) {
       uint64_t want = v->us_per_wg > 0 ? (uint64_t)(CS_SLICE_US / v->us_per_wg) : all <= 4 ? all : (all + 63) / 64;
       if (last && want > last * 8)
@@ -4406,9 +4361,9 @@ cs_run_sliced(const struct cs_box *box, struct mf_compute_dispatch *d, uint64_t 
          want = 1u << 22;
       /* Each axis is limited to 65,535 groups. Split at row and layer boundaries. */
       const uint32_t x = (uint32_t)(done % nx), y = (uint32_t)(done / nx % ny), z = (uint32_t)(done / nx / ny);
-      d->base_x = box->first[0] + x;
-      d->base_y = box->first[1] + y;
-      d->base_z = box->first[2] + z;
+      d->base_x = x;
+      d->base_y = y;
+      d->base_z = z;
       d->wg_x = nx - x;
       d->wg_y = d->wg_z = 1;
       if (x || want < nx || nx > 65535) {
@@ -4478,7 +4433,6 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
                p->bar_if_phi ? ", barrier in an unsupported if" : "");
       return 0;
    }
-   memcpy(key.whole, key.local, sizeof(key.whole));
    key.bounded = grid != NULL;
    if (p->info.tile_rt_mask && (!bind->imageblock_width || !bind->imageblock_height)) {
       snprintf(err, err_size, "%s: a tile function needs the tile size (imageblock_width/height)", p->name);
@@ -4542,7 +4496,7 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
          snprintf(err, err_size, "%s: texture %u pixel format %u is not supported", p->name, t, bt->pixel_format);
          return 0;
       }
-      if (f && f->id == F_ASTC_8X8 && (p->tex_write_mask & (1u << t))) {
+      if (f && f->id == F_ASTC && (p->tex_write_mask & (1u << t))) {
          snprintf(err, err_size, "%s: texture %u (ASTC) cannot be written", p->name, t);
          return 0;
       }
@@ -4626,18 +4580,13 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
                                (p->tex_read_mask & ~p->tex_write_mask & (1u << i)));
       }
    }
-   uint32_t wg[3];
-   for (unsigned i = 0; i < 3; i++)
-      wg[i] = tgs[i] * (key.coarsened ? 1 : tpg[i] / key.local[i]);
-   struct cs_box box[8];
-   const unsigned nboxes = cs_boxes(p, &key, wg, grid, box, err, err_size);
-   if (!nboxes) {
+   struct variant *v = get_variant(p, &key, err, err_size);
+   if (!v) {
       pthread_mutex_unlock(&g_lock);
       if (!err[0])
          snprintf(err, err_size, "%s: out of memory", p->name);
       return 0;
    }
-   struct variant *v = box[0].v;   /* (every box has the same texture units) */
 
    /* parameter block + setBytes data in the scratch BO */
    uint8_t *sc = g_scratch->map;
@@ -4675,6 +4624,7 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
    static struct mf_bo bos[MFCS_MAX_BUFFERS + MFCS_MAX_TEXTURES];
    struct mf_compute_dispatch d;
    memset(&d, 0, sizeof(d));
+   d.pipeline = &v->cp;
    d.ubo_bo[MFCS_PARAM_UBO] = g_scratch;
    d.ubo_offset[MFCS_PARAM_UBO] = 0;
    d.ubo_size[MFCS_PARAM_UBO] = CS_PARAM_BYTES;
@@ -4800,21 +4750,26 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
       memcpy(tb->swizzle, sw, 4);
    }
    d.num_textures = ok ? v->nunits : 0;
-   d.all_x = wg[0];
-   d.all_y = wg[1];
-   d.all_z = wg[2];
+   if (ok) {
+      if (key.coarsened) {
+         d.wg_x = tgs[0];
+         d.wg_y = tgs[1];
+         d.wg_z = tgs[2];
+      } else {
+         d.wg_x = tgs[0] * (tpg[0] / key.local[0]);
+         d.wg_y = tgs[1] * (tpg[1] / key.local[1]);
+         d.wg_z = tgs[2] * (tpg[2] / key.local[2]);
+      }
+   }
    uint64_t job_us = 0;
    unsigned slices = 0;
    if (ok) {
       const uint64_t t0 = mf_perf_now_ns();
-      for (unsigned i = 0; i < nboxes && ok; i++) {
-         v = box[i].v;
-         ok = cs_run_sliced(&box[i], &d, &job_us, &slices);
-      }
-      if (!ok) {
+      if (!cs_run_sliced(v, &d, &job_us, &slices)) {
          snprintf(err, err_size, "%s: CSD submit failed (kr 0x%x) in slice %u, %ux%ux%u x local %ux%ux%u, %.0f us per group",
                   p->name, rp_last_kr(), slices, d.all_x, d.all_y, d.all_z, key.local[0], key.local[1], key.local[2],
                   v->us_per_wg);
+         ok = 0;
       }
       mf_perf_record_csd(mf_perf_now_ns() - t0, p->name);
    }
@@ -4829,7 +4784,7 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
    }
    if (ok && g_log) {
       logf_("mfcs: %s dispatched %ux%ux%u x local %ux%ux%u (%llu us)%s", p->name, d.all_x, d.all_y, d.all_z,
-            key.local[0], key.local[1], key.local[2], (unsigned long long)job_us, slices > nboxes ? " sliced" : "");
+            key.local[0], key.local[1], key.local[2], (unsigned long long)job_us, slices > 1 ? " sliced" : "");
       for (unsigned t = 0; t < MFCS_MAX_TEXTURES; t++)
          if (used_tex & (1u << t))
             logf_("mfcs:   texture %u: BO %u va 0x%x+%u %ux%u pitch %u format %u", t, bind->textures[t].handle,
@@ -5331,7 +5286,6 @@ static pthread_mutex_t g_rp_share_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct mfrp_pipeline *g_rp_share;
 /* counters (mfrp_debug_counts) and the compile thread limit (mfrp_set_compile_threads) */
 static uint64_t g_rp_ntranslations, g_rp_ncompiles;
-static unsigned g_rp_thread_limit;
 
 /* The AIR of both stages translated into the pipeline's NIR templates, and what the draws need
  * from them (attributes, texture masks); false + err if it does not translate or does not fit the
@@ -6097,6 +6051,23 @@ rp_xr_instr(nir_builder *b, nir_intrinsic_instr *in, void *arg)
    return true;
 }
 
+/* Fragment shaders this large take seconds to compile. */
+#define RP_LARGE_BLOCKS 256
+
+static void
+rp_notice(const struct mfrp_pipeline *p, const struct rp_variant *v, unsigned blocks, uint64_t us)
+{
+   if (!g_notice)
+      return;
+   char m[400];
+   if (us)
+      snprintf(m, sizeof(m), "large shader %s #%u compiled in %llu ms: %u instructions", p->name, v->serial,
+               (unsigned long long)(us / 1000), v->rp.fs.qpu_count);
+   else
+      snprintf(m, sizeof(m), "large shader %s #%u: compiling %u blocks", p->name, v->serial, blocks);
+   g_notice(m);
+}
+
 /* Compiles variant v (state RP_V_COMPILING, owned by the caller) without any
  * global lock: the fragment shader on this thread, the coordinate shader on
  * another and the render vertex shader, which needs the FS's inputs, on a
@@ -6140,6 +6111,11 @@ rp_compile_variant(struct mfrp_pipeline *p, struct rp_variant *v)
    fs->info.num_textures = 0;
    fs->info.num_images = 0;
    nir_validate_shader(fs, "mfrp fs");
+   nir_function_impl *fs_impl = nir_shader_get_entrypoint(fs);
+   nir_metadata_require(fs_impl, nir_metadata_block_index);
+   const unsigned fs_blocks = fs_impl->num_blocks;
+   if (fs_blocks >= RP_LARGE_BLOCKS)
+      rp_notice(p, v, fs_blocks, 0);
 
    nir_shader *vs = rp_clone_template(&p->vs);
    NIR_PASS(_, vs, nir_lower_returns);
@@ -6249,6 +6225,8 @@ rp_compile_variant(struct mfrp_pipeline *p, struct rp_variant *v)
       logf_("mfrp: %s", err);
       return false;
    }
+   if (fs_blocks >= RP_LARGE_BLOCKS)
+      rp_notice(p, v, fs_blocks, rp_now_us() - t0);
    logf_("mfrp: %s variant #%u%s: VS %u%s, FS %u QPU instructions, spill %u bytes/thread, %u TMU units "
          "(%llu ms: FS %llu, CS %llu alongside, VS %llu%s)", p->name, v->serial, key->points ? " (points)" : "",
          v->rp.vs.qpu_count,

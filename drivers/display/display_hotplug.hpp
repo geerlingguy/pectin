@@ -300,10 +300,8 @@ inline bool needs_new_scanout(bool fb_is_firmware, uint32_t fb_w, uint32_t fb_h,
  * accepted); release(port) drops it.
  * ------------------------------------------------------------------------------------------ */
 inline constexpr uint32_t kNotifyTypes = 12u;       /* IOMobileFramebufferUserClient: types 0..11 */
-/* The types are those IOMobileFramebuffer.framework passes to SetNotify: 0 hot plug, 1 power, 4 CRC,
- * 5 vertical sync, 6 a swap is needed, 9 a reset of the display processor, 11 genlock. */
 inline constexpr uint32_t kNotifyHotPlug = 0u;
-inline constexpr uint32_t kNotifyVSync = 5u;
+inline constexpr uint32_t kNotifyVSync = 1u;
 /* The frame time a VSync notification reports, in timer ticks. A display often runs faster than the
  * mode its EDID prefers. */
 constexpr uint64_t frame_ticks(uint64_t timer_hz, uint32_t running_mhz, uint32_t preferred_mhz) noexcept {
@@ -326,7 +324,7 @@ struct NotifyClient {
     uint64_t hotplug_callback;       /* userland callout (IOMobileFramebuffer.framework) */
     uint64_t hotplug_refcon;
     uint64_t hotplug_ref[8];         /* OSAsyncReference64 built in the client's own SetNotify call */
-    uint64_t vsync_ref[8];           /* OSAsyncReference64 for type 5 VSync/VBL notifications */
+    uint64_t vsync_ref[8];           /* OSAsyncReference64 for type 1 VSync/VBL notifications */
     bool hotplug_armed;
     bool vsync_armed;
 };
@@ -373,8 +371,7 @@ struct NotifyTable {
     }
 
     /* SetNotify(callback, refcon, type, mask). callback == 0 removes the callout.
-     * Supports hot-plug (type 0) and VSync/VBL (type 5); other types are accepted and ignored.
-     * Unlike Apple: a client that asks for power changes (type 1) is never told of one.
+     * Supports hot-plug (type 0) and VSync/VBL (type 1); other types are accepted and ignored.
      * make_ref(port, callback, refcon, ref[8]) builds the async reference (in the kernel:
      * IOUserClient::setAsyncReference64 with the calling task). */
     template <typename MakeRef>

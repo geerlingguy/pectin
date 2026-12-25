@@ -1,6 +1,6 @@
 # Rosetta 2
 
-pectin runs Intel (x86_64) apps with Apple’s Rosetta 2. The [installer](../tools/prepare/README.md) asks whether to include it on drives of at least 64 GB.
+pectin runs Intel (x86_64) apps with Apple’s Rosetta 2. The [installer](../tools/prepare/README.md) includes everything on drives of at least 64 GB, if Rosetta is installed on the Mac that prepares the drive. There is nothing to turn on.
 
 Intel apps start and look as usual, but they run slower than native ones. Prefer the Apple silicon version of an app if there is one.
 
@@ -19,11 +19,11 @@ The Cortex-A76 lacks several features of Apple’s cores that Rosetta relies on.
 
 Native apps are unaffected.
 
-**Adapted Rosetta.** pectin contains no Apple software. If you choose Intel apps, the installer downloads Rosetta from Apple under [Apple’s license](runtime.md#runtime-distribution). The build adapts and signs it, and adds its signature to the kernel’s trust cache. The kernel and the adapted copy belong together, like the kernel and `PectinMetal.bundle`.
+**Adapted Rosetta.** pectin contains no Apple software. The build copies Rosetta from your Mac’s `/Library/Apple/usr`, adapts and signs the copy, and adds its signature to the kernel’s trust cache. Your Mac’s own copy stays as it is. The kernel and the adapted copy belong together, like the kernel and `PectinMetal.bundle`.
 
 **System libraries.** Apple ships the Intel system libraries with a finished translation. That translation depends on Apple’s floating-point mode, so `sinf` or `log` would return wrong numbers. The installer replaces it with one made by the adapted Rosetta.
 
-**Metal.** An Intel app needs an Intel version of the graphics driver. If you include Intel apps, the build adds one to `PectinMetal`, together with [the parts of LLVM](../third_party/llvm/build.sh) that compile shaders. The first build takes about a minute longer on a fast Mac.
+**Metal.** An Intel app needs an Intel version of the graphics driver. If Rosetta is installed on the Mac, the build adds one to `PectinMetal`, together with [the parts of LLVM](../third_party/llvm/build.sh) that compile shaders. The first build takes about a minute longer on a fast Mac.
 
 **Signature checks.** AMFI expects the translation of an Apple program to be in Apple’s own trust cache. Adapted translations can’t be, so [one check](../kernel/translation/el1.py) in `supplementalVnodeCheckSignature` is off. Rosetta’s helper still signs every translation, and AMFI still verifies that signature.
 
@@ -48,14 +48,15 @@ A window with an animated layer reaches the display’s full refresh rate. The G
 
 ## Existing installations
 
-1. Build pectin with [`apple/RosettaUpdateAuto.pkg`](runtime.md#local-prerequisites) and [update the installation](runtime.md#updating-an-existing-installation), including `Library/Apple/usr`.
-2. Prepare the Intel system libraries on the Mac. The folder takes about 5.5 GB.
+1. Install Rosetta on your Mac with `softwareupdate --install-rosetta`, if it isn’t there yet.
+2. Build pectin and [update the installation](runtime.md#updating-an-existing-installation), including `Library/Apple/usr`.
+3. Prepare the Intel system libraries on the Mac. The folder takes about 5.5 GB.
 
    ```sh
    python3 -B tools/rosetta/libraries.py UniversalMac_27.2.1_26B131_Restore.ipsw Rosetta
    ```
 
-3. Copy the `Rosetta` folder to the Pi. In Terminal on the Pi, put it into place and restart.
+4. Copy the `Rosetta` folder to the Pi. In Terminal on the Pi, put it into place and restart.
 
    ```sh
    sudo ditto Rosetta /System/Volumes/Preboot/Cryptexes/Rosetta

@@ -56,7 +56,6 @@ struct StationEndpoint {
     int16_t cached_rssi;
     int16_t cached_noise;
     uint32_t cached_rate_mbps;
-    uint32_t cached_nrate;
     uint64_t tx_packets;
     uint64_t rx_packets;
     uint8_t scan_request[kWclScanRequestBytes];

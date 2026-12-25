@@ -39,8 +39,7 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_env = -1;              /* PECTIN_WS_GPU */
 static bool g_inited, g_dead;
 /* The kernel resets the GPU after a failed job and goes on, so one failure costs one job. Several in a row turn the
- * GPU path off for a while, longer each time, until jobs work again.
- * Unlike Apple: the CPU draws meanwhile. Apple's window server only redraws the screen after a failed job. */
+ * GPU path off for a while, longer each time, until jobs work again. */
 #define FAILURES_IN_A_ROW 4
 #define FAILURE_MEMORY_NS 10000000000ull   /* working this long forgets the failures before */
 #define PAUSE_MIN_NS 1000000000ull
@@ -1230,7 +1229,7 @@ color_opcode(nir_builder *b, unsigned op, nir_def *c, int off)
 #undef PX
 }
 
-/* A program works on the colour without its alpha. Y'CbCr has alpha 1, so nothing has to be divided by it. */
+/* Y'CbCr has alpha 1, so nothing has to be divided by it */
 static nir_def *
 color_program(nir_builder *b, uint64_t key, unsigned s, nir_def *t)
 {
@@ -1239,17 +1238,12 @@ color_program(nir_builder *b, uint64_t key, unsigned s, nir_def *t)
       return t;
    const uint32_t prog = g_cprogs[id - 1];
    const int block = (int)PARAM_STRIDE * (s && KEY_CPROG(key, 0) ? 2 : 1);
-   nir_def *c = nir_channels(b, t, 0x7), *a = nir_channel(b, t, 3);
-   const bool premultiplied = !mfws_fmt_is_ycc((int)KEY_FMT(key, s));
-   if (premultiplied)
-      c = nir_fmul(b, c, nir_frcp(b, nir_fmax(b, a, nir_imm_float(b, 1e-4f))));
+   nir_def *c = nir_channels(b, t, 0x7);
    for (int k = 0; k < MFWS_CPROG_OPS; k++)
       c = color_opcode(b, (prog >> (5 * k)) & 31u, c, block + k * 7 * 16);
    if (KEY_CCLAMP(key, s))
       c = nir_fsat(b, c);
-   if (premultiplied)
-      c = nir_fmul(b, c, a);
-   return with_alpha(b, c, a);
+   return with_alpha(b, c, nir_channel(b, t, 3));
 }
 
 static nir_def *
@@ -3739,7 +3733,7 @@ draw_locked(const struct mfws_draw *d)
    uint32_t cp_blocks = 0;
    for (int t = 0; t < ntex; t++) {
       const struct mfws_surface *s = &d->tex[t];
-      const unsigned id = n.used[t] && s->cparams ? cprog_id(s->cprog) : 0;
+      const unsigned id = n.used[t] && s->cparams && mfws_fmt_is_ycc(n.fmt[t]) ? cprog_id(s->cprog) : 0;
       if (id) {
          cp_key |= (uint64_t)id << (t ? 52 : 47) | (uint64_t)(s->cclamp != 0) << (t ? 58 : 57);
          cp_blocks++;

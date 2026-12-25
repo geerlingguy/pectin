@@ -37,7 +37,7 @@ On the 8 GB Pi 5 at 1920 × 1080 and 120 Hz, dragging one Finder window over ano
 | --- | --- | --- |
 | Metal | The Pi 5 and CM5 rendered all nine fixed test scenes. Compute results matched the CPU reference across 5,120 values. | Supported features vary by app. The driver reports a subset of Metal capabilities. |
 | Safari | JavaScript ran and Canvas returned all 11 expected gray levels. | The test covers pixel accuracy on a local page. Browser speed was not measured. |
-| HEVC | Two warm 1080p60 runs dropped 129 of 1,126 frames and 124 of 1,122 frames at the 20.2-second sample. The first launch stalled, advancing only 3.7 seconds in 23.3 seconds. In a test player on the Pi 500+ with the [faster memory setting](memory.md), the 4K Golden Gate wallpaper showed 30 pictures per second, a 1080p60 10-bit video about 55, and two 4K60 10-bit videos about 24 and 15. With the default setting it was 24 to 29, 41, 11 and 16. | The [hardware decoder](../drivers/video/hevc_engine.cpp) runs on BCM2712 boards with up to 16 GB of memory. It skips pictures it has no time for. |
+| HEVC | Two warm 1080p60 runs dropped 129 of 1,126 frames and 124 of 1,122 frames at the 20.2-second sample. The first launch stalled, advancing only 3.7 seconds in 23.3 seconds. | The [hardware decoder](../drivers/video/hevc_engine.cpp) runs on BCM2712 boards with up to 16 GB of memory. |
 | HDMI audio | Stereo output at 48 kHz has worked on the Pi 5. | The audio device can be missing after startup. |
 
 The Pi 5 took 481 ms and 2,458 ms to compile and draw two [offscreen test scenes](../tests/pi/pressure.m). Repeating the draws took 0.5 ms and 2.0 ms. Both images matched the Apple silicon reference. Each timing comes from a single draw with no control over the cache state.
