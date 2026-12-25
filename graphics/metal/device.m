@@ -710,9 +710,17 @@ static inline void rv_tex_refresh_iosurf(PectinV3DTexture *t) {
         r->_contentGen = ++gPectinTexGen;
     }
 }
+/* WindowServer copies a surface again only when its seed moves. An Apple GPU moves it with every write;
+ * here a lock for writing does, also inside the lock that the texture holds. */
+static inline void rv_tex_surface_changed(PectinV3DTexture *root) {
+    void *surface = root->_parentBuf ? root->_parentBuf->_iosurface : root->_iosurface;
+    if (gIsWindowServer || !surface) return;
+    if (IOSurfaceLock(surface, 0u, NULL) == KERN_SUCCESS) IOSurfaceUnlock(surface, 0u, NULL);
+}
 static inline void rv_tex_mark_cpu_wrote(PectinV3DTexture *t) {
     PectinV3DTexture *r = rv_tex_root(t);
     if (!r) return;
+    rv_tex_surface_changed(r);
     r->_cpuDirty = 1;
     r->_gpuNeedsCpuSync = 0;
     r->_uifDirty = 1;
@@ -730,6 +738,7 @@ static inline void rv_tex_new_contents(PectinV3DTexture *t) {
 static inline void rv_tex_finish_gpu_draw(PectinV3DTexture *t, int skippedPostSync, uint64_t gen) {
     PectinV3DTexture *r = rv_tex_root(t);
     if (!r) return;
+    rv_tex_surface_changed(r);
     r->_cpuDirty = 0;
     r->_gpuNeedsCpuSync = skippedPostSync ? 1 : 0;
     r->_uifDirty = 1;
