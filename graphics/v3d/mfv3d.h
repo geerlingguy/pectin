@@ -531,6 +531,8 @@ struct mf_job {
     * every sample of every target and of depth/stencil; loads and stores move all samples
     * (struct mf_rt_target), a depth/stencil surface is 2x as wide and tall as the pass */
    bool counting;                 /* the last draw had an occlusion counter */
+   bool counted;                  /* Some draw had one. Each tile then ends by turning it off: the renderer
+                                   * keeps the address, and later jobs would write to it after it is freed. */
    bool msaa;
    /* layered pass: 'layers' layers rendered from per-layer tile lists (the binner sorts
     * primitives by their geometry shader's layer); each target's layer k at k * layer_stride,
