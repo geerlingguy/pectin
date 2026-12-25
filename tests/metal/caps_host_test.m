@@ -87,8 +87,9 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
   CHECK(scheduledRuns == 100 && completedRuns == 100 && inOrder, "every command buffer handler runs once, in order (%d, %d)",
         scheduledRuns, completedRuns);
   CHECK(![dev supportsFamily:MTLGPUFamilyApple1], "Apple1 unavailable");
-  CHECK(![dev supportsFamily:MTLGPUFamilyMac2] && ![dev supportsFamily:MTLGPUFamilyCommon3] &&
-        [dev supportsFamily:MTLGPUFamilyCommon1], "Common1 only");
+  const BOOL webkit = !strcmp(prog, "com.apple.WebKit.GPU");
+  CHECK([dev supportsFamily:MTLGPUFamilyMac2] == webkit && ![dev supportsFamily:MTLGPUFamilyCommon3] &&
+        [dev supportsFamily:MTLGPUFamilyCommon1], "Common1 only, and Mac2 for WebKit's WebGL");
   CHECK(![dev supportsFeatureSet:10000], "macOS_GPUFamily1_v1 unavailable");
   CHECK([dev argumentBuffersSupport] == 0, "argument buffers tier 1");
   CHECK([dev supportsTextureSampleCount:4], "sample count 4 YES");

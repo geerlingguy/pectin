@@ -12363,7 +12363,12 @@ PECTIN_RESOLVE_FALLBACK
     /* Mac1/Mac2 imply BC texture compression (none here: isBCTextureCompressionSupported NO),
      * Common2 and Common3 more than this device has (counting occlusion queries, indirect
      * command buffers): applications get Common1 only. Indirect draws and
-     * dispatches themselves work (read at execution time) */
+     * dispatches themselves work (read at execution time).
+     * WebKit starts WebGL only on Mac2. It asks about BC textures separately. */
+    if (family == 2002) {
+        const char *prog = getprogname();
+        return prog && !strcmp(prog, "com.apple.WebKit.GPU");
+    }
     return family == 3001 ? YES : NO;
 }
 /* the MTLFeatureSet values (iOS, tvOS, macOS GPU families 1/2): all of them imply features this
