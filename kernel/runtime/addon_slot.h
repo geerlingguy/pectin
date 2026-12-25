@@ -72,4 +72,11 @@ typedef void (*addon_entry_t)(const struct addon_host *host);
 #define ADDON_DESKTOP_BUNDLE "/Library/GPUBundles/AddonDesktop.bundle/Contents/MacOS/AddonDesktop"
 #define ADDON_DESKTOP_SYMBOL "addon_desktop_device"
 
+/* In every other program the plug-in may ask the same bundle, if ADDON_APPS_LIST exists:
+ *     id addon_app_device(uint32_t accelerator_port)   (0 or nil: the host uses its own)
+ * with the same rules. The list is the add-on's: it names the programs that get its device, one per line, "*" for all.
+ * The host only looks whether it is there, so that programs don't load the bundle for nothing. */
+#define ADDON_APPS_LIST "/Library/GPUBundles/addon-apps"
+#define ADDON_APP_SYMBOL "addon_app_device"
+
 #endif
