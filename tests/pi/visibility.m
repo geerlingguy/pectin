@@ -5,7 +5,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-enum { Size = 256 };
+enum { TestSize = 256 };
 
 static NSString *const source = @"#include <metal_stdlib>\n"
 "using namespace metal;\n"
@@ -13,7 +13,7 @@ static NSString *const source = @"#include <metal_stdlib>\n"
 "    return float4(i & 1 ? r.z : r.x, i & 2 ? r.w : r.y, 0.5, 1); }\n"
 "fragment float4 f() { return float4(0, 1, 0, 1); }\n";
 
-typedef struct { float x0, y0, x1, y1; } Rect;
+typedef struct { float x0, y0, x1, y1; } TestRect;
 
 int main(int argc, char **argv) { @autoreleasepool {
     id<MTLDevice> device = nil;
@@ -31,15 +31,15 @@ int main(int argc, char **argv) { @autoreleasepool {
     id<MTLRenderPipelineState> pipeline = pd.vertexFunction ? [device newRenderPipelineStateWithDescriptor:pd error:&error] : nil;
     if (!pipeline) { printf("FAILED: %s\n", error.localizedDescription.UTF8String); return 1; }
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                  width:Size height:Size mipmapped:NO];
+                                                                                  width:TestSize height:TestSize mipmapped:NO];
     td.usage = MTLTextureUsageRenderTarget;
     id<MTLTexture> target = [device newTextureWithDescriptor:td];
     id<MTLCommandQueue> queue = [device newCommandQueue];
     id<MTLBuffer> results = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
 
-    const Rect all = { -1, -1, 1, 1 }, left = { -1, -1, 0, 1 }, corner = { -1, -1, -0.75, -0.75 };
+    const TestRect all = { -1, -1, 1, 1 }, left = { -1, -1, 0, 1 }, corner = { -1, -1, -0.75, -0.75 };
     // Each pass: up to three draws, and the result offset each one counts at (-1: not counted).
-    const struct { const char *name; int draws; Rect r[3]; int at[3]; uint64_t want[3]; } passes[] = {
+    const struct { const char *name; int draws; TestRect r[3]; int at[3]; uint64_t want[3]; } passes[] = {
         { "last draw counted", 1, { all }, { 0 }, { 65536, 77, 77 } },
         { "clear only", 0, { all }, { -1 }, { 77, 77, 77 } },
         { "counted, then others not counted", 2, { all, corner }, { 0, -1 }, { 65536, 77, 77 } },
@@ -67,7 +67,7 @@ int main(int argc, char **argv) { @autoreleasepool {
                 if (!k || at != passes[p].at[k - 1])   // Metal wants each offset set once per pass
                     [encoder setVisibilityResultMode:at < 0 ? MTLVisibilityResultModeDisabled : MTLVisibilityResultModeCounting
                                               offset:at < 0 ? 0 : at];
-                [encoder setVertexBytes:&passes[p].r[k] length:sizeof(Rect) atIndex:0];
+                [encoder setVertexBytes:&passes[p].r[k] length:sizeof(TestRect) atIndex:0];
                 [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
             }
             [encoder endEncoding];
