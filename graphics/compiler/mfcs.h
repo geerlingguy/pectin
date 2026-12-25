@@ -401,6 +401,8 @@ struct mfrp_draw_state {
    /* as mfcs_bindings.used, for both stages */
    const struct mfcs_buffer *used;
    uint32_t used_count;
+   /* setVisibilityResultMode: the result's offset + 1, or 0 when samples are not counted */
+   uint32_t visibility;
 };
 
 struct mfrp_draw {
@@ -460,6 +462,10 @@ int mfrp_pass_set_color_store(struct mfrp_pass *pass, unsigned index, uint8_t st
                               size_t err_size);
 /* Set the final action of an attachment reserved with MTLStoreActionUnknown. */
 int mfrp_pass_set_zs_store(struct mfrp_pass *pass, uint8_t stencil, uint8_t store);
+/* Occlusion queries: the pass writes a 64-bit sample count to 'results' at every offset counted at, 0 without
+ * draws. The pass must not be queued (mfrp_enqueue), and 'results' must last until it ends. */
+void mfrp_pass_set_visibility(struct mfrp_pass *pass, void *results, size_t size);
+int mfrp_pass_count_at(struct mfrp_pass *pass, uint32_t offset, char *err, size_t err_size);
 /* A render pass barrier (textureBarrier, memoryBarrier... after the fragment or tile stage):
  * what the pass's draws so far wrote is in memory before its next draws read it. V3D renders a
  * job's draws tile by tile from the tile buffer, so the job ends there (every colour target

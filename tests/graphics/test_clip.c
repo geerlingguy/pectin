@@ -6,9 +6,31 @@
 
 static struct mf_offline gpu;
 
+/* How many occlusion counter packets with this address the job's binning list has. */
+static unsigned counters(const struct mf_job *job, uint32_t address)
+{
+   uint8_t packet[5] = { 92, address, address >> 8, address >> 16, address >> 24 };
+   unsigned n = 0;
+   const uint8_t *list = job->bcl.base;
+   for (uint32_t i = job->draws_at; i + 5 <= (uint32_t)((const uint8_t *)job->bcl.next - list); ++i)
+      n += !memcmp(list + i, packet, 5);
+   return n;
+}
+
+/* How many tile lists of the job turn the counter off right after their draws. */
+static unsigned tile_counters_off(const struct mf_job *job)
+{
+   static const uint8_t end[7] = { 21, 0, 92 };   /* branch to the implicit list, then counter address 0 */
+   unsigned n = 0;
+   for (const uint8_t *at = job->indirect.base; at + sizeof(end) <= (const uint8_t *)job->indirect.next; ++at)
+      n += !memcmp(at, end, sizeof(end));
+   return n;
+}
+
 int main(void)
 {
    char err[256] = "";
+   int ok;
    FILE *file = fopen("clip.bc", "rb");
    if (!file) return 1;
    uint8_t bytes[16384];
@@ -37,6 +59,59 @@ int main(void)
    }
    mfrp_pipeline_destroy(p);
    puts("PASS integer vertex fetch, bit extraction and six clip distances");
+   struct mf_bo *rt = mf_bo_create(&g_dev, 64 * 64 * 4, "target");
+   struct mfrp_pass_desc pd = {
+      .width = 64, .height = 64,
+      .color[0] = { .pixel_format = 81, .handle = rt->handle, .va = rt->offset, .width = 64, .height = 64,
+                    .pitch = 256, .load = 2, .store = 1 },
+   };
+   uint64_t results[4] = { 9, 9, 9, 9 };
+   uint8_t vertices[60] = {0};
+   struct mfrp_draw_state st = {
+      .viewport = { 0, 0, 64, 64, 0, 1 }, .depth_compare = 7,
+      .vs.buffers[0] = { .bytes = vertices, .bytes_len = sizeof(vertices) },
+   };
+   const struct mfrp_draw draw = { .primitive = 3, .vertex_count = 3, .instance_count = 1 };
+   d.fs_name = "clip_fragment";
+   st.pipeline = p = mfrp_pipeline_create(&d, err, sizeof(err));
+   struct mfrp_pass *ps = p ? mfrp_pass_begin(&pd, err, sizeof(err)) : NULL;
+   if (!ps) {
+      fprintf(stderr, "counting pass failed: %s\n", err);
+      return 1;
+   }
+   mfrp_pass_set_visibility(ps, results, sizeof(results));
+   ok = mfrp_pass_count_at(ps, 0, err, sizeof(err)) && mfrp_pass_count_at(ps, 16, err, sizeof(err)) &&
+        !mfrp_pass_count_at(ps, 32, err, sizeof(err)) && !mfrp_pass_count_at(ps, 4, err, sizeof(err));
+   for (unsigned i = 0; ok && i < 4; ++i) {
+      st.visibility = i == 1 || i == 2 ? 17 : 0;
+      ok = mfrp_draw(ps, &st, &draw, err, sizeof(err));
+   }
+   ok = ok && ps->nvis == 2 && counters(&ps->job, ps->vis_bo->offset + 4) == 2 && counters(&ps->job, 0) == 1;
+   ((uint32_t *)ps->vis_bo->map)[1] = 1234;   /* as the GPU would */
+   ok = ok && mfrp_pass_end(ps, NULL, err, sizeof(err));
+   if (!ok || results[0] != 0 || results[1] != 9 || results[2] != 1234 || results[3] != 9) {
+      fprintf(stderr, "visibility results failed: %s\n", err);
+      return 1;
+   }
+   /* Every tile turns its counter off, also when a later draw without one does not reach that tile. */
+   for (unsigned counted = 0; counted < 2; ++counted) {
+      struct mf_submit_cl sub;
+      ps = mfrp_pass_begin(&pd, err, sizeof(err));
+      if (ps)
+         mfrp_pass_set_visibility(ps, results, sizeof(results));
+      for (unsigned i = 0; ps && i < 2; ++i) {
+         st.visibility = counted && !i;
+         if (!mfrp_draw(ps, &st, &draw, err, sizeof(err)))
+            return fprintf(stderr, "counting draw failed: %s\n", err), 1;
+      }
+      if (!ps || !mf_job_end(&ps->job, &sub) || tile_counters_off(&ps->job) != counted) {
+         fprintf(stderr, "tiles of a pass %s counting: wrong counter state at their end\n", counted ? "with" : "without");
+         return 1;
+      }
+      rp_pass_free_locked(ps);
+   }
+   mfrp_pipeline_destroy(p);
+   puts("PASS visibility results: counted draws, 0 without draws, other bytes unchanged");
    d.vs_name = "packed_vertex";
    d.fs_name = "depth_fragment";
    d.depth_format = 252;
