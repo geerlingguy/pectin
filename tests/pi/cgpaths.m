@@ -69,7 +69,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     gPicture = CGBitmapContextCreateImage(p);
     int bad = 0;
     for (int k = 0; k < (int)(sizeof(kName) / sizeof(*kName)); k++) {
-        IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef)@{ (id)kIOSurfaceWidth: @N, (id)kIOSurfaceHeight: @N, (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA') });
+        IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef)@{ (id)kIOSurfaceWidth: @(N), (id)kIOSurfaceHeight: @(N), (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA') });
         CGContextRef g = CGIOSurfaceContextCreate(s, N, N, 8, 32, cs, info), b = CGBitmapContextCreate(NULL, N, N, 8, 0, cs, info);
         if (!g) { printf("no IOSurface context\n"); return 2; }
         const CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
