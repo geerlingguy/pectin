@@ -58,6 +58,14 @@ def fast_path(work):
     return run(image, "virt", b"PASS fast path for undefined instructions\n", 30)
 
 
+def device_memory(work):
+    image = work / "device_memory.elf"
+    subprocess.run([*compiler, "-O2", "-Wall", "-Wextra", "-ffixed-x18", "-mstrict-align",
+                    "-I", translation, "-Wl,-Ttext=0x40080000,--no-warn-rwx-segments,-e,test_entry",
+                    tests / "device_memory.c", translation / "x86_float.S", "-o", image], check=True)
+    return run(image, "virt", b"PASS emulated access to device memory\n", 10)
+
+
 with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor() as pool:
-    for result in pool.map(lambda test: test(Path(directory)), (entry, fast_path)):
+    for result in pool.map(lambda test: test(Path(directory)), (entry, fast_path, device_memory)):
         print(result)

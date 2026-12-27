@@ -25,7 +25,11 @@ typedef struct {
 
 /* XNU vma2 (26B131) phystokv @ 0xfffffe000a09e740 */
 typedef uint64_t (*phystokv_fn_t)(uint64_t pa);
+#ifndef VMA2_PHYSTOKV_VA  /* tests/cpu/device_memory.c has its own */
 #define VMA2_PHYSTOKV_VA 0xfffffe000a09e740ULL
+#endif
+/* What it reads (el1.py) */
+extern const volatile uint64_t gphys_base, real_phys_size;
 
 _Static_assert(offsetof(arm_saved_state64_t, pc) == 0x108, "instruction pointer");
 _Static_assert(offsetof(arm_saved_state64_t, far) == 0x118, "fault address");
@@ -131,7 +135,10 @@ static inline uint64_t translate_el0_fetch(uint64_t va, uint64_t *failure) {
     return (par & 0x0000fffffffff000ULL) | (va & 0xfffULL);
 }
 
-static inline uint64_t call_phystokv(uint64_t pa) {
+/* The kernel's alias of pa, or 0. phystokv panics for anything that is not RAM, and programs can map such memory: a
+ * graphics card's registers or VRAM, for example. */
+static uint64_t call_phystokv(uint64_t pa) {
+    if (pa - gphys_base >= real_phys_size) return 0;
     phystokv_fn_t fn = (phystokv_fn_t)VMA2_PHYSTOKV_VA;
     return fn(pa);
 }
