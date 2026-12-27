@@ -105,6 +105,7 @@ void mmu_on(void) {
 
 // XNU's part.
 uint64_t xnu_phystokv(uint64_t pa) { return pa; }
+const volatile uint64_t gphys_base = 0, real_phys_size = UINT64_MAX;
 int xnu_copyin(uint64_t user, void *kernel, uint64_t bytes) {
     const uint64_t par = at_el0(user, 0);
     if (par & 1) return 14;

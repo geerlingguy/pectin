@@ -15,6 +15,8 @@
 
 /* XNU 26B131, see el1.py */
 uint64_t xnu_phystokv(uint64_t pa);
+/* What it reads */
+extern const volatile uint64_t gphys_base, real_phys_size;
 
 /* Offsets in the 26B131 thread and cpu_data structures */
 #define THREAD_CPU_NUMBER_OFF      0x190u
@@ -92,11 +94,17 @@ static inline uint64_t translate_el0_fetch(uint64_t va, uint64_t *failure) {
     return (par & 0x0000fffffffff000ULL) | (va & 0xfffULL);
 }
 
+/* The kernel's alias of pa, or 0. xnu_phystokv panics for anything that is not RAM, and programs can map such memory: a
+ * graphics card's registers or VRAM, for example. */
+static uint64_t kernel_alias(uint64_t pa) {
+    return pa - gphys_base < real_phys_size ? xnu_phystokv(pa) : 0;
+}
+
 static int user_byte(void *context, uint64_t address, int store, volatile uint8_t **result) {
     uint64_t mapping = at_el0(address, store);
     if (mapping & 1) return raise_el0_dabt(context, address, mapping, store);
     uint64_t physical = (mapping & 0x0000fffffffff000ULL) | (address & 4095);
-    *result = (volatile uint8_t *)xnu_phystokv(physical);
+    *result = (volatile uint8_t *)kernel_alias(physical);
     return *result ? SHIM_HANDLED : SHIM_UNHANDLED;
 }
 
@@ -209,7 +217,7 @@ int pectin_arm64e_el1_shim(arm_saved_state64_t *ss, uint32_t esr) {
         return (status >> 2) == 1u || (status >> 2) == 2u ? SHIM_HANDLED : SHIM_UNHANDLED;
     }
 
-    uint64_t kva = xnu_phystokv(pa);
+    uint64_t kva = kernel_alias(pa);
     if (kva == 0ULL) return 1;
 
     uint32_t w = *(volatile uint32_t *)kva;
