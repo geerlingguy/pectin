@@ -274,6 +274,7 @@ macOS stops the other cores with PSCI `CPU_OFF` and then suspends the board with
 - **Waking.** The power button, a USB keyboard and a USB mouse are wake sources. [USB stays on](apple-usb.md#sleep) for that. Ethernet is one too if [Wake on LAN](#wake-on-lan) is on. Scheduled wakes don't wake the Pi yet. A driver registers a wake source with the hypervisor call `0x77770009`. Without one, a sleep ends at once.
 - **Automatic sleep.** macOS can now also sleep by itself when idle, as set in System Settings > Energy. A Pi that is used over the network has to be kept awake there, or woken with [Wake on LAN](#wake-on-lan).
 - **Watchdog.** The [hardware watchdog](uart.md) is off during sleep, because no core runs to refill it. It starts again with the full 15 seconds before macOS continues. A Pi that hangs while asleep doesn't restart by itself.
+- **Tests.** The boot argument `pectin_max_sleep=60` ends every sleep after 60 seconds, for a Pi with nobody next to it.
 
 #### Wake on LAN
 

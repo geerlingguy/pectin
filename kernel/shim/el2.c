@@ -204,12 +204,13 @@ static void class_counts(TrapFrame *tf) {
     }
 }
 
-static int el2_cmdline_has(const char *needle) {
+/* Where the text behind it starts, or 0 */
+static uint32_t el2_cmdline_has(const char *needle) {
     const volatile char *p = (const volatile char *)BOOT_CMDLINE_PA;
     for (uint32_t i = 0; i < 1024u && p[i] != 0; ++i) {
         uint32_t j = 0;
         while (needle[j] != 0 && (i + j) < 1024u && p[i + j] == needle[j]) ++j;
-        if (needle[j] == 0) return 1;
+        if (needle[j] == 0) return i + j;
     }
     return 0;
 }
@@ -381,6 +382,18 @@ static uint64_t park(TrapFrame *frame) {
     return restart_at(frame, cpu, g_cpu_entry[cpu], g_cpu_ctx[cpu]);
 }
 
+/* Read at boot, while the arguments are still there: pectin_max_sleep=SECONDS, for tests with nobody at the board. 0: no limit */
+static uint64_t g_longest_sleep;                  /* in ticks of the counter */
+
+static uint64_t longest_sleep(void) {
+    const uint32_t at = el2_cmdline_has(" pectin_max_sleep=");
+    uint64_t seconds = 0;
+    if (!at) return 0;
+    for (const volatile char *p = (const volatile char *)BOOT_CMDLINE_PA + at; *p >= '0' && *p <= '9' && seconds < 100000; ++p)
+        seconds = seconds * 10 + (uint64_t)(*p - '0');
+    return seconds * read_cntfrq();
+}
+
 /* SYSTEM_SUSPEND. The board keeps its power and memory. This core idles until a
  * wake source interrupts, which the kernel then takes like any other interrupt.
  * Without a wake source nothing could end the sleep, so it ends at once. */
@@ -405,7 +418,9 @@ static uint64_t suspend(TrapFrame *frame) {
     /* The timer's event stream ends each WFE after about a millisecond. WFI would need the
      * CPU interface of the interrupt controller to let the wake source through. */
     __asm__ volatile("msr cnthctl_el2, %0\nisb" :: "r"(3ULL | 1ULL << 2 | 15ULL << 4));
-    while (!line && has_lines(g_wake_sources) && !(line = wake_line(gicd, g_wake_sources)))
+    const uint64_t begin = read_cntpct(), limit = g_longest_sleep;
+    while (!line && has_lines(g_wake_sources) && !(line = wake_line(gicd, g_wake_sources)) &&
+           (!limit || read_cntpct() - begin < limit))
         __asm__ volatile("dsb sy\nwfe" ::: "memory");
     resume_watchdog(power, watchdog);
     restore_interrupts(gicd, enabled);
@@ -608,6 +623,7 @@ void el2_main(uintptr_t port) {
 #ifdef TARGET_PI5
     if (port == UART_BASE || port == UART10_BASE) console_base = port;
     verbose_uart = console_base && el2_cmdline_has(" serial=3");
+    g_longest_sleep = longest_sleep();
 #else
     (void)port;
 #endif
