@@ -244,9 +244,12 @@ struct mfcs_pipeline *mfcs_pipeline_create_linked(const void *bitcode, size_t si
                                                   const struct mf_air_constants *constants,
                                                   const struct mfrp_linked_function *linked, unsigned linked_count,
                                                   char *err, size_t err_size);
-/* An OpenCL kernel (MTLComputePipelineDescriptor openCLModeEnabled): see mf_air_to_nir_linked. */
-struct mfcs_pipeline *mfcs_pipeline_create_opencl(const void *bitcode, size_t size, const char *name, char *err,
-                                                  size_t err_size);
+/* The pipeline of this process with the same bitcode, name and language if there is one, else a new one.
+ * The last ones released are kept: VideoToolbox makes the same pipelines anew for each picture or tile of one.
+ * Release it with mfcs_pipeline_destroy, and don't change it.
+ * opencl: an OpenCL kernel (MTLComputePipelineDescriptor openCLModeEnabled), see mf_air_to_nir_linked. */
+struct mfcs_pipeline *mfcs_pipeline_create_shared(const void *bitcode, size_t size, const char *name, int opencl,
+                                                  char *err, size_t err_size);
 
 /* Function constant values by index (bit i of set: index i has a value; bytes[i]: its
  * little-endian bytes as MTLFunctionConstantValues holds them, vectors packed, zero padded) -

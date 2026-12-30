@@ -12986,6 +12986,21 @@ static BOOL rv_called_by(const void *address, const char *library, const char *f
     for (const char *c = info.dli_sname; c && *c; ++c) if (!strncmp(c, function, n)) return YES;
     return NO;
 }
+/* The callers of -supportsFamily: that get more than other programs. Metal asks tens of times for each VideoToolbox
+ * session, so the answer for a return address is looked up once and kept. */
+enum { RV_CALLER_OPENGL = 1, RV_CALLER_FORMATS = 2, RV_CALLER_ANGLE = 4 };
+static unsigned rv_caller(const void *address) {
+    static uint64_t sKnown[64];   /* the address, shifted by 3, and the bits */
+    const uint64_t a = (uint64_t)(uintptr_t)address;
+    uint64_t *slot = &sKnown[(a >> 2) % 64];
+    const uint64_t known = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    if (known >> 3 == (a << 3) >> 3) return known & 7;
+    const unsigned bits = (rv_called_by(address, "AppleMetalOpenGLRenderer", NULL) ? RV_CALLER_OPENGL : 0) |
+                          (rv_called_by(address, "Metal", "MTLPixelFormatGetInfo") ? RV_CALLER_FORMATS : 0) |
+                          (rv_called_by(address, "libANGLE-shared.dylib", NULL) ? RV_CALLER_ANGLE : 0);
+    __atomic_store_n(slot, a << 3 | bits, __ATOMIC_RELAXED);
+    return bits;
+}
 - (BOOL)supportsFamily:(NSInteger)family {
     /* Mac1/Mac2, Common2 and Common3 imply more than this device has (indirect
      * command buffers): applications get Common1 only. Indirect draws and
@@ -12999,11 +13014,10 @@ static BOOL rv_called_by(const void *address, const char *library, const char *f
     }
     /* AppleMetalOpenGLRenderer takes the limits of one of Apple's GPUs from this.
      * Unlike Apple: only that caller gets the answer, as the device has not all of Apple7's features. */
-    if (family == 1007) return rv_called_by(__builtin_return_address(0), "AppleMetalOpenGLRenderer", NULL);
+    if (family == 1007) return (rv_caller(__builtin_return_address(0)) & RV_CALLER_OPENGL) != 0;
     /* Metal's table of pixel formats has the 16-bit and compressed ones only for these families, and so has WebGL. */
     if (family == 1001 || family == 1002)
-        return rv_called_by(__builtin_return_address(0), "Metal", "MTLPixelFormatGetInfo") ||
-               rv_called_by(__builtin_return_address(0), "libANGLE-shared.dylib", NULL);
+        return (rv_caller(__builtin_return_address(0)) & (RV_CALLER_FORMATS | RV_CALLER_ANGLE)) != 0;
     return family == 3001 ? YES : NO;
 }
 /* the MTLFeatureSet values (iOS, tvOS, macOS GPU families 1/2): all of them imply features this
@@ -14471,8 +14485,8 @@ static id rv_new_air_compute_pipeline(PectinV3DDevice *dev, id fn, id desc, NSEr
         snprintf(msg, sizeof(msg), "compute pipeline %s: V3D compute back end unavailable", name);
     } else {
         char emsg[320];
-        struct mfcs_pipeline *mp = rv_opencl(desc)
-            ? mfcs_pipeline_create_opencl(bytes, len, name, emsg, sizeof(emsg))
+        struct mfcs_pipeline *mp = !nlinked || rv_opencl(desc)
+            ? mfcs_pipeline_create_shared(bytes, len, name, rv_opencl(desc), emsg, sizeof(emsg))
             : mfcs_pipeline_create_linked(bytes, len, name, NULL, linked, nlinked, emsg, sizeof(emsg));
         if (mp && mfcs_pipeline_tile_rt_mask(mp)) {
             mfcs_pipeline_destroy(mp);

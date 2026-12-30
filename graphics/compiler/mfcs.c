@@ -137,10 +137,12 @@ mfcs_init(uint32_t conn)
 }
 
 static void shadow_cache_clear_locked(void);
+static void cs_share_trim(unsigned keep);
 
 int
 mfcs_init_backend(const struct mf_backend_ops *ops, void *backend)
 {
+   cs_share_trim(0);
    pthread_mutex_lock(&g_lock);
    rp_drain_locked();
    shadow_cache_clear_locked();
@@ -364,6 +366,11 @@ struct mfcs_pipeline {
    pthread_mutex_t compile_lock;   /* looking up and compiling variants; never held with g_lock */
    struct variant *variants;       /* stay until the pipeline goes */
    uint32_t nvariants;
+   /* mfcs_pipeline_create_shared, under g_cs_share_lock */
+   bool shared;
+   uint32_t users;
+   uint8_t digest[32];
+   struct mfcs_pipeline *share_next;
 };
 
 static bool
@@ -593,12 +600,6 @@ mfcs_pipeline_create_linked(const void *bitcode, size_t size, const char *name,
 }
 
 struct mfcs_pipeline *
-mfcs_pipeline_create_opencl(const void *bitcode, size_t size, const char *name, char *err, size_t err_size)
-{
-   return pipeline_create(bitcode, size, name, NULL, NULL, 0, true, err, err_size);
-}
-
-struct mfcs_pipeline *
 mfcs_pipeline_create_fc(const void *bitcode, size_t size, const char *name,
                         const uint64_t fc_set[2], const uint32_t fc_val[128],
                         char *err, size_t err_size)
@@ -629,11 +630,9 @@ mfcs_pipeline_create_raw(const void *bitcode, size_t size, const char *name,
    return mfcs_pipeline_create(bitcode, size, name, &c, err, err_size);
 }
 
-void
-mfcs_pipeline_destroy(struct mfcs_pipeline *p)
+static void
+pipeline_free(struct mfcs_pipeline *p)
 {
-   if (!p)
-      return;
    pthread_mutex_lock(&g_lock);
    for (struct variant *v = p->variants, *n; v; v = n) {
       n = v->next;
@@ -645,6 +644,100 @@ mfcs_pipeline_destroy(struct mfcs_pipeline *p)
    pthread_mutex_destroy(&p->compile_lock);
    ralloc_free(p->tmpl);
    free(p);
+}
+
+/* Shared pipelines, the last one used first, with at most CS_KEEP that nobody uses. Never held with g_lock. */
+#define CS_KEEP 16
+static pthread_mutex_t g_cs_share_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct mfcs_pipeline *g_cs_share;
+
+static struct mfcs_pipeline *
+cs_share_take_locked(const uint8_t digest[32])
+{
+   for (struct mfcs_pipeline **at = &g_cs_share, *p; (p = *at); at = &p->share_next) {
+      if (memcmp(p->digest, digest, sizeof(p->digest)))
+         continue;
+      *at = p->share_next;
+      p->share_next = g_cs_share;
+      g_cs_share = p;
+      p->users++;
+      return p;
+   }
+   return NULL;
+}
+
+static void
+cs_share_trim(unsigned keep)
+{
+   struct mfcs_pipeline *gone = NULL;
+   pthread_mutex_lock(&g_cs_share_lock);
+   unsigned unused = 0;
+   for (struct mfcs_pipeline **at = &g_cs_share, *p; (p = *at);) {
+      if (p->users || ++unused <= keep) {
+         at = &p->share_next;
+         continue;
+      }
+      *at = p->share_next;
+      p->share_next = gone;
+      gone = p;
+   }
+   pthread_mutex_unlock(&g_cs_share_lock);
+   for (struct mfcs_pipeline *next; gone; gone = next) {
+      next = gone->share_next;
+      pipeline_free(gone);
+   }
+}
+
+struct mfcs_pipeline *
+mfcs_pipeline_create_shared(const void *bitcode, size_t size, const char *name, int opencl, char *err, size_t err_size)
+{
+   uint8_t digest[32];
+   struct mesa_blake3 h;
+   const uint8_t language = opencl != 0;
+   _mesa_blake3_init(&h);
+   _mesa_blake3_update(&h, &language, 1);
+   _mesa_blake3_update(&h, name, strlen(name) + 1);
+   _mesa_blake3_update(&h, bitcode, size);
+   _mesa_blake3_final(&h, digest);
+   err[0] = 0;
+   pthread_mutex_lock(&g_cs_share_lock);
+   struct mfcs_pipeline *p = cs_share_take_locked(digest);
+   pthread_mutex_unlock(&g_cs_share_lock);
+   if (p)
+      return p;
+   struct mfcs_pipeline *made = pipeline_create(bitcode, size, name, NULL, NULL, 0, opencl, err, err_size);
+   if (!made)
+      return NULL;
+   /* another thread may have made the same one meanwhile */
+   pthread_mutex_lock(&g_cs_share_lock);
+   p = cs_share_take_locked(digest);
+   if (!p) {
+      made->shared = true;
+      made->users = 1;
+      memcpy(made->digest, digest, sizeof(digest));
+      made->share_next = g_cs_share;
+      g_cs_share = made;
+   }
+   pthread_mutex_unlock(&g_cs_share_lock);
+   if (!p)
+      return made;
+   pipeline_free(made);
+   return p;
+}
+
+void
+mfcs_pipeline_destroy(struct mfcs_pipeline *p)
+{
+   if (!p)
+      return;
+   if (!p->shared) {
+      pipeline_free(p);
+      return;
+   }
+   pthread_mutex_lock(&g_cs_share_lock);
+   p->users--;
+   pthread_mutex_unlock(&g_cs_share_lock);
+   cs_share_trim(CS_KEEP);
 }
 
 uint32_t
