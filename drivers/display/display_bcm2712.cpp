@@ -189,6 +189,7 @@ bool g_secondary_prepared = false;
 constexpr uint64_t kAddonAwayUs = 30000000ull;
 struct AddonDisplay {
     uint64_t seen_us = 0u;
+    uint64_t asked_us = 0u;        // when the add-on last asked for a buffer to write to
     uint64_t swap = 0u;            // addon_scanout::swap
     const uint8_t *edid = nullptr; // first block, of the monitor on the add-on's card; under g_dual_lock
     uint8_t *copy = nullptr;       // what edid points to, and after it the modes
@@ -228,6 +229,12 @@ bool addon_watching(const DisplayState &d) noexcept {
     const auto &a = addon_of(d);
     const uint64_t seen = __atomic_load_n(&a.seen_us, __ATOMIC_ACQUIRE);
     return seen != 0u && !__atomic_load_n(&a.gone, __ATOMIC_ACQUIRE) && now_usec() - seen < kAddonAwayUs;
+}
+
+// The add-on's card draws the desktop, and copies it to a monitor on this display's own port.
+bool addon_writing(const DisplayState &d) noexcept {
+    const uint64_t asked = __atomic_load_n(&addon_of(d).asked_us, __ATOMIC_ACQUIRE);
+    return asked != 0u && now_usec() - asked < kAddonAwayUs;
 }
 
 bool dual_displays_published() noexcept {
@@ -2271,7 +2278,7 @@ IOReturn handle_swap_submit(MfbUcState *st, const uint32_t *in, uint32_t in_size
     ticket = in_size == 0x6e0u ? in[0x98u / 4u] : st->swaps.issued;
     if (!st->swaps.claim(ticket)) return kIOReturnNotReady;
     stop_text_console();
-    if (d.secondary && !routed && !addon_watching(d)) return kIOReturnNotReady;
+    if (d.secondary && !routed && !addon_watching(d) && !addon_writing(d)) return kIOReturnNotReady;
     if (routed && __atomic_load_n(&g_dual_task, __ATOMIC_ACQUIRE) != st->owner) {
         return kIOReturnUnsupported;
     }
@@ -3851,6 +3858,7 @@ uint32_t addon_displays() noexcept {
 [[clang::minsize]] ScanoutResult addon_target(uint32_t display, uintptr_t owner, addon_scanout &out) noexcept {
     if (display > 1u || display >= addon_displays()) return ScanoutResult::kUnavailable;
     auto &d = display ? g_secondary : g_primary;
+    __atomic_store_n(&addon_of(d).asked_us, now_usec(), __ATOMIC_RELEASE);
     if (__atomic_load_n(&d.digital_out_state, __ATOMIC_ACQUIRE) == 0u ||
         __atomic_load_n(&addon_of(d).holds, __ATOMIC_ACQUIRE) || d.fb.hdr_white) return ScanoutResult::kUnavailable;
     if (d.signal == DisplayState::Signal::off) return ScanoutResult::kBusy;
