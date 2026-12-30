@@ -7,6 +7,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #include <libproc.h>
+#include <mach/mach_time.h>
 #include <sys/resource.h>
 #include <sys/sysctl.h>
 static double wall;

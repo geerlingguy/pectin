@@ -9,7 +9,9 @@ mkdir -p "$O"
 SETTINGS="/System/Applications/System Settings.app"
 APPS=("System Settings|$SETTINGS" "TextEdit|/System/Applications/TextEdit.app" "Calculator|/System/Applications/Calculator.app"
   "Terminal|/System/Applications/Utilities/Terminal.app" "Maps|/System/Applications/Maps.app" "Safari|/Applications/Safari.app")
-quit() { pkill -x "$1"; sleep 3; }  # not osascript, which asks for a permission over SSH and hangs
+started() { pgrep -x "$1" | sort; }
+# Ends only what this script opened: the apps have to be closed when it starts
+quit() { local p; p=$(started "$1"); [ -n "$p" ] && kill $p; sleep 3; }
 {
   date -u; sw_vers; uptime; sysctl hw.memsize vm.swapusage vm.loadavg kern.hv_vmm_present; vm_stat
   mount | head -4
@@ -18,10 +20,9 @@ quit() { pkill -x "$1"; sleep 3; }  # not osascript, which asks for a permission
   for a in "${APPS[@]}"; do
     name=${a%%|*} path=${a#*|}
     [ -d "$path" ] || { echo "== $name isn't there"; continue; }
-    quit "$name"
+    [ -n "$(started "$name")" ] && { echo "== $name is open already, skipped"; continue; }
     for ((i = 0; i <= N; i++)); do echo "== app $name start $i"; "$D/launchtime" app "$name" "$path"; quit "$name"; done
   done
-  python3 "$D/panes.py" "$N"
-  quit "System Settings"
+  if [ -z "$(started "System Settings")" ]; then python3 "$D/panes.py" "$N"; quit "System Settings"; fi
   uptime
 } 2>&1 | tee "$O/round.txt"
