@@ -7,7 +7,7 @@ tests="$root/build/tests/graphics"
 mkdir -p "$tests/out/test"
 cd "$tests"
 python3 -B "$root/tests/graphics/test_shaders.py"
-for name in packets geometry texture_access transfer integral display damage draw pixels blend fragment_inputs image_inputs blit layers resources raster arguments desktop heap_cache diagnostics bc67 pvrtc; do
+for name in packets geometry texture_access transfer integral display damage draw pixels blend fragment_inputs image_inputs blit layers resources raster arguments desktop heap_cache callers diagnostics bc67 pvrtc; do
     xcrun clang -std=c11 -O2 -Wall -Werror -fsanitize=undefined,address \
         -I"$out/generated" -I"$root/graphics/metal" -I"$root/graphics/metal/freestanding" \
         -I"$out/../mesa/src" -I"$out/mesa-build/src/broadcom/cle" "$root/tests/graphics/test_$name.c" -o "$name"
