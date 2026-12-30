@@ -9,9 +9,7 @@ mkdir -p "$O"
 SETTINGS="/System/Applications/System Settings.app"
 APPS=("System Settings|$SETTINGS" "TextEdit|/System/Applications/TextEdit.app" "Calculator|/System/Applications/Calculator.app"
   "Terminal|/System/Applications/Utilities/Terminal.app" "Maps|/System/Applications/Maps.app" "Safari|/Applications/Safari.app")
-PANES=(Sound-Settings.extension Displays-Settings.extension Network-Settings.extension Battery-Settings.extension
-  Appearance-Settings.extension Wallpaper-Settings.extension settings.Storage SystemProfiler.AboutExtension)
-quit() { osascript -e "tell application \"$1\" to quit" >/dev/null 2>&1; sleep 3; pkill -x "$1"; sleep 1; }
+quit() { pkill -x "$1"; sleep 3; }  # not osascript, which asks for a permission over SSH and hangs
 {
   date -u; sw_vers; uptime; sysctl hw.memsize vm.swapusage vm.loadavg kern.hv_vmm_present; vm_stat
   mount | head -4
@@ -23,10 +21,7 @@ quit() { osascript -e "tell application \"$1\" to quit" >/dev/null 2>&1; sleep 3
     quit "$name"
     for ((i = 0; i <= N; i++)); do echo "== app $name start $i"; "$D/launchtime" app "$name" "$path"; quit "$name"; done
   done
-  open "$SETTINGS"; sleep 12
-  for ((i = 0; i <= N; i++)); do for p in "${PANES[@]}"; do
-    echo "== pane $p visit $i"; "$D/launchtime" pane "x-apple.systempreferences:com.apple.$p"; sleep 1
-  done; done
+  python3 "$D/panes.py" "$N"
   quit "System Settings"
   uptime
 } 2>&1 | tee "$O/round.txt"
