@@ -1864,7 +1864,7 @@ void dvfs_give_up(const char *why) noexcept {
     klog("[pectin:clock] governor off: %s; ARM back at %u MHz\n", why, gd.cur_hz / 1000000u);
 }
 
-/* Falling asleep is work, so the governor would freeze at the highest clock and its voltage. */
+/* Falling asleep is work, so the governor would freeze at the highest clock. */
 IOReturn dvfs_system_power(void *, void *, uint32_t type, IOService *, void *, unsigned long) noexcept {
     const bool sleeps = type == power::will_sleep;
     if (!sleeps && type != power::will_not_sleep && type != power::will_wake) return kIOReturnSuccess;
