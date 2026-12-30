@@ -16,6 +16,8 @@ static_assert(sizeof(State) == 0x60u);
 
 // systemWillShutdown specifiers: kIOMessageSystemWillPowerOff and kIOMessageSystemWillRestart.
 inline constexpr uint32_t will_power_off = 0xe0000250u, will_restart = 0xe0000310u;
+// kIOMessageSystemWillSleep, WillNotSleep and WillPowerOn, the first message after a sleep.
+inline constexpr uint32_t will_sleep = 0xe0000280u, will_not_sleep = 0xe0000290u, will_wake = 0xe0000320u;
 
 constexpr bool stopping(uint32_t specifier) noexcept {
     return specifier == will_power_off || specifier == will_restart;
@@ -30,6 +32,7 @@ pectin::IOService *kpi_IOService_getPMRootDomain();
 pectin::IOReturn kpi_IOService_registerPowerDriver(pectin::IOService *self, pectin::IOService *driver,
                                                    pectin::power::State *states, unsigned long count);
 void kpi_IOService_makeUsable(pectin::IOService *);
+pectin::IOReturn kpi_IOService_addPowerChild(pectin::IOService *parent, pectin::IOService *child);
 void kpi_IOService_systemWillShutdown(pectin::IOService *, pectin::IOOptionBits specifier);
 const pectin::OSSymbol *kpi_OSSymbol_withCString(const char *);
 // Hands the power settings named in a null-terminated list to a driver, as pmset and powerd change them.
@@ -48,10 +51,11 @@ namespace pectin::power {
 // IOPMrootDomain calls systemWillShutdown on every service of the power plane
 // before it powers off or restarts, as on a Mac. A service that overrides it
 // must call kpi_IOService_systemWillShutdown when done, which acknowledges it.
-inline bool join(IOService *service) noexcept {
-    static constexpr State states[2] = {
+// One that needs no power from its parent stays on while the system sleeps.
+inline bool join(IOService *service, bool on_in_sleep = false) noexcept {
+    const State states[2] = {
         {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-        {1, 0x8002u, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0},   // kIOPMPowerOn | kIOPMDeviceUsable
+        {1, 0x8002u, 2, on_in_sleep ? 0u : 2u, 0, 0, 0, 0, 0, 0, 0, 0},   // kIOPMPowerOn | kIOPMDeviceUsable
     };
     IOService *root = kpi_IOService_getPMRootDomain();
     if (!service || !root) return false;

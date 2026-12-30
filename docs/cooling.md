@@ -17,6 +17,8 @@ The stock curve has four steps. The fan slows down at a lower temperature than t
 
 The shared boot configuration leaves the firmware curve unchanged. For custom curves, the [firmware settings](https://github.com/raspberrypi/firmware/blob/master/boot/overlays/README) use millidegrees Celsius for `fan_tempN` and `fan_tempN_hyst` and levels from 0 to 255 for `fan_tempN_speed`. Steps are numbered 0–3. Keep temperatures and levels in ascending order.
 
+Apps can tell from `ProcessInfo.thermalState`, as on a Mac, when heat slows the board: it is fair from about 80 °C and serious from 85 °C.
+
 ## Monitoring and manual boosts
 
 Run this on the Pi to check fan and chip temperature readings.

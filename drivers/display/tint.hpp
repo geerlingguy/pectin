@@ -259,11 +259,17 @@ struct Again {
 enum class Wait { found, closed, interrupted };
 
 // The caller holds the lock that sleep() gives up. sleep(soon) returns false if the thread was interrupted.
-template<class Owned, class On, class Busy, class Now, class Sleep>
-Wait wait(const Displays &displays, const uint32_t (&given_up)[2], uint32_t &which, Owned owned, On on, Busy busy,
-          Now now, Sleep sleep) noexcept {
+// `which` is a display, or `film` if refused() says that a film could not be shown.
+constexpr uint32_t film = 2;
+template<class Owned, class Refused, class On, class Busy, class Now, class Sleep>
+Wait wait(const Displays &displays, const uint32_t (&given_up)[2], uint32_t &which, Owned owned, Refused refused, On on,
+          Busy busy, Now now, Sleep sleep) noexcept {
     for (;;) {
         if (!owned()) return Wait::closed;
+        if (refused()) {
+            which = film;
+            return Wait::found;
+        }
         bool soon;
         which = displays.next(given_up, now(), soon, on, busy);
         if (which != Displays::none) return Wait::found;

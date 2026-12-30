@@ -81,6 +81,31 @@ void handoff() {
     assert(controller.prepareHandoff() && elapsed == 2100 && sts == 1 && !cmd);
 }
 
+void reports() {
+    const auto event = [](uint32_t code) { return code << 24; };
+    const uint32_t interruptIn[2] = {1, 7 << 3 | 3 << 1}, bulkIn[2] = {1, 6 << 3}, bulkOut[2] = {1, 2 << 3};
+    const uint32_t interruptOut[2] = {1, 3 << 3}, control[2] = {1, 4 << 3};
+    const uint32_t success[4] = {0, 0, event(1), 0}, shortPacket[4] = {0, 0, event(13) | 4, 0};
+    const uint32_t stopped[4] = {0, 0, event(26), 0};
+    assert(host::device_report(interruptIn, success) && host::device_report(interruptIn, shortPacket));
+    assert(!host::device_report(interruptIn, stopped));   // macOS took the request back
+    const uint32_t *others[] = {bulkIn, bulkOut, interruptOut, control};
+    for (const auto *other : others) assert(!host::device_report(other, success));
+}
+
+void wraps() {
+    Registers io;
+    io.at(0x40) = 0x40d;
+    host::report_wraps(io, 0x40, false);
+    assert(io.at(0x40) == 0x00d);
+    host::report_wraps(io, 0x40, true);
+    assert(io.at(0x40) == 0x40d);
+    io.at(0x40) = ~0u;
+    io.writes = 0;
+    host::report_wraps(io, 0x40, false);
+    assert(!io.writes);
+}
+
 void configure(uint32_t family) {
     Registers io;
     io.data[0] = 0x1100040;
@@ -127,6 +152,8 @@ void tune(uint32_t id) {
 int main() {
     probe();
     handoff();
+    wraps();
+    reports();
     configure(0);
     configure(0x5533);
     configure(0x3331);

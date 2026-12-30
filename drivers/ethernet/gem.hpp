@@ -21,7 +21,7 @@ constexpr uint32_t tx_owned = 1u << 31, tx_wrap = 1u << 30, final_fragment = 1u 
 struct Received {
     uint32_t status;
     bool complete() const noexcept { return (status & 0xc000) == 0xc000; }
-    uint32_t bytes() const noexcept { return status & 0x1fff; }
+    uint32_t bytes() const noexcept { return status & 0x3fff; }
 };
 
 template<unsigned Size>
@@ -123,13 +123,14 @@ constexpr Mode negotiated(int aux, int partner, bool pause, Mode previous) noexc
 
 constexpr uint32_t mdc_div96 = 5u << 18;
 
-constexpr uint32_t configuration(Mode link, bool promiscuous) noexcept {
+constexpr uint32_t configuration(Mode link, bool promiscuous, bool jumbo = false) noexcept {
     // 128-bit bus, two-byte RX offset, checksum offload, strip FCS,
-    // multicast hash, large frames, pause frames not copied to memory.
+    // multicast hash, pause frames not copied to memory.
     constexpr auto common = mdc_div96 | (2u << 21) | (2u << 14) | (1u << 24) | (1u << 17) |
-                            (1u << 6) | (1u << 8) | (1u << 23);
+                            (1u << 6) | (1u << 23);
     const auto speed = link.mbps == 1000 ? 1u << 10 : uint32_t(link.mbps == 100);
-    return common | speed | (uint32_t(link.full) << 1) | (uint32_t(link.flow) << 13) |
+    const auto longest = jumbo ? 1u << 3 : 1u << 8;  // up to the jumbo length register, or 1536 bytes
+    return common | speed | longest | (uint32_t(link.full) << 1) | (uint32_t(link.flow) << 13) |
            (uint32_t(promiscuous) << 4);
 }
 

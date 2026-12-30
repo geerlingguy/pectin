@@ -52,4 +52,17 @@ struct Policy {
     }
 };
 
+// thermalmonitord hands this value on, and apps see it as
+// ProcessInfo.thermalState. It turns 2 into fair as well and 4 into critical.
+enum class Heat : uint32_t { nominal = 0, fair = 1, serious = 3 };
+
+// The firmware slows the CPU from 80 °C and the GPU too from 85 °C. It also slows
+// both when the supply drops below 4.63 V, so its flags mean heat only from 80 °C.
+constexpr Heat heat(bool limited, uint32_t throttled, uint32_t milli_c) noexcept {
+    constexpr uint32_t arm_capped = 1u << 1, slowed = 1u << 2;
+    const bool firmware = (throttled & (arm_capped | slowed)) && milli_c >= 80000;
+    if (firmware && milli_c >= 85000) return Heat::serious;
+    return limited || firmware ? Heat::fair : Heat::nominal;
+}
+
 } // namespace pectin::mbox::clock_policy

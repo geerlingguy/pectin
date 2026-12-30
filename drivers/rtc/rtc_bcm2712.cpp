@@ -27,21 +27,24 @@ unsigned rejected{};
 // or a zero offset, for a reset, and a jump ahead for time that passed. Apple's
 // PL031 driver counts from zero at every boot, so this clock goes on from the
 // last boot by the DA9091 instead, like a Mac's clock that keeps counting across
-// restarts. Both count mach_continuous_time.
-struct Monotonic {
-    uint64_t base_usecs{};
-    uint64_t start{};
-} monotonic{};
+// restarts.
+Monotonic monotonic{};
 bool has_monotonic{};
 int64_t calendar_offset{};
 bool start_unsaved{};
 uint32_t power_on{}; // when macOS wants the board to start, or zero
 SysctlOid seconds_oid{}, usecs_oid{}, offset_oid{};
 
+uint64_t counter() noexcept {
+    uint64_t ticks;
+    __asm__ volatile("isb\nmrs %0, cntvct_el0" : "=r"(ticks));
+    return ticks;
+}
+
 uint64_t monotonic_usecs() noexcept {
-    uint64_t ns = 0;
-    kpi_absolutetime_to_nanoseconds(kpi_mach_continuous_time() - monotonic.start, &ns);
-    return monotonic.base_usecs + ns / 1000u;
+    uint64_t frequency;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+    return monotonic.usecs(counter(), frequency);
 }
 
 void publish_time(IOService *target, Sample value) noexcept {
@@ -162,7 +165,7 @@ void define(SysctlOid &oid, const char *name, int kind, SysctlHandler handler, c
 }
 
 void count_from(uint32_t start, const Sample &time) noexcept {
-    monotonic.start = kpi_mach_continuous_time();
+    monotonic.start = counter();
     monotonic.base_usecs = (time.seconds() - start) * offset::kUsecPerSec;
     calendar_offset = static_cast<int64_t>(start * offset::kUsecPerSec);
     klog("[pectin:rtc] monotonic clock counts from %u\n", start);
@@ -186,7 +189,7 @@ void register_calendar() noexcept {
     if (time.valid()) {
         count_from(clock.start(time), time);
     } else {
-        monotonic.start = kpi_mach_continuous_time();
+        monotonic.start = counter();
         monotonic.base_usecs = current;
     }
     has_monotonic = true;

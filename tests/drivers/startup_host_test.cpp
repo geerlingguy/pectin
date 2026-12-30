@@ -92,6 +92,7 @@ extern "C" __attribute__((used)) void addon_entry(const addon_host *host) {
     assert(!monitor && !monitor_gone);
     assert(host->display_view(1, &screen) == 1 && screen.width == 1280 && host->display_view(2, &screen) == 0);
     assert(host->displays == 2 && host->displays_in_ram == 2);
+    assert(host->display_off(2) == 1 && host->display_off(0) == 0);
     static const addon_mode modes[2]{};
     host->display_monitor(1, edid, modes, 2);
     assert(monitor == edid && monitor_display == 1 && !monitor_gone && monitor_modes == modes && monitor_mode_count == 2);
@@ -131,6 +132,7 @@ bool display::addon_view(uint32_t display, addon_scanout &out) noexcept {
     out.width = display ? 1280 : 1920;
     return display < 2;
 }
+bool display::addon_off(uint32_t display) noexcept { return display == 2; }
 display::ScanoutResult display::addon_target(uint32_t display, uintptr_t owner, addon_scanout &out) noexcept {
     written = display;
     out.flip = 1;
@@ -178,6 +180,7 @@ void dummy_audio::register_device() noexcept { record("dummy audio"); }
 void hdmi_audio::register_device() noexcept { record("audio"); }
 bool cam::init() noexcept { return record("camera"); }
 void usb::port::start() noexcept { record("usb-c"); }
+void usb::host::start() noexcept { record("usb-c host"); }
 void supply::publish() noexcept { record("supply"); }
 }
 
@@ -188,7 +191,7 @@ int main(int argc, char **argv) {
     assert(pectin::pectin_find_bsd_root(name, sizeof(name), &dev, &flags) == result);
     if (scenario == "normal" || scenario == "unavailable") {
         vector<string_view> once{"check", "host", "tree", "console", "rp1", "mac", "sync", "keystore", "aes", "mailbox",
-                                 "take over", "board", "store", "led", "rtc", "nvram", "sd", "nvme"};
+                                 "take over", "board", "nvram", "store", "led", "rtc", "sd", "nvme"};
 #ifdef FILLED_SLOT
         once.push_back("add-on");
 #endif
@@ -208,9 +211,9 @@ int main(int argc, char **argv) {
     expect({"lookup", "media", "verify", "release sd"});
     result = 0;
     assert(!pectin::pectin_find_bsd_root(name, sizeof(name), &dev, &flags));
-    expect({"lookup", "media", "verify", "uuid", "clock", "button", "smc", "watchdog", "release sd", "panic log", "dummy audio", "audio", "camera", "usb-c", "supply"});
+    expect({"lookup", "media", "verify", "uuid", "clock", "button", "smc", "watchdog", "release sd", "panic log", "dummy audio", "audio", "camera", "usb-c", "usb-c host", "supply"});
     assert(!pectin::pectin_find_bsd_root(nullptr, sizeof(name), &dev, &flags));
-    expect({"lookup", "clock", "button", "smc", "watchdog", "release sd", "panic log", "dummy audio", "audio", "camera", "usb-c", "supply"});
+    expect({"lookup", "clock", "button", "smc", "watchdog", "release sd", "panic log", "dummy audio", "audio", "camera", "usb-c", "usb-c host", "supply"});
     result = -1;
     assert(pectin::pectin_find_bsd_root(name, 0, &dev, &flags) == -1);
     expect({"lookup", "release sd"});

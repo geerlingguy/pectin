@@ -4,8 +4,17 @@ Apple’s `AppleUSBXHCIPCI` driver manages both RP1 USB controllers. Each contro
 
 ## USB startup
 
-- If the USB drive and an internal NVMe drive share APFS identifiers, macOS can fail to mount Preboot. Use one of those drives at a time.
+- Drives from older versions of `pectin-prepare` all have the same APFS container UUID. With two of them connected, macOS can mix them up and stop at startup, so connect only one. Newly prepared drives each have their own.
 - When booting from USB, the startup keystore persists in the drive's keystore partition. pectin reads and writes it through Apple's `IOBlockStorageDriver`, below the mounted volumes. A drive without that partition keeps the keystore in memory, and credentials stored there are lost on restart.
+
+## Sleep
+
+USB stays on while the Pi sleeps, and every event of a USB controller ends the sleep. macOS normally stops USB and waits for a wake signal from the keyboard. The [firmware of the Raspberry Pi keyboards](https://github.com/raspberrypi/vial-qmk) leaves that signal out.
+
+- **Power.** The PCI bridge above both controllers gets a [second power parent](../drivers/usb/usb_sleep.hpp) that never turns off, so macOS keeps everything below it on.
+- **Repeated reports.** macOS asks some keyboards to repeat their report every few milliseconds. Pectin turns that request into "only on a change" (HID 1.11, section 7.2.4), also while the Pi is awake.
+- **Frame counter.** A running controller reports each wrap of its frame counter, about every two seconds. That report is off during sleep.
+- **Events while falling asleep.** macOS suspends its keyboard and mouse driver up to 0.06 seconds before the board sleeps, or about 1.5 seconds with a USB disk that it has to switch off. After a report in that time nobody asks the device for the next one, so it could not wake the Pi. Data from an interrupt endpoint in that time therefore ends the sleep at once. Keyboards and mice use such endpoints. Disks use bulk endpoints, so their last transfers don't count.
 
 ## Source and credit
 

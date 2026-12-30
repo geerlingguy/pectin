@@ -17,3 +17,6 @@ for scenario in normal unavailable absent disabled wrong; do
     "$work/startup" "$scenario"
     "$work/startup-addon" "$scenario"
 done
+xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+    "$@" tests/drivers/rp1_service_test.cpp -o "$work/rp1"
+for order in usb board off; do "$work/rp1" "$order"; done

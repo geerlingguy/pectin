@@ -12,6 +12,7 @@
 #include "apple_block_raw.hpp"
 #include "boot_device.hpp"
 #include "keystore_identity.hpp"
+#include "nvram_controller.hpp"
 #include "nvstore_ean.hpp"
 #include "nvme_bcm2712.hpp"
 #include "sdhci_bcm2712.hpp"
@@ -319,6 +320,16 @@ bool raw_write(const RawDiskRef &r, uint64_t lba, uint32_t n, const void *b) noe
 }
 bool raw_sync_cache(const RawDiskRef &r) noexcept { return fixture::raw_sync_cache(r); }
 }  // namespace pectin::apple_block
+
+// The FAT volume and the file on it have their own test. Here the file is on the volume at NVRAM_AT.
+namespace pectin::nvram {
+bool open_file(const storage::StartupDisk &disk, uint64_t first, uint64_t blocks) noexcept {
+    printf("NVRAM volume %llu+%llu on %s\n", (unsigned long long)first, (unsigned long long)blocks, disk.name);
+    const char *at = getenv("NVRAM_AT");
+    return at && strtoull(at, nullptr, 10) == first;
+}
+void no_file() noexcept { printf("NVRAM no file\n"); }
+}  // namespace pectin::nvram
 
 namespace pectin::eth {
 bool get_mac_address(uint8_t[6]) noexcept { return false; }

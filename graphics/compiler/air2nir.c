@@ -3938,6 +3938,20 @@ shift_count(nir_builder *b, nir_def *n)
    return n->bit_size == 64 ? nir_u2u32(b, n) : n;   /* V3D's compiler widens 8 and 16 bits itself */
 }
 
+/* The upper half of hi:lo shifted left by n, or the lower half of it shifted right; n counts modulo
+ * the width. The same value in both halves rotates. The other half's shift by (width - n) is split in
+ * two for different values, because NIR would take a shift by the full width, at n = 0, as one by 0. */
+static nir_def *
+funnel_shift(nir_builder *b, nir_def *hi, nir_def *lo, nir_def *n, bool right)
+{
+   const int64_t mask = hi->bit_size - 1;
+   n = nir_iand_imm(b, shift_count(b, n), mask);
+   nir_def *rest = nir_iand_imm(b, hi == lo ? nir_ineg(b, n) : nir_inot(b, n), mask);
+   if (right)
+      return nir_ior(b, nir_ishl(b, hi == lo ? hi : nir_ishl_imm(b, hi, 1), rest), nir_ushr(b, lo, n));
+   return nir_ior(b, nir_ishl(b, hi, n), nir_ushr(b, hi == lo ? lo : nir_ushr_imm(b, lo, 1), rest));
+}
+
 /* sinh, cosh, tanh from exp2. Near 0, where the difference of the two exponentials would cancel,
  * sinh and tanh use a polynomial (Cephes tanhf; Taylor for sinh). */
 static nir_def *
@@ -4434,13 +4448,12 @@ emit_call(struct ctx *c, LLVMValueRef inst)
          fail(c, "air.reverse_bits unsupported bit size %u", a[0]->bit_size);
          return;
       }
-   } else if (starts(name, "air.rotate.")) {
-      /* Metal rotate(v, i): bitwise rotate left by (i mod bit_size) */
-      const unsigned bits = a[0]->bit_size;
-      nir_def *sh = nir_iand_imm(b, shift_count(b, a[1]), (int64_t)(bits - 1));
-      nir_def *rsh = nir_iand_imm(b, nir_ineg(b, sh), (int64_t)(bits - 1));
-      d = nir_ior(b, nir_ishl(b, a[0], sh), nir_ushr(b, a[0], rsh));
-   } else if (starts(name, "air.ctz."))
+   } else if (starts(name, "air.rotate."))
+      d = funnel_shift(b, a[0], a[0], a[1], false);
+   else if (starts(name, "llvm.fshl.") || starts(name, "llvm.fshr."))
+      /* LLVM's form of (x << n) | (y >> (width - n)), which is how many hashes write a rotation */
+      d = funnel_shift(b, a[0], a[1], a[2], name[8] == 'r');
+   else if (starts(name, "air.ctz."))
       d = air_bit_op(b, a[0], AIR_CTZ);
    else if (starts(name, "air.clz."))
       d = air_bit_op(b, a[0], AIR_CLZ);

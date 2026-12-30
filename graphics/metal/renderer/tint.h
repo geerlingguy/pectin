@@ -2,7 +2,8 @@
 #include "context.h"
 #include "../../compositor/mfws.h"
 
-// PECTIN_DIRECT_SCANOUT 8 sleeps in the kernel until the picture on a display needs other colors.
+// PECTIN_DIRECT_SCANOUT 8 sleeps in the kernel until the picture on a display needs other colors, or the display
+// could not show a film (films.h).
 //
 // macOS holds a lock of the connection during every call into the driver. Calls share it, but mapping memory takes it
 // alone. This sleep can last for days, so on the connection that draws, the next buffer that WindowServer maps would
@@ -10,6 +11,7 @@
 // on the other one.
 enum rv_again { RV_AGAIN_DONE, RV_AGAIN_LATER, RV_AGAIN_FAILED };
 typedef enum rv_again (*PectinTintDraw)(void *context, unsigned display, uint32_t surface);
+typedef void (*PectinFilmRefused)(uint32_t surface);
 
 // Hands the back buffer over after an attempt to draw in it. `drawn`: from mfws_draw_alone. `holds`: the surface whose
 // conversion the compositor can continue in that buffer. While macOS draws, nothing was sent to the GPU and both stay
@@ -26,14 +28,19 @@ static inline enum rv_again pectin_end_tint(mach_port_t conn, int drawn, uint32_
 }
 
 // Returns when the driver ends the wait for good.
-static inline kern_return_t pectin_follow_tints(mach_port_t waiting, PectinTintDraw draw, void *context) {
+static inline kern_return_t pectin_follow_tints(mach_port_t waiting, PectinTintDraw draw, void *context,
+                                                PectinFilmRefused refused) {
     uint64_t in[4] = {8, 0, UINT32_MAX, UINT32_MAX};   // no change has that number
     for (;;) {
         uint64_t out[3] = {0};
         uint32_t n = 3;
         const kern_return_t kr = IOConnectCallScalarMethod(waiting, PECTIN_DIRECT_SCANOUT, in, 4u, out, &n);
         if (kr == (kern_return_t)0xe00002eb) continue;   // kIOReturnAborted
-        if (kr != KERN_SUCCESS || out[0] > 1u) return kr;
+        if (kr != KERN_SUCCESS || out[0] > 2u) return kr;
+        if (out[0] == 2u) {
+            refused((uint32_t)out[1]);
+            continue;
+        }
         const enum rv_again result = draw(context, (unsigned)out[0], (uint32_t)out[1]);
         if (result == RV_AGAIN_LATER) usleep(2000);
         if (result == RV_AGAIN_FAILED) in[2 + out[0]] = out[2];

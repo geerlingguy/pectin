@@ -56,6 +56,8 @@ sd::Queueing sd_queueing() noexcept;
 
 // True when config.txt makes the USB-C port a USB device.
 bool usb_c_device() noexcept;
+// True when it makes the port a USB host.
+bool usb_c_host() noexcept;
 // Whether cmdline.txt loads snd-dummy.
 bool dummy_audio() noexcept;
 

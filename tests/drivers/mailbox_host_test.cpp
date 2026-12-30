@@ -164,8 +164,25 @@ static void test_clock_policy() {
     assert(missing.v3d.from_mhz(UINT32_MAX) == UINT32_MAX);
 }
 
+static void test_heat() {
+    using namespace clock_policy;
+    constexpr uint32_t low_voltage = 1, capped = 2, throttled = 4, happened = 0xf0000;
+    // What thermalmonitord hands on: 1 is fair, 2 is fair too, 3 is serious.
+    static_assert(uint32_t(Heat::nominal) == 0 && uint32_t(Heat::fair) == 1 && uint32_t(Heat::serious) == 3);
+    assert(heat(false, 0, 79999) == Heat::nominal && heat(false, 0, 86000) == Heat::nominal);
+    // The firmware slows the CPU from 80 °C and the GPU too from 85 °C.
+    assert(heat(false, capped, 80000) == Heat::fair && heat(false, throttled, 84999) == Heat::fair);
+    assert(heat(false, throttled, 85000) == Heat::serious && heat(true, capped, 85000) == Heat::serious);
+    // Pectin's own limit stays on down to 72 °C.
+    assert(heat(true, 0, 72001) == Heat::fair && heat(true, 0, 86000) == Heat::fair);
+    // The firmware also slows both below 4.63 V, and remembers what happened.
+    assert(heat(false, low_voltage | capped | throttled, 79999) == Heat::nominal);
+    assert(heat(false, happened, 86000) == Heat::nominal && heat(false, low_voltage, 86000) == Heat::nominal);
+}
+
 int main() {
     test_clock_policy();
+    test_heat();
     queries();
     framebuffers();
     selection();

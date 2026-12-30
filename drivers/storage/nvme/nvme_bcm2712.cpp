@@ -9,6 +9,8 @@
 #include "nvme_bcm2712.hpp"
 #include "controller.hpp"
 #include "host_memory.hpp"
+#include "partition_map.hpp"
+#include "pcie_switch.hpp"
 #include "boot_device.hpp"
 #include "smart.hpp"
 #include "platform.hpp"
@@ -68,6 +70,10 @@ inline constexpr uint64_t kPcie1Win0Size = 0x0080000000ULL;
 inline constexpr uint64_t kPcie1Win1CpuBase = 0x1800000000ULL;
 inline constexpr uint64_t kPcie1Win1PciBase = 0x0400000000ULL;
 inline constexpr uint64_t kPcie1Win1Size = 0x0380000000ULL;
+
+// Memory window of the root port, inside outbound window 0.
+inline constexpr uint32_t kRootMemoryBase = kPcie1Win0PciBase;
+inline constexpr uint32_t kRootMemoryEnd = 0x81000000u;
 
 struct QueuePair {
     platform::UncachedDmaRegion sq_dma, cq_dma;
@@ -209,6 +215,9 @@ struct NvmeDriver {
     Request *finished, *last_finished;
     bool trim_busy;       /* kAuxPage is in use (lock) */
     MmioRegion rc;
+    pci::Location where;
+    IOService *irq_nub;
+    bool has_threads;
     MmioRegion bar0;
     uint32_t db_stride_bytes;
     uint32_t timeout_ms;
@@ -299,23 +308,27 @@ void format_nvme_rev(uint32_t vs, char out[16]) noexcept {
     *p = '\0';
 }
 
-uint32_t pcie1_cfg_rd32(MmioRegion &rc, uint8_t bus, uint8_t dev, uint8_t fn, uint16_t off) noexcept {
-    const uint32_t idx = (static_cast<uint32_t>(bus) << 20) | (static_cast<uint32_t>(dev) << 15) |
-                         (static_cast<uint32_t>(fn) << 12);
-    rc.wr32(platform::kPcieExtCfgIndex, idx);
-    platform::dsb_sy();
-    return rc.rd32(platform::kPcieExtCfgData + (off & 0xFFCu));
-}
+struct Config {
+    MmioRegion &rc;
 
-void pcie1_cfg_wr32(MmioRegion &rc, uint8_t bus, uint8_t dev, uint8_t fn, uint16_t off,
-                    uint32_t val) noexcept {
-    const uint32_t idx = (static_cast<uint32_t>(bus) << 20) | (static_cast<uint32_t>(dev) << 15) |
-                         (static_cast<uint32_t>(fn) << 12);
-    rc.wr32(platform::kPcieExtCfgIndex, idx);
-    platform::dsb_sy();
-    rc.wr32(platform::kPcieExtCfgData + (off & 0xFFCu), val);
-    platform::dsb_sy();
-}
+    void select(pci::Location at) noexcept {
+        rc.wr32(platform::kPcieExtCfgIndex, uint32_t(at.bus) << 20 | uint32_t(at.device) << 15);
+        platform::dsb_sy();
+    }
+
+    uint32_t read(pci::Location at, uint16_t offset) noexcept {
+        select(at);
+        return rc.rd32(platform::kPcieExtCfgData + (offset & 0xFFCu));
+    }
+
+    void write(pci::Location at, uint16_t offset, uint32_t value) noexcept {
+        select(at);
+        rc.wr32(platform::kPcieExtCfgData + (offset & 0xFFCu), value);
+        platform::dsb_sy();
+    }
+
+    void sleep(uint32_t ms) noexcept { kpi_IOSleep(ms); }
+};
 
 struct QueuePort {
     NvmeDriver &driver;
@@ -385,10 +398,12 @@ void cleanup_driver(NvmeDriver *drv) noexcept {
     drv->scratch_dma.release();
     // Callers clean up only before the buffer is offered to the controller.
     if (!drv->hmb.enabled) drv->hmb.release();
+    if (drv->has_threads) return;   // they sleep for good, but still use the rest
     if (drv->lock) {
         kpi_IOLockFree(drv->lock);
         drv->lock = nullptr;
     }
+    if (drv->irq_lock) kpi_IOSimpleLockFree(drv->irq_lock);
     kpi_IOFreeData(drv, sizeof(NvmeDriver));
 }
 
@@ -637,16 +652,11 @@ int64_t el2_spi_relay(uint32_t intid) noexcept {
 bool setup_msix(NvmeDriver &d) noexcept {
     namespace msi = rp1::msi;
     if (!bootdev::pcie1_msi()) return false;
-    // MSI-X capability (ID 0x11) of the drive at 1:0.0.
-    if (!(pcie1_cfg_rd32(d.rc, 1u, 0u, 0u, 0x04u) & (1u << 20))) return false;
-    uint32_t cap = pcie1_cfg_rd32(d.rc, 1u, 0u, 0u, 0x34u) & 0xFCu, header = 0;
-    for (unsigned hops = 0; cap && hops < 48; ++hops) {
-        header = pcie1_cfg_rd32(d.rc, 1u, 0u, 0u, uint16_t(cap));
-        if ((header & 0xFFu) == 0x11u) break;
-        cap = (header >> 8) & 0xFCu;
-    }
-    if (!cap || (header & 0xFFu) != 0x11u) return false;
-    const uint32_t table = pcie1_cfg_rd32(d.rc, 1u, 0u, 0u, uint16_t(cap + 4));
+    Config config{d.rc};
+    const uint16_t cap = pci::capability(config, d.where, pci::msix);
+    if (!cap) return false;
+    const uint32_t header = config.read(d.where, cap);
+    const uint32_t table = config.read(d.where, cap + 4);
     const uint32_t entry = table & ~7u;
     if ((table & 7u) != 0 || entry > 0x10000u - 16u) return false;   // in BAR0, inside the mapping
 
@@ -677,14 +687,15 @@ bool setup_msix(NvmeDriver &d) noexcept {
         kpi_OSObject_release(reinterpret_cast<const OSObject *>(node));
         return false;
     }
+    d.irq_nub = nub;
 
     d.bar0.wr32(entry + 0, uint32_t(msi::messageAddress));
     d.bar0.wr32(entry + 4, uint32_t(msi::messageAddress >> 32));
     d.bar0.wr32(entry + 8, msi::nvmeVector);
     d.bar0.wr32(entry + 12, 0);   // unmasked
     constexpr uint32_t enable = 1u << 31, function_mask = 1u << 30;
-    pcie1_cfg_wr32(d.rc, 1u, 0u, 0u, uint16_t(cap), (header | enable) & ~function_mask);
-    return (pcie1_cfg_rd32(d.rc, 1u, 0u, 0u, uint16_t(cap)) & (enable | function_mask)) == enable;
+    config.write(d.where, cap, (header | enable) & ~function_mask);
+    return (config.read(d.where, cap) & (enable | function_mask)) == enable;
 }
 
 bool enable_controller_and_create_ioq(NvmeDriver &driver) noexcept {
@@ -707,9 +718,9 @@ bool enable_controller_and_create_ioq(NvmeDriver &driver) noexcept {
 
 // Clear Bus Master Enable. The read back waits until writes the drive already sent have arrived.
 void stop_drive_dma(NvmeDriver &d) noexcept {
-    const uint32_t command = pcie1_cfg_rd32(d.rc, 1u, 0u, 0u, 0x04u);
-    pcie1_cfg_wr32(d.rc, 1u, 0u, 0u, 0x04u, (command & 0xFFFFu) & ~4u);
-    (void)pcie1_cfg_rd32(d.rc, 1u, 0u, 0u, 0x04u);
+    Config config{d.rc};
+    config.write(d.where, pci::command, (config.read(d.where, pci::command) & 0xFFFFu) & ~4u);
+    (void)config.read(d.where, pci::command);
 }
 
 /* Reset a drive that stopped answering. The caller holds d.lock.
@@ -1520,25 +1531,22 @@ bool raw_disk_for_provider(const IORegistryEntry *provider, storage::RawDiskRef 
     return true;
 }
 
-static bool raw_io_nvme(const storage::RawDiskRef &ref, bool is_write, uint64_t lba, uint32_t nblks,
-                        uint8_t *buf) noexcept {
-    if (!buf || nblks == 0u || !g_nvme || !g_nvme->online) return false;
-    if (ref.index != kNvmeRawDiskMagic || ref.attach_gen != kNvmeRawAttachGen) return false;
-    if (lba >= g_nvme->info.total_blocks || nblks > (g_nvme->info.total_blocks - lba)) return false;
-    const uint32_t bs = g_nvme->info.sector_bytes;
+static bool raw_transfer(NvmeDriver &d, bool is_write, uint64_t lba, uint32_t nblks, uint8_t *buf) noexcept {
+    if (lba >= d.info.total_blocks || nblks > (d.info.total_blocks - lba)) return false;
+    const uint32_t bs = d.info.sector_bytes;
     if (bs == 0u || bs > protocol::page_size || (protocol::page_size % bs) != 0u) return false;
     const uint32_t max_chunk_blks = protocol::page_size / bs;
 
     {
-        platform::ScopedIoLock guard(g_nvme->lock);
-        while (g_nvme->trim_busy && g_nvme->online)
-            (void)kpi_IOLockSleep(g_nvme->lock, &g_nvme->trim_busy, kThreadUnint);
-        if (!g_nvme->online || !g_nvme->prp_list_dma.valid()) return false;
-        g_nvme->trim_busy = true;
+        platform::ScopedIoLock guard(d.lock);
+        while (d.trim_busy && d.online)
+            (void)kpi_IOLockSleep(d.lock, &d.trim_busy, kThreadUnint);
+        if (!d.online || !d.prp_list_dma.valid()) return false;
+        d.trim_busy = true;
     }
     const uint64_t aux_off = static_cast<uint64_t>(NvmeDriver::kAuxPage) * protocol::page_size;
-    const uint64_t scratch_dma_pa = platform::phys_to_bcm2712_dma(g_nvme->prp_list_dma.phys + aux_off);
-    auto *scratch_va = g_nvme->prp_list_dma.as<uint8_t>() + aux_off;
+    const uint64_t scratch_dma_pa = platform::phys_to_bcm2712_dma(d.prp_list_dma.phys + aux_off);
+    auto *scratch_va = d.prp_list_dma.as<uint8_t>() + aux_off;
 
     bool ok = true;
     uint32_t done = 0u;
@@ -1551,7 +1559,7 @@ static bool raw_io_nvme(const storage::RawDiskRef &ref, bool is_write, uint64_t 
         }
         const auto io = protocol::transfer(is_write, lba + done, chunk, scratch_dma_pa, 0);
 
-        if (!submit_io_cmd(*g_nvme, io)) { ok = false; break; }
+        if (!submit_io_cmd(d, io)) { ok = false; break; }
         if (!is_write) {
             platform::dsb_ld();
             mem_copy(buf + static_cast<size_t>(done) * bs, scratch_va, chunk_bytes);
@@ -1559,11 +1567,18 @@ static bool raw_io_nvme(const storage::RawDiskRef &ref, bool is_write, uint64_t 
         done += chunk;
     }
     {
-        platform::ScopedIoLock guard(g_nvme->lock);
-        g_nvme->trim_busy = false;
-        kpi_IOLockWakeup(g_nvme->lock, &g_nvme->trim_busy, true);
+        platform::ScopedIoLock guard(d.lock);
+        d.trim_busy = false;
+        kpi_IOLockWakeup(d.lock, &d.trim_busy, true);
     }
     return ok;
+}
+
+static bool raw_io_nvme(const storage::RawDiskRef &ref, bool is_write, uint64_t lba, uint32_t nblks,
+                        uint8_t *buf) noexcept {
+    if (!buf || nblks == 0u || !g_nvme || !g_nvme->online) return false;
+    if (ref.index != kNvmeRawDiskMagic || ref.attach_gen != kNvmeRawAttachGen) return false;
+    return raw_transfer(*g_nvme, is_write, lba, nblks, buf);
 }
 
 bool raw_read(const storage::RawDiskRef &ref, uint64_t lba, uint32_t nblks, void *buf) noexcept {
@@ -1693,13 +1708,148 @@ bool pcie1_bringup_link(MmioRegion &rc) noexcept {
 
     /* 10. Configure RC Type-1 bridge bus numbers (0 -> 1..1) and outbound MMIO window (0x8000_0000). */
     rc.wr32(0x0018u, 0x00010100u); /* Primary=0, Secondary=1, Subordinate=1 */
-    rc.wr32(0x0020u, 0x80F08000u); /* Memory Base 0x8000_0000 .. Limit 0x80FF_FFFF */
+    rc.wr32(0x0020u, ((kRootMemoryEnd - 1u) & 0xFFF00000u) | kRootMemoryBase >> 16); /* Memory window */
     rc.wr32(0x0024u, 0x0001FFF1u); /* Prefetchable Mem disabled */
     rc.wr32(0x0004u, (rc.rd32(0x0004u) & 0xFFFFu) | 0x0006u); /* RC Mem + Bus Master */
     const uint32_t rt_word = rc.rd32(kPcieCapRtCtlOff);
     if ((rt_word & (1u << 16)) != 0u) rc.wr32(kPcieCapRtCtlOff, rt_word | (1u << 4)); /* CRSSVE */
     platform::dsb_sy();
     return true;
+}
+
+// Stops a controller and its interrupt. If it does not stop it may still use its queues, so they stay allocated.
+[[gnu::cold]] void close_drive(NvmeDriver *drv) noexcept {
+    {
+        // The watchdog may be about to reset the drive. With the lock it has to finish first or finds it offline.
+        platform::ScopedIoLock guard(drv->lock);
+        drv->online = false;
+        drv->info.online = false;
+        if (drv->irq_nub) {
+            set_io_online(*drv, false);
+            kpi_IOService_disableInterrupt(drv->irq_nub, 0);
+            kpi_IOService_unregisterInterrupt(drv->irq_nub, 0);
+            kpi_OSObject_release(reinterpret_cast<const OSObject *>(drv->irq_nub));
+            g_nvme_irq = nullptr;
+        }
+        drv->bar0.wr32(protocol::config, 0);
+        if (!platform::wait_us_until(uint64_t(drv->timeout_ms) * 1000, 100, [&] {
+                return protocol::settled(drv->bar0.rd32(protocol::status), false);
+            })) return;
+    }
+    cleanup_driver(drv);
+}
+
+// Takes the controller of an SSD into use, up to Identify and with its interrupt.
+[[gnu::cold, clang::minsize]] NvmeDriver *open_drive(MmioRegion &rc, pci::Location where, uint16_t link) noexcept {
+    Config config{rc};
+    const uint32_t id = config.read(where, pci::identity);
+    const uint32_t subsys = config.read(where, pci::subsystem);
+    const uint32_t bar0_lo = config.read(where, pci::bar0) & ~0xFu;
+    const uint32_t bar0_hi = config.read(where, pci::bar1);
+    config.write(where, pci::command, (config.read(where, pci::command) & 0xFFFFu) | pci::memory_and_bus_master);
+
+    uint64_t bar0_pa = (static_cast<uint64_t>(bar0_hi) << 32) | bar0_lo;
+    if (bar0_pa >= kPcie1Win0PciBase && bar0_pa < (kPcie1Win0PciBase + kPcie1Win0Size)) {
+        bar0_pa = kPcie1Win0CpuBase + (bar0_pa - kPcie1Win0PciBase);
+    } else if (bar0_pa >= kPcie1Win1PciBase && bar0_pa < (kPcie1Win1PciBase + kPcie1Win1Size)) {
+        bar0_pa = kPcie1Win1CpuBase + (bar0_pa - kPcie1Win1PciBase);
+    } else if (bar0_pa < platform::kPcie1MemBase) {
+        bar0_pa = platform::kPcie1MemBase | (bar0_pa & 0xFFFFFFFFULL);
+    }
+    const uint8_t link_gen = link & 0xFu, link_width = (link >> 4) & 0x3Fu;
+    klog("[pectin:nvme] PCIe1 %02x:%02x.0 Gen%u x%u NVMe %04x:%04x BAR0 pci=0x%llx -> cpu=0x%llx\n", where.bus,
+         where.device, link_gen, link_width, id & 0xFFFFu, id >> 16,
+         (static_cast<uint64_t>(bar0_hi) << 32) | bar0_lo, bar0_pa);
+
+    auto *drv = static_cast<NvmeDriver *>(kpi_IOMallocData(sizeof(NvmeDriver)));
+    if (!drv) return nullptr;
+    mem_zero(drv, sizeof(NvmeDriver));
+    drv->lock = kpi_IOLockAlloc();
+    drv->rc = rc;
+    drv->where = where;
+    drv->info.pcie_gen = link_gen;
+    drv->info.pcie_width = link_width;
+    drv->info.revision_id = static_cast<uint8_t>(config.read(where, pci::class_revision));
+    drv->info.vendor_id = static_cast<uint16_t>(id & 0xFFFFu);
+    drv->info.device_id = static_cast<uint16_t>(id >> 16);
+    drv->info.subsys_vendor_id = (subsys != 0xFFFFFFFFu) ? static_cast<uint16_t>(subsys) : 0u;
+    drv->info.subsys_id = (subsys != 0xFFFFFFFFu) ? static_cast<uint16_t>(subsys >> 16) : 0u;
+    drv->info.link_status = link;
+
+    if (!drv->lock || !drv->bar0.map(bar0_pa, 0x10000u) || !drv->scratch_dma.alloc(4096u, 4096u) ||
+        !drv->prp_list_dma.alloc(NvmeDriver::kPages * protocol::page_size, 4096u) ||
+        !drv->admin_q.allocate(0) || !drv->io_q.allocate(1)) {
+        klog("[pectin:nvme] Failed to map BAR0 @ 0x%llx or allocate DMA rings\n", bar0_pa);
+        cleanup_driver(drv);
+        return nullptr;
+    }
+
+    const auto low = drv->bar0.rd32(protocol::cap_low);
+    const auto high = drv->bar0.rd32(protocol::cap_high);
+    if (!protocol::supports_pages(high)) {
+        klog("[pectin:nvme] Controller requires pages larger than 4 KiB\n");
+        cleanup_driver(drv);
+        return nullptr;
+    }
+    const auto timing = protocol::Timing::decode(low, high);
+    drv->info.nvme_version = drv->bar0.rd32(protocol::version);
+    drv->db_stride_bytes = timing.stride;
+    drv->timeout_ms = timing.timeout_ms;
+
+    // Every Pi 5 family tree routes PCIe1's MSIs to MIP1; without them NVMe stays off.
+    if (!setup_msix(*drv)) {
+        klog("[pectin:nvme] MSI-X could not be set up, NVMe stays off\n");
+        close_drive(drv);
+        return nullptr;
+    }
+    if (!enable_controller_and_create_ioq(*drv) || !nvme_identify_and_smart(*drv)) {
+        klog("[pectin:nvme] NVMe controller init/Identify failed\n");
+        close_drive(drv);
+        return nullptr;
+    }
+    drv->has_threads = kpi_IOCreateThread(watch_drive, drv);
+    if (!drv->has_threads || !kpi_IOCreateThread(finish_requests, drv)) {
+        klog("[pectin:nvme] No threads for the drive, NVMe stays off\n");
+        close_drive(drv);
+        return nullptr;
+    }
+    set_io_online(*drv, true);
+    drv->online = true;
+    drv->info.online = true;
+    return drv;
+}
+
+// The partition table is in the first 34 sectors. The installer writes it for sectors of 512 bytes.
+[[gnu::cold]] bool holds_recorded_root(NvmeDriver &drv) noexcept {
+    constexpr uint32_t sectors = 34, bytes = sectors * 512;
+    if (drv.info.sector_bytes != 512) return false;
+    auto *data = static_cast<uint8_t *>(kpi_IOMallocData(bytes));
+    if (!data) return false;
+    const bool found = raw_transfer(drv, false, 0, sectors, data) &&
+                       storage::gpt::prefix(data, sectors, bootdev::entry_is_recorded_root).hasRoot;
+    kpi_IOFreeData(data, bytes);
+    return found;
+}
+
+// The driver runs one SSD. Behind a switch that is the one with the startup partition, or the first
+// one if none has it, as when macOS starts from USB.
+[[gnu::cold]] NvmeDriver *open_startup_drive(MmioRegion &rc, const pci::Location *drives, unsigned count) noexcept {
+    Config config{rc};
+    const auto open = [&](pci::Location at) noexcept {
+        const uint16_t cap = pci::capability(config, at, pci::express);
+        return open_drive(rc, at, cap ? static_cast<uint16_t>(config.read(at, cap + 0x10) >> 16) : 0);
+    };
+    if (count > 1 && bootdev::has_recorded_root()) {
+        for (unsigned i = 0; i < count; ++i) {
+            auto *drv = open(drives[i]);
+            if (!drv) continue;
+            if (holds_recorded_root(*drv)) return drv;
+            close_drive(drv);
+        }
+    }
+    for (unsigned i = 0; i < count; ++i)
+        if (auto *drv = open(drives[i])) return drv;
+    return nullptr;
 }
 
 [[gnu::cold, clang::minsize]] bool register_nvme() noexcept {
@@ -1722,112 +1872,62 @@ bool pcie1_bringup_link(MmioRegion &rc) noexcept {
         }
     }
 
-    const uint32_t lnksta = rc.rd32(kPcieCapLinkStatusOff) >> 16;
-    const uint8_t link_gen = static_cast<uint8_t>(lnksta & 0xFu);
-    const uint8_t link_width = static_cast<uint8_t>((lnksta >> 4) & 0x3Fu);
-
     /* Program proven BCM2712 64 GiB hole-free inbound DMA (RC_BAR4=0x15 + UBUS_BAR4_REMAP) */
     platform::configure_bcm2712_inbound_dma(rc);
 
-    uint32_t id = 0xFFFFFFFFu;
-    for (uint32_t ms = 0u; ms < 100u; ms += 5u) {
-        id = pcie1_cfg_rd32(rc, 1u, 0u, 0u, 0x00u);
-        if (id != 0xFFFFFFFFu && id != 0u && (id & 0xFFFFu) != 0xFFFFu) break;
-        kpi_IOSleep(5u);
-    }
-    const uint32_t cls = pcie1_cfg_rd32(rc, 1u, 0u, 0u, 0x08u);
-    if (id == 0xFFFFFFFFu || id == 0u || ((cls >> 8) & 0xFFFFFFu) != 0x010802u) {
-        klog("[pectin:nvme] PCIe1 Gen%u x%u endpoint id=0x%08x class=0x%06x is not NVMe\n", link_gen, link_width,
-             id, (cls >> 8) & 0xFFFFFFu);
-        return false;
-    }
-    const uint8_t rev_id = static_cast<uint8_t>(cls & 0xFFu);
-    const uint32_t subsys = pcie1_cfg_rd32(rc, 1u, 0u, 0u, 0x2Cu);
-    const uint16_t subsys_vid = (subsys != 0xFFFFFFFFu) ? static_cast<uint16_t>(subsys & 0xFFFFu) : 0u;
-    const uint16_t subsys_did = (subsys != 0xFFFFFFFFu) ? static_cast<uint16_t>(subsys >> 16) : 0u;
-
-    uint32_t bar0_lo = pcie1_cfg_rd32(rc, 1u, 0u, 0u, 0x10u) & ~0xFu;
-    uint32_t bar0_hi = pcie1_cfg_rd32(rc, 1u, 0u, 0u, 0x14u);
-    if (brought_up || (bar0_lo == 0u && bar0_hi == 0u)) {
-        /* Freshly trained link: assign BAR0 at PCIe 0x8000_0000 (Outbound Window 0 -> CPU 0x1B_8000_0000). */
-        pcie1_cfg_wr32(rc, 1u, 0u, 0u, 0x10u, static_cast<uint32_t>(kPcie1Win0PciBase));
-        pcie1_cfg_wr32(rc, 1u, 0u, 0u, 0x14u, 0u);
-        bar0_lo = pcie1_cfg_rd32(rc, 1u, 0u, 0u, 0x10u) & ~0xFu;
-        bar0_hi = pcie1_cfg_rd32(rc, 1u, 0u, 0u, 0x14u);
+    constexpr pci::Location first{1, 0};
+    Config config{rc};
+    uint32_t id = 0, kind = 0;
+    const auto identify = [&]() noexcept {
+        for (uint32_t ms = 0u; ms < 100u; ms += 5u) {
+            id = config.read(first, pci::identity);
+            if (id != 0u && (id & 0xFFFFu) != 0xFFFFu) break;
+            kpi_IOSleep(5u);
+        }
+        kind = id && id != pci::absent ? config.read(first, pci::class_revision) >> 8 : 0;
+    };
+    identify();
+    if (kind == pci::bridge_class && !brought_up) {
+        // Number the buses from reset instead of building on what the firmware left.
+        if (!pcie1_bringup_link(rc)) {
+            klog("[pectin:nvme] PCIe1 link did not return after a reset\n");
+            return false;
+        }
+        platform::configure_bcm2712_inbound_dma(rc);
+        identify();
     }
 
-    const uint32_t cmd_reg = pcie1_cfg_rd32(rc, 1u, 0u, 0u, 0x04u);
-    pcie1_cfg_wr32(rc, 1u, 0u, 0u, 0x04u, (cmd_reg & 0xFFFFu) | 0x0006u);
-
-    uint64_t bar0_pa = (static_cast<uint64_t>(bar0_hi) << 32) | bar0_lo;
-    if (bar0_pa >= kPcie1Win0PciBase && bar0_pa < (kPcie1Win0PciBase + kPcie1Win0Size)) {
-        bar0_pa = kPcie1Win0CpuBase + (bar0_pa - kPcie1Win0PciBase);
-    } else if (bar0_pa >= kPcie1Win1PciBase && bar0_pa < (kPcie1Win1PciBase + kPcie1Win1Size)) {
-        bar0_pa = kPcie1Win1CpuBase + (bar0_pa - kPcie1Win1PciBase);
-    } else if (bar0_pa < platform::kPcie1MemBase) {
-        bar0_pa = platform::kPcie1MemBase | (bar0_pa & 0xFFFFFFFFULL);
+    const uint16_t link = static_cast<uint16_t>(rc.rd32(kPcieCapLinkStatusOff) >> 16);
+    NvmeDriver *drv = nullptr;
+    if (kind == pci::nvme_class) {
+        const bool unassigned = !(config.read(first, pci::bar0) & ~0xFu) && !config.read(first, pci::bar1);
+        if (brought_up || unassigned) {
+            /* Freshly trained link: assign BAR0 at PCIe 0x8000_0000 (Outbound Window 0 -> CPU 0x1B_8000_0000). */
+            config.write(first, pci::bar0, static_cast<uint32_t>(kPcie1Win0PciBase));
+            config.write(first, pci::bar1, 0u);
+        }
+        drv = open_drive(rc, first, link);
+    } else if (kind == pci::bridge_class) {
+        pci::Tree<Config> tree{config, kRootMemoryBase, kRootMemoryEnd};
+        rc.wr32(platform::kPcieBusNumbers, 0x00FF0100u);
+        tree.bridge(first);
+        rc.wr32(platform::kPcieBusNumbers, uint32_t(tree.last_bus) << 16 | 0x0100u);
+        klog("[pectin:nvme] PCIe1 Gen%u x%u switch %04x:%04x, %u buses, %u NVMe\n", link & 0xFu, (link >> 4) & 0x3Fu,
+             id & 0xFFFFu, id >> 16, tree.last_bus, tree.count);
+        drv = open_startup_drive(rc, tree.drives, tree.count);
+    } else {
+        klog("[pectin:nvme] PCIe1 Gen%u x%u endpoint id=0x%08x class=0x%06x is not NVMe\n", link & 0xFu,
+             (link >> 4) & 0x3Fu, id, kind);
     }
-    klog("[pectin:nvme] PCIe1 Gen%u x%u NVMe %04x:%04x BAR0 pci=0x%llx -> cpu=0x%llx\n", link_gen, link_width,
-         id & 0xFFFFu, id >> 16, (static_cast<uint64_t>(bar0_hi) << 32) | bar0_lo, bar0_pa);
-
-    auto *drv = static_cast<NvmeDriver *>(kpi_IOMallocData(sizeof(NvmeDriver)));
     if (!drv) return false;
-    mem_zero(drv, sizeof(NvmeDriver));
-    drv->lock = kpi_IOLockAlloc();
-    drv->rc = rc;
-    drv->info.pcie_gen = link_gen;
-    drv->info.pcie_width = link_width;
-    drv->info.revision_id = rev_id;
-    drv->info.vendor_id = static_cast<uint16_t>(id & 0xFFFFu);
-    drv->info.device_id = static_cast<uint16_t>(id >> 16);
-    drv->info.subsys_vendor_id = subsys_vid;
-    drv->info.subsys_id = subsys_did;
-    drv->info.link_status = static_cast<uint16_t>(lnksta & 0xFFFFu);
 
-    if (!drv->lock || !drv->bar0.map(bar0_pa, 0x10000u) || !drv->scratch_dma.alloc(4096u, 4096u) ||
-        !drv->prp_list_dma.alloc(NvmeDriver::kPages * protocol::page_size, 4096u) ||
-        !drv->admin_q.allocate(0) || !drv->io_q.allocate(1)) {
-        klog("[pectin:nvme] Failed to map BAR0 @ 0x%llx or allocate DMA rings\n", bar0_pa);
-        cleanup_driver(drv);
-        return false;
+    {
+        platform::ScopedIoLock guard(drv->lock);
+        setup_host_memory(*drv);
+        uint32_t cache = 0;
+        if (drv->info.supports_vwc && admin_command(*drv, protocol::write_cache_state(), 1000000ULL, &cache))
+            drv->write_cache = cache & 1;
     }
-
-    const auto low = drv->bar0.rd32(protocol::cap_low);
-    const auto high = drv->bar0.rd32(protocol::cap_high);
-    if (!protocol::supports_pages(high)) {
-        klog("[pectin:nvme] Controller requires pages larger than 4 KiB\n");
-        cleanup_driver(drv);
-        return false;
-    }
-    const auto timing = protocol::Timing::decode(low, high);
-    drv->info.nvme_version = drv->bar0.rd32(protocol::version);
-    drv->db_stride_bytes = timing.stride;
-    drv->timeout_ms = timing.timeout_ms;
-
-    // Every Pi 5 family tree routes PCIe1's MSIs to MIP1; without them NVMe stays off.
-    if (!setup_msix(*drv)) {
-        klog("[pectin:nvme] MSI-X could not be set up, NVMe stays off\n");
-        cleanup_driver(drv);
-        return false;
-    }
-    if (!enable_controller_and_create_ioq(*drv) || !nvme_identify_and_smart(*drv)) {
-        klog("[pectin:nvme] NVMe controller init/Identify failed\n");
-        cleanup_driver(drv);
-        return false;
-    }
-    // The threads keep the driver's memory from here on.
-    if (!kpi_IOCreateThread(watch_drive, drv) || !kpi_IOCreateThread(finish_requests, drv)) {
-        klog("[pectin:nvme] No threads for the drive, NVMe stays off\n");
-        return false;
-    }
-    set_io_online(*drv, true);
-    setup_host_memory(*drv);
-    uint32_t cache = 0;
-    if (drv->info.supports_vwc && admin_command(*drv, protocol::write_cache_state(), 1000000ULL, &cache))
-        drv->write_cache = cache & 1;
-
-    drv->online = true;
-    drv->info.online = true;
     g_nvme = drv;
 
     klog("[pectin:nvme] Online! PCIe1 Gen%u x%u %04x:%04x '%s' fw=%s %llu blks x %uB (%llu MiB) TRIM=%u HMB=%u/%u "
@@ -1906,6 +2006,7 @@ bool pcie1_bringup_link(MmioRegion &rc) noexcept {
                 set_prop_u64_data(dev, "subsystem-id", drv->info.subsys_id);
             }
             kpi_IORegistryEntry_setPropU64(dev, "IOPCIExpressLinkStatus", drv->info.link_status, 32u);
+            kpi_IORegistryEntry_setPropBool(dev, "IOPCIMSIMode", true);   // NVMe only runs with MSI-X
             static constexpr char kSlotName[] = "Built In";
             set_prop_data(dev, "AAPL,slot-name", kSlotName, static_cast<uint32_t>(sizeof(kSlotName)));
             const uint8_t built_in = 1u;

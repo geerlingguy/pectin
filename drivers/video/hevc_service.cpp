@@ -27,10 +27,13 @@ using v3d::CodecPin;
 constexpr uint32_t max_sessions=4, max_queue=max_sessions*MH_MAX_BITSTREAMS, history=16;
 constexpr uint32_t map_anywhere=1u, map_read_only=0x1000u;    // kIOMapAnywhere, kIOMapReadOnly
 constexpr uint32_t fifo_bytes=MH_MAX_FIFO*8u, max_stream=16u<<20;
+constexpr uint32_t tiles_at=fifo_bytes*MH_MAX_BITSTREAMS+host_page;     // behind the FIFOs and a page of zeros, one page per call
 constexpr uint64_t max_wait_us=10000000u;
+constexpr uint64_t output_limit=64u<<20;    // address space for the surface of a conversion
 constexpr uint32_t abort_safe=2u;           // THREAD_ABORTSAFE: a killed client leaves
 constexpr IOReturn not_permitted=IOReturn(0xe00002e2u);
 static_assert(MH_BITSTREAM_BASE==guard && MH_BITSTREAM_BASE==HFE_MIN_IOVA && sizeof(uint64_t)*MH_MAX_FIFO==65536u);
+static_assert(sizeof(isp::Tile)*isp::max_tiles<=host_page);
 static_assert(uint32_t(MH_MAX_FRAMES)<=uint32_t(HFE_MAX_SLOTS) && uint32_t(MH_MAX_REFS)==uint32_t(HFE_MAX_REFS));
 
 struct Memory { IOMemoryDescriptor *md; uint8_t *cpu; size_t bytes; bool prepared; };
@@ -53,6 +56,14 @@ struct Stream {                         // a bitstream buffer and its one job
     hfe_write one[HFE_PHASE1_WRITES], two[HFE_PHASE2_WRITES];
 };
 struct Result { uint64_t serial; uint32_t state,us; };
+// A conversion call. Nothing in it is shared with the other one, so that one can
+// get its picture ready while the other's is in the camera processor.
+struct Conversion {
+    bool used;
+    hfe_window tiles;
+    uint64_t output;                    // output_limit from here, mapped only while the hardware writes
+    uint64_t asking;                    // since when it waits for its turn, or 0
+};
 struct Session {
     uintptr_t owner;
     uint32_t id, width, height, depth, frames, streams;
@@ -63,6 +74,7 @@ struct Session {
     Space space;
     hfe_buffers map;
     hfe_window source[MH_MAX_BITSTREAMS], fifo[MH_MAX_BITSTREAMS];
+    Conversion conversion[MH_MAX_CONVERSIONS];
     Memory commands, prediction, coefficients, motion, tables;
     Frame frame[MH_MAX_FRAMES];
     Stream stream[MH_MAX_BITSTREAMS];
@@ -74,8 +86,12 @@ struct State {
     Session *session[max_sessions];
     Entry queue[max_queue];
     uint32_t head, count, closers, opened;
-    bool running, worker;
-    uint64_t serial, done, errors, entropy_us, rebuild_us;
+    bool worker;
+    // The decoder and the camera processor share one translation, so both can
+    // work at the same time, but only for the same session.
+    Session *decoding, *converting;
+    uint64_t serial;                    // of jobs and conversions, in order of arrival
+    uint64_t done, errors, entropy_us, rebuild_us, converted, convert_us, convert_cpu_us;
     uint8_t event, work;
 } g;
 
@@ -84,15 +100,35 @@ struct Locked {
     ~Locked() noexcept { kpi_IOLockUnlock(g.lock); }
 };
 void changed() noexcept { kpi_IOLockWakeup(g.lock,&g.event,false); }
+// Nobody from another session came before this one.
+bool first(const Session &s,uint64_t serial) noexcept {
+    if (g.count) {
+        const auto &e=g.queue[g.head];
+        if (e.s!=&s && e.s->stream[e.slot].serial<serial) return false;
+    }
+    for (const auto *o:g.session) if (o && o!=&s)
+        for (const auto &c:o->conversion) if (c.asking && c.asking<serial) return false;
+    return true;
+}
+bool decoder_may() noexcept {
+    if (!g.count || g.closers) return false;
+    const auto &e=g.queue[g.head];
+    return (!g.converting || g.converting==e.s) && first(*e.s,e.s->stream[e.slot].serial);
+}
+bool converter_may(const Session &s,const Conversion &mine) noexcept {
+    for (const auto &c:s.conversion) if (c.asking && c.asking<mine.asking) return false;
+    return !g.closers && !g.converting && (!g.decoding || g.decoding==&s) && first(s,mine.asking);
+}
 void put(const char *key,uint64_t v) noexcept {
     if (auto *pe=kpi_IOService_getPlatform()) kpi_IORegistryEntry_setPropU64(pe,key,v,64u);
 }
 constexpr uint64_t up(uint64_t v,uint64_t n) noexcept { return (v+n-1)/n*n; }
 
 // ---- kernel memory ----
+// Normal cached memory. In device memory, an unaligned write stops the machine.
 bool allocate(Memory &m,size_t bytes) noexcept {
     bytes=up(bytes,host_page);
-    auto *d=kpi_IOBufferMemoryDescriptor_withOptions(kIOMemoryKernelUserShared|kIODirectionInOut,bytes,host_page);
+    auto *d=kpi_IOBufferMemoryDescriptor_withOptions(kIODirectionInOut,bytes,host_page);
     if (!d) return false;
     m={reinterpret_cast<IOMemoryDescriptor *>(d),nullptr,bytes,false};
     if (kpi_IOGeneralMemoryDescriptor_prepare(m.md,kIODirectionInOut)!=kIOReturnSuccess) return false;
@@ -138,12 +174,22 @@ struct Plan {
                 (!pad || leaves(s.commands.md,fifo_bytes*MH_MAX_BITSTREAMS,host_page,start+bytes,0u));
         return {start,size};
     }
+    uint64_t skip(uint64_t bytes) noexcept {
+        const uint64_t start=at;
+        at=up(start+bytes+guard,guard);
+        if (at>space_limit) ok=false;
+        return start;
+    }
 };
 // The first call only measures, the second one writes the tables.
 bool layout(Session &s,const struct hfe_sizes &z,uint64_t &end) noexcept {
     Plan p{s};
     for (uint32_t i=0;i<s.streams;++i) s.source[i]=p.place(s.stream[i].pin.md,0,s.stream[i].bytes,0u,true);
     const auto all=p.place(s.commands.md,0,uint64_t(fifo_bytes)*MH_MAX_BITSTREAMS,0u,true);
+    for (uint32_t i=0;i<MH_MAX_CONVERSIONS;++i) {
+        s.conversion[i].tiles=p.place(s.commands.md,tiles_at+i*host_page,sizeof(isp::Tile)*isp::max_tiles,0u,false);
+        s.conversion[i].output=p.skip(output_limit);
+    }
     for (uint32_t i=0;i<MH_MAX_BITSTREAMS;++i) s.fifo[i]={all.iova+i*fifo_bytes,fifo_bytes};
     s.map.prediction=p.place(s.prediction.md,0,z.prediction,pte_write,false);
     s.map.coefficients=p.place(s.coefficients.md,0,z.coefficients,pte_write,false);
@@ -175,7 +221,7 @@ void destroy(Session *s) noexcept {
     const bool keep=s->space.reachable;
     for (auto &f:s->frame) if (f.pin.handle) v3d::codec_unpin(f.pin,keep);
     for (auto &b:s->stream) if (b.pin.handle) v3d::codec_unpin(b.pin,keep);
-    if (keep) return;       // the decoder may still write. Everything stays until reboot
+    if (keep) return;       // the hardware may still write. Everything stays until reboot
     release(s->tables); release(s->motion); release(s->coefficients);
     release(s->prediction); release(s->commands);
     kpi_IOFreeData(s,sizeof(Session));
@@ -223,7 +269,7 @@ IOReturn open_session(uintptr_t owner,const mh_open &in,uint64_t &id) noexcept {
         b.bytes=b.pin.bytes<max_stream ? uint32_t(b.pin.bytes) : max_stream;
     }
     uint64_t end=0;
-    if (!allocate(s->commands,fifo_bytes*MH_MAX_BITSTREAMS+host_page) || !allocate(s->prediction,z.prediction) ||
+    if (!allocate(s->commands,tiles_at+MH_MAX_CONVERSIONS*host_page) || !allocate(s->prediction,z.prediction) ||
         !allocate(s->coefficients,z.coefficients) || !allocate(s->motion,in.frames*up(z.motion,host_page)))
         return fail(kIOReturnNoMemory);
     if (!layout(*s,z,end)) return fail(kIOReturnNoResources);
@@ -255,18 +301,20 @@ void close_session(Session *s) noexcept {
     g.count=kept;
     ++g.closers;            // the worker starts nothing new
     changed();
-    while (s->users || g.running) (void)kpi_IOLockSleep(g.lock,&g.event,kThreadUnint);
+    while (s->users || g.decoding || g.converting) (void)kpi_IOLockSleep(g.lock,&g.event,kThreadUnint);
     for (auto &p:g.session) if (p==s) p=nullptr;
     kpi_IOLockUnlock(g.lock);
     (void)engine::isolate(s->space);
     destroy(s);
     kpi_IOLockLock(g.lock);
     --g.closers;
-    const uint64_t v[]={g.done,g.errors,g.entropy_us,g.rebuild_us};
+    const uint64_t v[]={g.done,g.errors,g.entropy_us,g.rebuild_us,g.converted,g.convert_us,g.convert_cpu_us};
     kpi_IOLockWakeup(g.lock,&g.work,true);
+    changed();
     kpi_IOLockUnlock(g.lock);
     put("Pi5HEVCDone",v[0]); put("Pi5HEVCErrors",v[1]);
     put("Pi5HEVCEntropyUs",v[2]); put("Pi5HEVCRebuildUs",v[3]);
+    put("Pi5HEVCConverted",v[4]); put("Pi5HEVCConvertUs",v[5]); put("Pi5HEVCConvertCPUUs",v[6]);
 }
 
 // ---- the one job ----
@@ -277,7 +325,7 @@ bool readable(const Session &s,const Stream &b) noexcept {
 void worker(void *) noexcept {
     kpi_IOLockLock(g.lock);
     for (;;) {
-        while (!g.count || g.closers) (void)kpi_IOLockSleep(g.lock,&g.work,kThreadUnint);
+        while (!decoder_may()) (void)kpi_IOLockSleep(g.lock,&g.work,kThreadUnint);
         const auto e=g.queue[g.head];
         g.head=(g.head+1)%max_queue;
         --g.count;
@@ -289,7 +337,7 @@ void worker(void *) noexcept {
         auto &f=s.frame[b.frame];
         f.actual=waiting;
         f.actual_motion=false;
-        g.running=true;
+        g.decoding=&s;
         ++s.users;
         kpi_IOLockUnlock(g.lock);
 
@@ -304,12 +352,139 @@ void worker(void *) noexcept {
         if (r==Ran::done && *f.pin.mapped) hw::bus::acquire(f.pin.cpu,f.pin.bytes);
 
         kpi_IOLockLock(g.lock);
-        g.running=false;
+        g.decoding=nullptr;
         --s.users;
         g.entropy_us+=t.entropy;
         g.rebuild_us+=t.rebuild;
         finish(s,b,r==Ran::done ? MH_DONE : r==Ran::dead ? MH_DEAD : MH_ERROR,t.total);
     }
+}
+
+// ---- conversion ----
+// The client's surface, wired and mapped. It stays so for good if the hardware
+// may still write to it.
+struct Surface {
+    IOSurface *surface=nullptr;
+    IOMemoryDescriptor *md=nullptr;
+    IOMemoryMap *map=nullptr;
+    uint8_t *cpu=nullptr;
+    bool wired=false, lost=false;
+    Surface(uint32_t id,task_t task,uint64_t bytes) noexcept : surface(v3d::codec_surface(id,task)) {
+        if (surface) md=kpi_IOSurface_getMemoryDescriptor(surface);
+        if (!md || kpi_IOMemoryDescriptor_getLength(md)<bytes) return;
+        wired=kpi_IOGeneralMemoryDescriptor_prepare(md,kIODirectionInOut)==kIOReturnSuccess;
+        if (wired) map=kpi_IOMemoryDescriptor_map(md,0u);
+        if (map) cpu=reinterpret_cast<uint8_t *>(kpi_IOMemoryMap_getVirtualAddress(map));
+    }
+    ~Surface() noexcept {
+        if (lost) return;
+        if (map) kpi_OSObject_release(reinterpret_cast<const OSObject *>(map));
+        if (wired) (void)kpi_IOGeneralMemoryDescriptor_complete(md,kIODirectionInOut);
+        if (surface) kpi_OSObject_release(reinterpret_cast<const OSObject *>(surface));
+    }
+};
+// The camera processor is ours. Lets it see the surface only as long as it runs.
+Ran fill(Session &s,uint64_t output,Surface &o,uint64_t bytes,const isp::Job &j,uint32_t &us) noexcept {
+    auto *pte=reinterpret_cast<uint32_t *>(s.tables.cpu)+output/leaf;
+    const size_t entries=bytes/leaf*sizeof(uint32_t);
+    const bool mapped=Plan{s}.leaves(o.md,0,bytes,output,pte_write);
+    hw::bus::publish(pte,entries);
+    const auto r=mapped ? engine::convert(s.space,j,us) : Ran::refused;
+    if (r!=Ran::dead) {
+        mem_zero(pte,entries);
+        hw::bus::publish(pte,entries);
+        if (engine::forget(s.space)) return r;
+    }
+    o.lost=true;
+    return Ran::dead;
+}
+// The session cannot go away meanwhile, and no other call uses mine.
+IOReturn convert(Session &s,Conversion &mine,task_t task,const mh_convert &c,uint32_t &us,uint64_t &cpu_us) noexcept {
+    const auto began=hw::bus::usec();
+    isp::Job j{};
+    j.picture={s.depth,s.width,s.height,s.map.luma_pitch,c.x,c.y,c.width,c.height,{c.stride[0],c.stride[1]}};
+    auto &tiles=*reinterpret_cast<isp::Tile (*)[isp::max_tiles]>(s.commands.cpu+tiles_at+(&mine-s.conversion)*host_page);
+    j.count=isp::split(j.picture,tiles);
+    if (!j.count) return kIOReturnBadArgument;
+    // split() has bounded the height, so this cannot overflow.
+    uint64_t bytes=0;
+    for (uint32_t i=0;i<2;++i) {
+        const uint64_t end=c.offset[i]+uint64_t(c.stride[i])*(c.height>>i);
+        if (c.offset[i]%16u) return kIOReturnBadArgument;
+        if (bytes<end) bytes=end;
+    }
+    bytes=up(bytes,leaf);
+    if (bytes>output_limit) return kIOReturnBadArgument;
+    j.input[0]=s.map.slot[c.frame].luma.iova;
+    j.input[1]=s.map.slot[c.frame].chroma.iova;
+    j.output[0]=mine.output+c.offset[0];
+    j.output[1]=mine.output+c.offset[1];
+    j.tiles=mine.tiles.iova;
+    Surface o(c.surface,task,bytes);
+    if (!o.cpu) return kIOReturnBadArgument;
+    hw::bus::publish(tiles,sizeof(tiles));
+    // Nothing dirty may be written back over the new picture.
+    hw::bus::publish(o.cpu,bytes);
+    cpu_us=hw::bus::usec()-began;
+    {
+        Locked l;
+        mine.asking=++g.serial;
+        auto r=kIOReturnSuccess;
+        for (;;) {
+            if (!s.open) r=kIOReturnNotOpen;            // before any sleep: close waits for us
+            if (r || converter_may(s,mine)) break;
+            if (kpi_IOLockSleep(g.lock,&g.event,abort_safe)!=kThreadAwakened) r=kIOReturnAborted;
+        }
+        mine.asking=0;
+        if (r) {
+            kpi_IOLockWakeup(g.lock,&g.work,true);      // others may have waited for us
+            changed();
+            return r;
+        }
+        g.converting=&s;
+    }
+    const auto turn=hw::bus::usec();
+    const auto r=fill(s,mine.output,o,bytes,j,us);
+    {
+        Locked l;
+        g.converting=nullptr;
+        kpi_IOLockWakeup(g.lock,&g.work,true);
+        changed();
+    }
+    // Lines read ahead while it was writing are stale.
+    if (r==Ran::done) hw::bus::acquire(o.cpu,bytes);
+    cpu_us+=hw::bus::usec()-turn-us;
+    return r==Ran::done ? kIOReturnSuccess : r==Ran::dead ? kIOReturnOffline : kIOReturnNotReady;
+}
+IOReturn convert(uintptr_t owner,task_t task,const mh_convert &c,uint64_t &took) noexcept {
+    Session *s;
+    Conversion *mine=nullptr;
+    {
+        Locked l;
+        if (!engine::usable()) return kIOReturnOffline;
+        if (!(s=find(owner,c.session))) return kIOReturnNotOpen;
+        if (c.version!=MH_VERSION || c.frame>=s->frames) return kIOReturnBadArgument;
+        for (auto &x:s->conversion) if (!x.used) mine=&x;
+        if (!mine) return kIOReturnBusy;
+        // Neither a picture that is still to come nor one about to be replaced.
+        if (s->frame[c.frame].actual!=good || s->frame[c.frame].accepted!=good) return kIOReturnNotReady;
+        mine->used=true;
+        ++s->users;
+    }
+    uint32_t us=0;
+    uint64_t cpu_us=0;
+    const auto r=convert(*s,*mine,task,c,us,cpu_us);
+    Locked l;
+    mine->used=false;
+    --s->users;
+    if (!r) {
+        ++g.converted;
+        g.convert_us+=us;
+        g.convert_cpu_us+=cpu_us;
+        took=us;
+    }
+    changed();
+    return r;
 }
 
 // ---- submit ----
@@ -496,7 +671,7 @@ void close_owner(uintptr_t owner) noexcept {
         close_session(s);
     }
 }
-IOReturn call(uintptr_t owner,uint32_t selector,IOExternalMethodArguments &a) noexcept {
+IOReturn call(uintptr_t owner,task_t task,uint32_t selector,IOExternalMethodArguments &a) noexcept {
     if (!g.lock || !g.setup || !owner) return kIOReturnUnsupported;
     const auto *in=a.scalarInput;
     auto *out=a.scalarOutput;
@@ -541,6 +716,12 @@ IOReturn call(uintptr_t owner,uint32_t selector,IOExternalMethodArguments &a) no
             if (!s) return kIOReturnNotOpen;
             close_session(s);
             return kIOReturnSuccess;
+        }
+        case MH_SEL_CONVERT: {
+            if (!shape(0,sizeof(mh_convert),1) || a.structureOutputSize) return kIOReturnBadArgument;
+            mh_convert c;
+            mem_copy(&c,a.structureInput,sizeof(c));
+            return convert(owner,task,c,out[0]);
         }
         default: return kIOReturnUnsupported;
     }

@@ -116,6 +116,7 @@ extern uint32_t IOSurfaceGetPixelFormat(void *buffer);
 #include "renderer/compute.h"
 #include "renderer/texture.h"
 #include "renderer/display.h"
+#include "renderer/films.h"
 #include "texture_choice.h"
 #include "desktop.h"
 #include "../../kernel/runtime/addon_slot.h"
@@ -165,6 +166,7 @@ extern int dladdr(const void *addr, PectinDlInfo *info);
 static int gIsWindowServer = 0;
 #include "diagnostics.h"
 #include "heap_cache.h"
+#include "callers.h"
 
 static void pectin_public_log(const char *msg) {
     struct __attribute__((packed)) {
@@ -442,6 +444,7 @@ static int rv_app_unsupported_msg(id inv, const char *kind, char *m, size_t mlen
 - (BOOL)normalizedCoordinates;
 - (NSUInteger)minFilter;
 - (NSUInteger)magFilter;
+- (BOOL)isDrawable;
 @end
 /* compute pipelines from AIR: Apple's MTLFunction / NSData / NSError / sampler descriptor */
 @interface NSObject (PectinMTLComputeHints)
@@ -577,11 +580,13 @@ _Static_assert(sizeof(PectinVertex) == offsetof(PectinMeshVertex, u), "Compact v
      * _rvYccRaw: GBGR422/BGRG422 sample the raw components (R = Cr, G = Y', B = Cb);
      * else RGB through the kr/kb matrix in video or full range (the YCBCR8 formats). */
     uint8_t _rvYccOrder, _rvYccRaw, _rvYccFull;
+    PectinFilm _rvFilm;   /* WindowServer: over a film's IOSurface, on the root */
     float _rvYccKr, _rvYccKb;
     NSUInteger _rvCw, _rvCh;
     /* Pack descriptor or view swizzles in RGBA byte order, with zero for identity.
      * Only shader reads and samples use the swizzle. */
     uint32_t _rvSwizzle;
+    BOOL _rvDrawable;   /* on the root: made for a CAMetalLayer */
     /* Mip levels store array slices consecutively. Cube textures use six slices per cube.
      * 3D depth halves at each level. Four-sample textures store each pixel as a 2×2 block
      * with sample offset (s & 1, s >> 1). */
@@ -655,11 +660,12 @@ static uint32_t rv_desc_swizzle(id desc) {
     const RvSwizzleChannels c = ((RvSwizzleChannels (*)(id, SEL))objc_msgSend)(desc, @selector(swizzle));
     return (uint32_t)c.red | (uint32_t)c.green << 8 | (uint32_t)c.blue << 16 | (uint32_t)c.alpha << 24;
 }
-/* Apply the validated descriptor swizzle. */
+/* Apply the validated descriptor swizzle and keep QuartzCore's mark for textures of a CAMetalLayer. */
 static id rv_tex_swizzled(id tex, id desc) {
     if (!tex) return tex;
     const uint32_t sw = rv_swz_norm(rv_desc_swizzle(desc));
     ((PectinV3DTexture *)tex)->_rvSwizzle = sw == 0xffffffffu ? 0 : sw;
+    ((PectinV3DTexture *)tex)->_rvDrawable = [desc respondsToSelector:@selector(isDrawable)] && [desc isDrawable];
     return tex;
 }
 
@@ -1097,6 +1103,7 @@ static void rv_handlers_run(struct rv_handlers h, id cb) {
     BOOL _aheadUsed, _aheadLeft;   /* it has such encoders; and work that ran at once */
     uint32_t _aheadSurface;        /* the display surface they draw to */
     BOOL _aheadGoesOn;             /* its picture is not shown: WindowServer draws on before it swaps */
+    PectinV3DTexture *_rvCapture;  /* the picture of a window or screen that it draws */
     void **_rvHeld;                /* IOSurfaces its recorded work uses, in use until it completes */
     int _rvHeldCount, _rvHeldCap;
     struct rv_cb_op *_rvOps;
@@ -1278,6 +1285,91 @@ static PectinDisplay gSecondDisplay = {.index = 1};   /* only drawn to directly,
 /* A display shows HDR: WindowServer composites for it in BT.2020 half-float, with values above white */
 static inline bool rv_hdr_desktop(void) { return gDisplay.mode.white || gSecondDisplay.mode.white; }
 
+/* CoreMedia's color space for a BT.709 film is not the one that QuartzCore knows as BT.709, so
+ * without ICC support a display takes no film on a layer of its own. QuartzCore's own setting skips that check. */
+static void rv_films_on_their_own_layer(bool on) {
+    const char *(*option)(unsigned) = (const char *(*)(unsigned))dlsym((void *)-2, "CAGetDebugOptionEnvVariableName");
+    void (*setOption)(unsigned, unsigned) = (void (*)(unsigned, unsigned))dlsym((void *)-2, "CASetDebugOption");
+    const unsigned any = 115;
+    const char *name = option && setOption ? option(any) : NULL;
+    if (!name || strcmp(name, "CA_DETACH_ANY_PRIMARIES")) {
+        static int logged;
+        if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED)) pectin_public_log("QuartzCore has no setting for films on their own layer");
+        return;
+    }
+    setOption(any, on);
+    pectin_public_log(on ? "Films may have a layer of their own" : "Films stay on the GPU");
+}
+
+/* films.h. Only while rv_tint_main() hears of films that the display refuses. */
+static struct {
+    rv_sd_lock_t lock;
+    bool follows, on;
+    PectinFilms films;
+} gFilms;
+
+static bool rv_film_tag(void *surface, NSString *key, const char *a, const char *b, bool missing) {
+    id value = (id)IOSurfaceCopyValue(surface, (void *)key);
+    const char *name = value && [value isKindOfClass:[NSString class]] ? [(NSString *)value UTF8String] : NULL;
+    const bool ok = value ? name && (!strcmp(name, a) || (b && !strcmp(name, b))) : missing;
+    if (value) CFRelease((void *)value);
+    return ok;
+}
+/* `colors` as in the driver's film::Colors. */
+static PectinFilm rv_film(void *surface) {
+    const uint32_t code = IOSurfaceGetPixelFormat(surface);
+    if (!pectin_film_code(code)) return (PectinFilm){0};
+    return (PectinFilm){code, (uint32_t)IOSurfaceGetWidth(surface), (uint32_t)IOSurfaceGetHeight(surface),
+        rv_film_tag(surface, @"IOSurfaceYCbCrMatrix", "ITU_R_709_2", "ITU_R_601_4", true) &&
+        rv_film_tag(surface, @"IOSurfaceColorPrimaries", "ITU_R_709_2", NULL, true) &&
+        !rv_film_tag(surface, @"IOSurfaceTransferFunction", "SMPTE_ST_2084_PQ", "ITU_R_2100_HLG", false)};
+}
+typedef void *PectinDispatchQueue;
+extern PectinDispatchQueue dispatch_get_global_queue(long identifier, unsigned long flags);
+extern void dispatch_async_f(PectinDispatchQueue queue, void *context, void (*work)(void *));
+/* QuartzCore waits for WindowServer's lock when the setting changes, and WindowServer can hold it while it draws.
+ * So never from a thread that draws, nor with gFilms.lock, which such a thread takes. */
+static void rv_films_set(void *unused) {
+    (void)unused;
+    static rv_sd_lock_t one;
+    static bool set;
+    os_unfair_lock_lock(&one);
+    os_unfair_lock_lock(&gFilms.lock);
+    const bool on = gFilms.on;
+    os_unfair_lock_unlock(&gFilms.lock);
+    if (on != set) rv_films_on_their_own_layer(set = on);
+    os_unfair_lock_unlock(&one);
+}
+static void rv_films_apply_locked(void) {
+    const bool on = gFilms.follows && gFilms.films.on;
+    if (on == gFilms.on) return;
+    gFilms.on = on;
+    dispatch_async_f(dispatch_get_global_queue(0, 0), NULL, rv_films_set);
+}
+static void rv_films_follow(bool follows) {
+    os_unfair_lock_lock(&gFilms.lock);
+    gFilms.follows = follows;
+    rv_films_apply_locked();
+    os_unfair_lock_unlock(&gFilms.lock);
+}
+/* WindowServer binds a texture to draw with it. */
+static void rv_film_bound(id object) {
+    PectinV3DTexture *t = gIsWindowServer ? rv_tex_root(pectin_as_texture(object)) : nil;
+    if (!t || !t->_rvFilm.code) return;
+    os_unfair_lock_lock(&gFilms.lock);
+    (void)pectin_film_drawn(&gFilms.films, t->_rvFilm, rv_hdr_desktop(), rv_uptime_ns());
+    rv_films_apply_locked();
+    os_unfair_lock_unlock(&gFilms.lock);
+}
+static void rv_film_refused(uint32_t sid) {
+    void *surface = IOSurfaceLookup(sid);
+    const PectinFilm film = surface ? rv_film(surface) : (PectinFilm){0};
+    if (surface) CFRelease(surface);
+    os_unfair_lock_lock(&gFilms.lock);
+    pectin_film_refused(&gFilms.films, film, rv_uptime_ns());
+    rv_films_apply_locked();
+    os_unfair_lock_unlock(&gFilms.lock);
+}
 
 /* Present diagnostics -> /private/tmp/pectin_present.log (WindowServer only, capped). */
 static int gPresentLogFd = -1;
@@ -1454,6 +1546,11 @@ static int pectin_surface_kind(PectinV3DTexture *t) {
     }
     if (v) CFRelease((void *)v);
     return t->_rvSurfKind;
+}
+
+/* The picture that WindowServer takes of a window or a screen for another process. */
+static BOOL rv_tex_is_capture(PectinV3DTexture *t) {
+    return gIsWindowServer && pectin_surface_kind(t) == 2 && t->_rvSurfName[0] == 'S';
 }
 
 static int pectin_present_rank_size(PectinV3DTexture *t);
@@ -3873,9 +3970,6 @@ static void pectin_rv_log_pso(PectinV3DRenderPipelineState *pso) {
  * not be re-entered while it is encoding). Running the handler inline in the middle of
  * QuartzCore's draw setup corrupted its vertex-buffer state for the rest of the frame
  * (offline harness: MVP region overwritten, every later draw garbage). */
-typedef void *PectinDispatchQueue;
-extern PectinDispatchQueue dispatch_get_global_queue(long identifier, unsigned long flags);
-extern void dispatch_async_f(PectinDispatchQueue queue, void *context, void (*work)(void *));
 /* Freestanding equivalents of the SDK dispatch group and semaphore ABI. */
 extern void *dispatch_semaphore_create(intptr_t);
 extern long dispatch_semaphore_signal(void *);
@@ -4475,6 +4569,8 @@ PECTIN_RESOLVE_FALLBACK
 - (NSUInteger)cpuCacheMode { return 0; }
 - (NSUInteger)usage { return 0x1F; }
 - (BOOL)isFramebufferOnly { return NO; }
+/* Core Image asks this and draws upside down into a CAMetalLayer that says no, as in Photo Booth. */
+- (BOOL)isDrawable { return rv_tex_root(self)->_rvDrawable; }
 - (BOOL)isAliasable { return NO; }
 - (void)makeAliasable { }
 - (BOOL)isShareable { return _iosurface != NULL; }
@@ -6238,6 +6334,7 @@ PECTIN_APP_FALLBACK("compute command encoder")
     }
 }
 - (void)setTexture:(PectinV3DTexture *)tex atIndex:(NSUInteger)idx {
+    rv_film_bound(tex);
     if (idx < 16) pectin_assign_retained((id *)&_boundTexs[idx], tex, "PectinV3DTexture");
 }
 - (void)setTextures:(const id *)t withRange:(NSRange)r {
@@ -8503,9 +8600,11 @@ RV_TILE_SETTERS
     }
 }
 - (void)setFragmentTexture:(id)texture atIndex:(NSUInteger)slot {
+    rv_film_bound(texture);
     pectin_set_textures(&_textures, PECTIN_BIND_FRAGMENT, slot, 1, &texture);
 }
 - (void)setFragmentTextures:(const id *)textures withRange:(NSRange)range {
+    for (NSUInteger i = 0; textures && i < range.length; ++i) rv_film_bound(textures[i]);
     pectin_set_textures(&_textures, PECTIN_BIND_FRAGMENT, range.location, range.length, textures);
 }
 - (void)setVertexTexture:(id)texture atIndex:(NSUInteger)slot {
@@ -10873,6 +10972,7 @@ static void rv_cb_release_held(PectinV3DCommandBuffer *cb) {
     rv_cb_hold(cb, start->target);
     PectinV3DTexture *t = start->target;
     if (t && t->_iosurface && pectin_surface_kind(t) == 1) cb->_aheadSurface = IOSurfaceGetID(t->_iosurface);
+    if (!cb->_rvCapture && rv_tex_is_capture(t)) cb->_rvCapture = [t retain];
     *(struct rv_pass_start *)mf_stream_begin(RV_AHEAD_BEGIN, _h, sizeof(*start)) = *start;
     mf_stream_end(YES);
     return self;
@@ -11091,6 +11191,7 @@ PECTIN_APP_FALLBACK("command buffer")
     free(_rvDrawables);
     for (int i = 0; i < _rvNops; ++i) if (_rvOps[i].obj) [_rvOps[i].obj release];
     free(_rvOps);
+    [_rvCapture release];
     rv_cb_undefer_count(self); /* recorded but never committed */
     rv_cb_release_held(self);
     if (_rvCompletedGroup) {
@@ -11201,6 +11302,7 @@ static int gPectinCommitLog = 0;
     e->_cb = self;
     e->_tileW = start->tileW;
     e->_tileH = start->tileH;
+    if (!_aheadUsed && !_rvCapture && rv_tex_is_capture(start->target)) _rvCapture = [start->target retain];
     {
         {
             PectinV3DTexture *tex = e->_colorTex = start->target;
@@ -11735,7 +11837,9 @@ static enum rv_again rv_tint_draw(void *device, unsigned which, uint32_t sid) {
     return result;
 }
 static void *rv_tint_main(void *device) {
-    const kern_return_t kr = pectin_follow_tints(gDev.waitConn, rv_tint_draw, device);
+    rv_films_follow(true);
+    const kern_return_t kr = pectin_follow_tints(gDev.waitConn, rv_tint_draw, device, rv_film_refused);
+    rv_films_follow(false);
     PECTIN_PRESENT_LOG("a still desktop keeps its colors from now on: 0x%x", (unsigned)kr);
     (void)kr;
     IOServiceClose(gDev.waitConn);
@@ -12048,9 +12152,20 @@ static int pectin_present_timing_fd(void) {
 }
 
 - (void)commit {
-    if (_aheadUsed && !_aheadLeft) { rv_ahead_commit(self); return; }
-    if (gIsWindowServer) mf_stream_drain();
-    [self rvCommit];
+    PectinV3DTexture *capture = _rvCapture;
+    if (capture) [self retain];
+    if (_aheadUsed && !_aheadLeft) {
+        rv_ahead_commit(self);
+    } else {
+        if (gIsWindowServer) mf_stream_drain();
+        [self rvCommit];
+    }
+    if (!capture) return;
+    /* The other process reads the picture as soon as WindowServer answers. Unlike Apple: there IOSurfaceLock waits
+     * for the GPU, which has no fence for the surface here. */
+    mf_stream_drain();   /* not until the handlers ran: they may wait for this thread */
+    rv_tex_sync_for_cpu(capture);
+    [self release];
 }
 - (void)rvCommit {
     /* The job that draws the display's picture is queued behind the passes it depends on. Wait for them
@@ -12974,32 +13089,34 @@ PECTIN_RESOLVE_FALLBACK
 - (NSUInteger)maxComputeTextures { return 16; }
 - (NSUInteger)maxComputeSamplers { return 16; }
 - (NSUInteger)maxComputeThreadgroupMemory { return MFCS_MAX_THREADGROUP_MEMORY; }
-/* whether 'address' is in a library, and there in a function whose name contains 'function' (NULL: any) */
-static BOOL rv_called_by(const void *address, const char *library, const char *function) {
-    PectinDlInfo info;
-    if (!dladdr(address, &info) || !info.dli_fname) return NO;
-    const char *name = info.dli_fname;
+/* whether an address is in a library, and there in a function whose name contains 'function' (NULL: any) */
+static int rv_is_in(const PectinDlInfo *info, const char *library, const char *function) {
+    if (!info->dli_fname) return 0;
+    const char *name = info->dli_fname;
     for (const char *c = name; *c; ++c) if (*c == '/') name = c + 1;
-    if (strcmp(name, library)) return NO;
-    if (!function) return YES;
+    if (strcmp(name, library)) return 0;
+    if (!function) return 1;
     const size_t n = strlen(function);
-    for (const char *c = info.dli_sname; c && *c; ++c) if (!strncmp(c, function, n)) return YES;
-    return NO;
+    for (const char *c = info->dli_sname; c && *c; ++c) if (!strncmp(c, function, n)) return 1;
+    return 0;
 }
-/* The callers of -supportsFamily: that get more than other programs. Metal asks tens of times for each VideoToolbox
- * session, so the answer for a return address is looked up once and kept. */
-enum { RV_CALLER_OPENGL = 1, RV_CALLER_FORMATS = 2, RV_CALLER_ANGLE = 4 };
-static unsigned rv_caller(const void *address) {
-    static uint64_t sKnown[64];   /* the address, shifted by 3, and the bits */
-    const uint64_t a = (uint64_t)(uintptr_t)address;
-    uint64_t *slot = &sKnown[(a >> 2) % 64];
-    const uint64_t known = __atomic_load_n(slot, __ATOMIC_RELAXED);
-    if (known >> 3 == (a << 3) >> 3) return known & 7;
-    const unsigned bits = (rv_called_by(address, "AppleMetalOpenGLRenderer", NULL) ? RV_CALLER_OPENGL : 0) |
-                          (rv_called_by(address, "Metal", "MTLPixelFormatGetInfo") ? RV_CALLER_FORMATS : 0) |
-                          (rv_called_by(address, "libANGLE-shared.dylib", NULL) ? RV_CALLER_ANGLE : 0);
-    __atomic_store_n(slot, a << 3 | bits, __ATOMIC_RELAXED);
-    return bits;
+static int rv_is_opengl(const PectinDlInfo *info) { return rv_is_in(info, "AppleMetalOpenGLRenderer", NULL); }
+static int rv_is_for_formats(const PectinDlInfo *info) {
+    return rv_is_in(info, "Metal", "MTLPixelFormatGetInfo") || rv_is_in(info, "libANGLE-shared.dylib", NULL);
+}
+static BOOL rv_known_caller(struct callers *callers, const void *address, int (*check)(const PectinDlInfo *)) {
+    const uintptr_t place = (uintptr_t)address;
+    os_unfair_lock_lock(&callers->lock);
+    int answer = callers_find(callers, place);
+    os_unfair_lock_unlock(&callers->lock);
+    if (answer >= 0) return answer != 0;
+    PectinDlInfo info;
+    memset(&info, 0, sizeof(info));
+    answer = dladdr(address, &info) && check(&info);
+    os_unfair_lock_lock(&callers->lock);
+    callers_add(callers, (uintptr_t)info.dli_saddr, place, answer);
+    os_unfair_lock_unlock(&callers->lock);
+    return answer != 0;
 }
 - (BOOL)supportsFamily:(NSInteger)family {
     /* Mac1/Mac2, Common2 and Common3 imply more than this device has (indirect
@@ -13014,10 +13131,10 @@ static unsigned rv_caller(const void *address) {
     }
     /* AppleMetalOpenGLRenderer takes the limits of one of Apple's GPUs from this.
      * Unlike Apple: only that caller gets the answer, as the device has not all of Apple7's features. */
-    if (family == 1007) return (rv_caller(__builtin_return_address(0)) & RV_CALLER_OPENGL) != 0;
+    static struct callers opengl, formats;
+    if (family == 1007) return rv_known_caller(&opengl, __builtin_return_address(0), rv_is_opengl);
     /* Metal's table of pixel formats has the 16-bit and compressed ones only for these families, and so has WebGL. */
-    if (family == 1001 || family == 1002)
-        return (rv_caller(__builtin_return_address(0)) & (RV_CALLER_FORMATS | RV_CALLER_ANGLE)) != 0;
+    if (family == 1001 || family == 1002) return rv_known_caller(&formats, __builtin_return_address(0), rv_is_for_formats);
     return family == 3001 ? YES : NO;
 }
 /* the MTLFeatureSet values (iOS, tvOS, macOS GPU families 1/2): all of them imply features this
@@ -13392,6 +13509,7 @@ static BOOL rv_x420_layout(uintptr_t root, uintptr_t base, size_t alloc, size_t 
     tex->_pixelFormat = desc ? [desc pixelFormat] : 80;
     NSUInteger bpp = pectin_bpp(tex->_pixelFormat);
     rv_ycc_describe(tex);
+    if (gIsWindowServer) tex->_rvFilm = rv_film(iosurface);
     tex->_width = sw; tex->_height = sh; tex->_pitch = sp ? sp : sw * bpp;
     tex->_bytesLen = (pCnt > 1) ? (tex->_pitch * sh) : (slen ? slen : tex->_pitch * sh);
     {

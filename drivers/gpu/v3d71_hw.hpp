@@ -84,6 +84,8 @@ struct CodecPin {
 };
 [[nodiscard]] bool codec_pin(uint32_t handle, uintptr_t owner, size_t need, CodecPin &out) noexcept;
 void codec_unpin(CodecPin &pin, bool abandon) noexcept;
+/* The surface with this id if the task may use it, retained, or null. */
+[[nodiscard]] IOSurface *codec_surface(uint32_t id, task_t task) noexcept;
 
 bool submit_tfu(const TfuJobReq &req, uintptr_t owner, uint64_t *elapsed_us) noexcept;
 bool submit_cl(const ClJobReq &req, uintptr_t owner, uint64_t *elapsed_us) noexcept;

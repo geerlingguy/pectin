@@ -87,6 +87,14 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
   CHECK(scheduledRuns == 100 && completedRuns == 100 && inOrder, "every command buffer handler runs once, in order (%d, %d)",
         scheduledRuns, completedRuns);
   CHECK(![dev supportsFamily:MTLGPUFamilyApple1], "Apple1 unavailable");
+  /* Core Animation asks this with every surface, by way of Metal's table of pixel formats. Metal gets another answer than this program. */
+  BOOL answers = NO;
+  const uint64_t asked = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  for (int i = 0; i < 100000; ++i) answers |= [dev supportsFamily:MTLGPUFamilyApple1];
+  const double each = (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - asked) / 100000;
+  CHECK(!answers && each < 200, "Apple1 stays unavailable, %.0f ns for each question", each);
+  id<MTLTexture> packed = [dev newTextureWithDescriptor:[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatB5G6R5Unorm width:8 height:8 mipmapped:NO]];
+  CHECK(packed && [dev newTextureWithDescriptor:[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatB5G6R5Unorm width:8 height:8 mipmapped:NO]], "16-bit textures, also the second time");
   const BOOL webkit = !strcmp(prog, "com.apple.WebKit.GPU");
   CHECK([dev supportsFamily:MTLGPUFamilyMac2] == webkit && ![dev supportsFamily:MTLGPUFamilyCommon3] &&
         [dev supportsFamily:MTLGPUFamilyCommon1], "Common1 only, and Mac2 for WebKit's WebGL");

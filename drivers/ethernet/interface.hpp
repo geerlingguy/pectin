@@ -1,12 +1,12 @@
 #pragma once
-#include "gem.hpp"
+#include "packets.hpp"
 #include <stddef.h>
 
 namespace pectin::eth::iface {
 
 // Darwin 'i' group from sys/sockio.h. Only decode complete supported requests.
 // Other commands belong to ether_ioctl.
-enum class Operation { Delegate, Flags, Mtu, Address, Acknowledge, Media, Select };
+enum class Operation { Delegate, Flags, Mtu, Address, Acknowledge, Media, Select, Limits };
 
 struct Request {
     Operation operation;
@@ -28,6 +28,7 @@ constexpr Request decode(unsigned long command) noexcept {
         case 0x80006934ul: return {Operation::Mtu};
         case 0x8000693cul: return {Operation::Address};
         case 0xc0006937ul: return {Operation::Select};
+        case 0xc0006944ul: return {Operation::Limits};
         case 0x80006931ul: case 0x80006932ul: return {Operation::Acknowledge}; // multicast filtered above the GEM
         }
     }
@@ -43,13 +44,20 @@ constexpr FlagChange changes(bool running, bool promiscuous, uint16_t flags) noe
     return {all != promiscuous, up != running, all, up};
 }
 
+constexpr int min_mtu = 68;
 constexpr size_t nameBytes = 16;
 constexpr size_t addressOffset = nameBytes + 2;  // sockaddr length and family
 inline unsigned mtu(const void *payload) noexcept {
     if (!payload) return 0;
     uint32_t value = 0;
     __builtin_memcpy(&value, static_cast<const uint8_t *>(payload) + nameBytes, sizeof value);
-    return value >= 68 && value <= 1500 ? value : 0;
+    return value >= min_mtu && value <= gem::max_mtu ? value : 0;
+}
+
+// struct ifdevmtu. System Settings offers jumbo frames by its maximum.
+inline void limits(void *payload, unsigned current) noexcept {
+    const int range[] = {int(current), min_mtu, gem::max_mtu};
+    __builtin_memcpy(static_cast<uint8_t *>(payload) + nameBytes, range, sizeof range);
 }
 
 constexpr int automatic = 0x20, disconnected = 0x22;

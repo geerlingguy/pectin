@@ -34,6 +34,8 @@ static void directory() {
         const auto *key = find_key_by_index(i,false,ft);
         assert(key && find_key_by_code(key->key,false,ft) == key);
     }
+    const auto *heat = find_key_by_code(fourcc('m','T','P','L'),false,ft);
+    assert(heat && heat->data_type == 0x73693332 /* si32, as on a Mac */ && heat->data_size == 4 && attributes(heat->kind,ft) == 0x85);
     const uint8_t rpm[] = {0,0xd0,0x10,0x45}, nan[] = {0,0,0xc0,0x7f}, neg[] = {0,0,0x80,0xbf};
     assert(target_rpm(rpm) == 2317 && !target_rpm(nan) && !target_rpm(neg));
 }

@@ -46,6 +46,15 @@ public:
         return result;
     }
 
+    // After a live() without an answer: a receiver in standby takes a while to wake up.
+    [[nodiscard]] SinkPhase again(auto&& write, auto&& pause) noexcept {
+        if (!clear_ || completed_)
+            return {0, completed_};
+        const auto result = transfer(tmds_link::high_config, 1, 0, write, pause);
+        completed_ = result.success;
+        return result;
+    }
+
     [[nodiscard]] SinkPhase retire(auto&& write, auto&& pause) noexcept {
         pending_ = false;
         const auto result = clear_ ? transfer(tmds_link::ordinary_config, 3, 6, write, pause)

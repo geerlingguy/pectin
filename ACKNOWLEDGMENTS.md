@@ -17,7 +17,7 @@ The twelve settings in [`imx219_tune`](drivers/camera/cam_rp1_regs.hpp) are adap
 
 ## USB-C port
 
-The [DWC2 driver](drivers/usb/device/dwc2.hpp) is Pectin’s own. [TinyUSB’s driver](https://github.com/hathach/tinyusb/blob/69c6e5875ab69c84bbee600b11e03e315d6eeaa5/src/portable/synopsys/dwc2/dcd_dwc2.c), the [Linux driver](https://github.com/raspberrypi/linux/tree/62b7f1a1659cec9ec87828a82ec956b1d1c2f5fc/drivers/usb/dwc2) and Raspberry Pi’s [BCM2835 peripherals manual](https://pip.raspberrypi.com/documents/RP-008249-DS-bcm2835-peripherals.pdf#page=200) were references for the registers and the order of the steps. No code was copied.
+The DWC2 drivers for the [device](drivers/usb/device/dwc2.hpp) and [host](drivers/usb/host/dwc2_host.hpp) mode are Pectin’s own. [TinyUSB’s driver](https://github.com/hathach/tinyusb/blob/69c6e5875ab69c84bbee600b11e03e315d6eeaa5/src/portable/synopsys/dwc2/dcd_dwc2.c), the [Linux driver](https://github.com/raspberrypi/linux/tree/62b7f1a1659cec9ec87828a82ec956b1d1c2f5fc/drivers/usb/dwc2) and Raspberry Pi’s [BCM2835 peripherals manual](https://pip.raspberrypi.com/documents/RP-008249-DS-bcm2835-peripherals.pdf#page=200) were references for the registers and the order of the steps. No code was copied.
 
 ## HEVC
 
@@ -27,6 +27,10 @@ The [DWC2 driver](drivers/usb/device/dwc2.hpp) is Pectin’s own. [TinyUSB’s d
 ## microSD queueing
 
 **Raspberry Pi’s Linux kernel** is the reference for two things. Its [card list](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/drivers/mmc/core/quirks.h) names the microSD cards that queue commands reliably and those with a broken cache, which [Pectin’s policy](drivers/storage/sdhci/card_queue.hpp) follows. Its [host driver](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/drivers/mmc/host/sdhci-brcmstb.c) shows how the BCM2712 connects its command queue. Pectin takes these facts and none of the code, which is under the GPL.
+
+## Wake on LAN
+
+The order of the steps that [prepare the network chip for sleep](drivers/ethernet/wake.hpp) and undo it comes from the [Cadence Ethernet driver](https://github.com/raspberrypi/linux/blob/db05c4420caaaac9346a91f9f7380fc96ed0a62d/drivers/net/ethernet/cadence/macb_main.c) in Linux, as do the register names. No code was copied.
 
 ## Board pictures
 

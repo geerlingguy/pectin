@@ -58,6 +58,7 @@ test-fileset:
 	python3 -B -m unittest discover -s tests -p test_bindings.py
 	python3 -B -m unittest discover -s tests -p test_tree.py
 	python3 -B -m unittest discover -s tests -p test_apple_usb.py
+	python3 -B -m unittest discover -s tests -p test_heat_sensor.py
 	python3 -B -m unittest discover -s tests -p test_host_kext.py
 
 .PHONY: test-graphics test-hevc
@@ -67,15 +68,22 @@ test-graphics:
 test-hevc:
 	mkdir -p build/tests/hevc
 	cmp drivers/video/hevcfe.h media/hevc/lib/hevcfe.h
+	cmp drivers/video/hevc_uapi.h media/hevc/src/hevc_uapi.h
 	xcrun clang -std=c11 -O2 -Wall -Wextra -Werror tests/hevc/layout.c drivers/video/hevc_layout.c -o build/tests/hevc/layout
 	build/tests/hevc/layout
 	xcrun clang -std=c11 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror tests/hevc/pace.c media/hevc/src/pace.c -o build/tests/hevc/pace
 	build/tests/hevc/pace
+	sh tests/hevc/overlap.sh
 	xcrun clang -std=c11 -O2 -Wall -Werror -Wl,-dead_strip tests/hevc/contexts.c -o build/tests/hevc/contexts
 	build/tests/hevc/contexts > build/tests/hevc/commands.bin
 	echo "54275254834fd5f567a91b9a421090b597b3dc8b226cddf354bf04d9a8e46d1d  build/tests/hevc/commands.bin" | shasum -c
-	xcrun clang -O2 -fobjc-arc tests/hevc/sand.m media/hevc/src/sand.c -o build/tests/hevc/sand -framework Foundation -framework CoreVideo -framework CoreFoundation -framework QuartzCore
+	xcrun clang -O2 -fobjc-arc tests/hevc/sand.m tests/hevc/sand.c -o build/tests/hevc/sand -framework Foundation -framework CoreVideo -framework CoreFoundation -framework QuartzCore
 	build/tests/hevc/sand 4000 check
+	# Only runs on a Pi: compares what the camera processor makes of a film with sand.c.
+	xcrun clang -target arm64-apple-macos15.0 -O2 -fobjc-arc -Wall -Wextra -Werror tests/hevc/converted.m tests/hevc/sand.c \
+		media/hevc/src/engine.c media/hevc/src/pace.c media/hevc/src/kept.c drivers/video/hevc_layout.c media/hevc/lib/params.c \
+		media/hevc/lib/slice.c media/hevc/lib/decoder.c media/hevc/lib/emit.c -o build/tests/hevc/converted \
+		-framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework IOSurface -framework IOKit
 
 test-drivers:
 	bash tests/drivers.sh

@@ -1,5 +1,6 @@
 #include "header_config.hpp"
 #include "platform.hpp"
+#include "rp1.hpp"
 #include "rp1_endpoint.hpp"
 #include "rp1_msi.hpp"
 
@@ -48,7 +49,15 @@ bool prepare(uint64_t base) {
     if (!(endpoint.read(cap) & pci::msixEnabled)) return false;
     window = base;
     count = entries;
+    if (auto *device = provider()) kpi_IORegistryEntry_setPropBool(device, "IOPCIMSIMode", true);
     return true;
+}
+
+bool enabled() {
+    auto *lock = configuration_lock();
+    if (!lock) return false;
+    platform::ScopedIoLock held(lock);
+    return count != 0;
 }
 
 bool route(unsigned line, unsigned vector, Trigger trigger, unsigned lines) {

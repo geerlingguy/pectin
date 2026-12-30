@@ -1674,6 +1674,15 @@ void codec_unpin(CodecPin &pin, bool abandon) noexcept {
     pin.handle = 0u;
 }
 
+IOSurface *codec_surface(uint32_t id, task_t task) noexcept {
+    if (!g.online || !id || !task) return nullptr;
+    kpi_IOLockLock(g.lock);
+    auto *root = get_surface_root_locked();
+    IOSurface *surface = root ? kpi_IOSurfaceRoot_lookupSurface(root, id, task) : nullptr;
+    kpi_IOLockUnlock(g.lock);
+    return surface;
+}
+
 bool cache_sync_bo(uint32_t handle, uintptr_t owner) noexcept {
     if (!g.online) return false;
     kpi_IOLockLock(g.lock);

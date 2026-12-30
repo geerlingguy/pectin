@@ -12,6 +12,7 @@ enum { JOBS = 64, SPARE = 8, EXTRA_FRAMES = 3, SLICE_US = 50000,
     AHEAD = 6,                  // samples the software decoder gets before they are due
     FALLS = 4, GOOD = 600,      // so many failures, each less than GOOD pictures after the last: stay in software
     QUEUE_LIMIT = 32 << 20 };   // bytes of samples waiting
+enum stage { QUEUED, DECODING, CONVERTING, THERE };      // DECODING: a converter waits for it
 struct job {
     void *token;
     enum mhe_status status;
@@ -19,8 +20,10 @@ struct job {
     uint64_t serial, since;         // since: when it was submitted
     uint32_t uses;                  // frames it writes or reads
     uint8_t frame, bitstream;
-    uint32_t full_range;
-    struct sand_picture picture;
+    enum stage stage;               // of a hardware job
+    enum mh_state state;            // once it is THERE
+    struct mhe_info info;
+    uint32_t left, top;             // where the visible part begins
     void *taken;
     struct kept *kept;              // the sample itself
     unsigned epoch;
@@ -32,7 +35,13 @@ struct mhe {
     pthread_cond_t change;
     pthread_t worker;
     bool closing, dead, feeding;    // feeding serializes the parser and mhe_decode/mhe_parameters
-    unsigned references;            // owner, worker, calls in progress
+    unsigned references;            // owner, worker, converters, calls in progress
+    pthread_mutex_t making;         // around client.make
+    unsigned converting;            // jobs that the converters have
+    bool mixed;                     // the software decoder is open: no converter works ahead
+    unsigned out;                   // jobs from a converter that were not emitted yet
+    struct mhe_info size;           // of their pictures
+    bool waiting;                   // the worker can do nothing before the oldest job
     struct mhe_client client;
     struct mhk kernel;
     struct mh_caps caps;
@@ -185,11 +194,11 @@ static enum mhe_status open_session(struct mhe *e, const struct hfe_sps *s) {
                         .frames = frames, .bitstreams = MH_MAX_BITSTREAMS};
     bool good = true;
     for (unsigned i = 0; good && i < frames; i++) {
-        good = mhk_create(&e->kernel, e->sizes.output, &e->frame[i]);
+        good = mhk_create(&e->kernel, e->sizes.output, false, &e->frame[i]);
         o.frame_bo[i] = e->frame[i].handle;
     }
     for (unsigned i = 0; good && i < MH_MAX_BITSTREAMS; i++) {
-        good = mhk_create(&e->kernel, e->sizes.bitstream, &e->bitstream[i]);
+        good = mhk_create(&e->kernel, e->sizes.bitstream, true, &e->bitstream[i]);
         o.bitstream_bo[i] = e->bitstream[i].handle;
     }
     e->open = good && mhk_open(&e->kernel, &o, &e->session);
@@ -316,25 +325,91 @@ static void software_one(struct mhe *e, struct job *j) {         // e->lock not 
     }
 }
 
-// ---- finished pictures: worker thread only, e->lock held on entry and exit ----
-// Waits for the oldest unfinished job and copies its picture out.
-static void finish_one(struct mhe *e) {
-    struct job *j = &e->job[(e->head + e->finished) % JOBS];
-    if (j->hardware && j->epoch == e->epoch) {
+// ---- converters ----
+// The camera processor puts the picture into one of the client's. False only if
+// it could not, then the hardware is no use for this stream.
+static bool convert(struct mhe *e, struct job *j) {     // e->lock not held
+    struct mhe_surface s;
+    pthread_mutex_lock(&e->making);
+    void *made = e->client.make(e->client.context, &j->info, &s);
+    pthread_mutex_unlock(&e->making);
+    if (!made) return true;
+    const struct mh_convert c = {.version = MH_VERSION, .session = e->session, .frame = j->frame, .surface = s.id,
+        .x = j->left, .y = j->top, .width = j->info.width, .height = j->info.height,
+        .offset = {s.offset[0], s.offset[1]}, .stride = {s.stride[0], s.stride[1]}};
+    if (mhk_convert(&e->kernel, &c) == MHK_OK) { j->taken = made; return true; }
+    e->client.drop(made);
+    return false;
+}
+// The oldest job, or the one behind it once that is decoded and nothing speaks
+// against working on both. e->lock held.
+static struct job *to_convert(struct mhe *e) {
+    for (unsigned i = 0; i < e->count && i < MH_MAX_CONVERSIONS; i++) {
+        struct job *j = &e->job[(e->head + e->finished + i) % JOBS];
+        if (!j->hardware || j->epoch != e->epoch) return 0;
+        if (j->stage == QUEUED) {
+            if (!i && e->waiting) return j;
+            // Pictures of another size need another pool: first hand out the old ones.
+            return (i && e->mixed) || (e->out && memcmp(&e->size, &j->info, sizeof j->info)) ? 0 : j;
+        }
+        if (j->stage == DECODING || (j->stage == THERE && j->state != MH_DONE)) return 0;
+    }
+    return 0;
+}
+// One of MH_MAX_CONVERSIONS threads: while the camera processor has the picture
+// of one, the kernel gets that of the other ready. The worker puts them in order.
+static void *convert_all(void *argument) {
+    struct mhe *e = argument;
+    pthread_setname_np("io.github.cosmo.pectin.hevc.convert");
+    pthread_mutex_lock(&e->lock);
+    for (;;) {
+        struct job *j = to_convert(e);
+        if (!j) {
+            if (e->closing && !e->count) break;
+            pthread_cond_wait(&e->change, &e->lock);
+            continue;
+        }
+        j->stage = DECODING;
+        e->converting++;
+        e->out++;
+        e->size = j->info;
         enum mh_state state = e->dead ? MH_DEAD : MH_PENDING;
         pthread_mutex_unlock(&e->lock);
         for (uint32_t waited = 0; state == MH_PENDING && waited < LATE_US; waited += SLICE_US)
             state = mhk_wait(&e->kernel, e->session, j->serial, SLICE_US, 0);
         pthread_mutex_lock(&e->lock);
+        if (state == MH_DONE && !e->mixed) j->overlap = false;
+        if (state == MH_DONE && !j->hidden && !j->overlap && !e->closing) {
+            j->stage = CONVERTING;
+            pthread_cond_broadcast(&e->change);
+            pthread_mutex_unlock(&e->lock);
+            struct mh_caps c;
+            if (!convert(e, j)) state = mhk_query(&e->kernel, &c) ? MH_ERROR : MH_DEAD;
+            pthread_mutex_lock(&e->lock);
+            if (!j->taken) j->status = MHE_DAMAGED;
+        }
+        j->state = state;
+        j->stage = THERE;
+        e->converting--;
+        pthread_cond_broadcast(&e->change);
+    }
+    release(e);
+    return 0;
+}
+
+// ---- finished pictures: worker thread only, e->lock held on entry and exit ----
+// Waits for the oldest unfinished job and takes its picture.
+static void finish_one(struct mhe *e) {
+    struct job *j = &e->job[(e->head + e->finished) % JOBS];
+    if (j->hardware && j->epoch == e->epoch) {
+        if (j->stage == QUEUED) {
+            e->waiting = true;
+            pthread_cond_broadcast(&e->change);
+        }
+        while (j->stage != THERE) pthread_cond_wait(&e->change, &e->lock);
+        e->waiting = false;
+        const enum mh_state state = j->state;
         if (state == MH_DONE) {
-            if (!e->software) j->overlap = false;
-            if (!j->hidden && !j->overlap && !e->closing) {
-                pthread_mutex_unlock(&e->lock);
-                if (mhk_sync(&e->kernel, &e->frame[j->frame]))
-                    j->taken = e->client.take(e->client.context, j->token, &j->picture, j->full_range);
-                pthread_mutex_lock(&e->lock);
-                if (!j->taken) j->status = MHE_DAMAGED;
-            }
             e->busy[j->bitstream] = false;
             for (unsigned i = 0; i < MH_MAX_FRAMES; i++) if (j->uses >> i & 1) e->uses[i]--;
             if (++e->good >= GOOD && !e->forever) e->falls = 0;
@@ -347,7 +422,9 @@ static void finish_one(struct mhe *e) {
                 pthread_mutex_lock(&e->lock);
             }
         } else {
-            // Jobs behind this one may need its picture. All of them count no more.
+            // Jobs behind this one may need its picture. All of them count no more,
+            // not even one that is converted already.
+            while (e->converting) pthread_cond_wait(&e->change, &e->lock);
             if (state == MH_TIMEOUT || state == MH_DEAD) e->dead = true;
             j->status = e->dead ? MHE_DEAD : MHE_DAMAGED;
             e->epoch++;
@@ -358,6 +435,8 @@ static void finish_one(struct mhe *e) {
     if (e->closing) { if (!j->taken) j->status = MHE_SKIPPED; }
     else if (for_software(e, j)) {
         pthread_mutex_unlock(&e->lock);
+        if (j->taken) e->client.drop(j->taken);
+        j->taken = 0;
         software_one(e, j);
         pthread_mutex_lock(&e->lock);
         if (e->closing && !j->taken) j->status = MHE_SKIPPED;
@@ -369,6 +448,7 @@ static void finish_one(struct mhe *e) {
         else { kept_lose(&e->kept); kept_release(j->kept); }
         j->kept = 0;
     }
+    e->mixed = e->software != 0;
     e->finished++;
     e->count--;
     pthread_cond_broadcast(&e->change);
@@ -383,6 +463,7 @@ static void emit_one(struct mhe *e) {
     pthread_mutex_lock(&e->lock);
     e->ready = now_us();            // the client may take its time
     e->pending--;
+    if (j.stage == THERE) e->out--;
     pthread_cond_broadcast(&e->change);
 }
 static void *work(void *argument) {
@@ -432,6 +513,7 @@ static void release(struct mhe *e) {            // e->lock held, gone afterwards
     kept_sets_release(e->sets);
     mhk_disconnect(&e->kernel);
     pthread_cond_destroy(&e->change);
+    pthread_mutex_destroy(&e->making);
     pthread_mutex_destroy(&e->lock);
     free(e);
 }
@@ -452,6 +534,7 @@ static enum mhe_status create(const uint8_t *data, size_t size, const struct mhe
     e->client = *client;
     e->references = 1;
     pthread_mutex_init(&e->lock, 0);
+    pthread_mutex_init(&e->making, 0);
     pthread_cond_init(&e->change, 0);
     hfe_init(&e->fe, &setup);
     enum mhe_status r = feed_hvcc(&e->fe, data, size, &e->length);
@@ -470,12 +553,16 @@ static enum mhe_status create(const uint8_t *data, size_t size, const struct mhe
         pthread_attr_init(&a);
         pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
         pthread_attr_set_qos_class_np(&a, QOS_CLASS_USER_INITIATED, 0);
-        e->references = 2;
         pthread_t unused;       // the worker names itself, under the lock
-        if (pthread_create(&unused, &a, work, e)) { e->references = 1; r = MHE_UNSUPPORTED; }
+        pthread_mutex_lock(&e->lock);
+        for (int i = software ? MH_MAX_CONVERSIONS : 0; !r && i <= MH_MAX_CONVERSIONS; i++) {
+            e->references++;
+            if (pthread_create(&unused, &a, i < MH_MAX_CONVERSIONS ? convert_all : work, e)) { e->references--; r = MHE_UNSUPPORTED; }
+        }
+        pthread_mutex_unlock(&e->lock);
         pthread_attr_destroy(&a);
     }
-    if (r) { pthread_mutex_lock(&e->lock); release(e); return r; }
+    if (r) { pthread_mutex_lock(&e->lock); e->closing = true; release(e); return r; }
     *out = e;
     return MHE_OK;
 }
@@ -537,10 +624,7 @@ static enum mhe_status submit(struct mhe *e, const struct hfe_picture *p, unsign
     describe(s, &i);
     struct job j = {.token = token, .hardware = true, .asynchronous = flags & MHE_ASYNCHRONOUS, .hidden = flags & MHE_HIDDEN || !p->shown,
         .status = p->shown ? MHE_OK : MHE_SKIPPED, .uses = 1u << p->slot, .frame = p->slot,
-        .bitstream = bitstream, .full_range = i.full_range, .kept = k, .overlap = e->overlap && k && k->kind == KEPT_CRA,
-        .picture = {.base = e->frame[p->slot].map, .bytes = e->sizes.output, .pitch = e->sizes.luma_pitch,
-            .chroma = e->sizes.chroma_offset, .depth = i.depth, .x = s->crop[0], .y = s->crop[2],
-            .width = i.width, .height = i.height}};
+        .bitstream = bitstream, .info = i, .left = s->crop[0], .top = s->crop[2], .kept = k, .overlap = e->overlap && k && k->kind == KEPT_CRA};
     for (unsigned r = 0; r < p->ref_count; r++) {
         m->ref_frame[r] = p->ref_slot[r];
         m->ref_poc[r] = p->ref_poc[r];

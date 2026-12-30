@@ -14,6 +14,7 @@ constexpr uint32_t fourcc(char a, char b, char c, char d) noexcept {
 inline constexpr uint32_t kTypeFlt  = fourcc('f', 'l', 't', ' ');
 inline constexpr uint32_t kTypeSp78 = fourcc('s', 'p', '7', '8');
 inline constexpr uint32_t kTypeUi32 = fourcc('u', 'i', '3', '2');
+inline constexpr uint32_t kTypeSi32 = fourcc('s', 'i', '3', '2');
 inline constexpr uint32_t kTypeUi8  = fourcc('u', 'i', '8', ' ');
 
 enum class KeyKind : uint8_t {
@@ -27,6 +28,7 @@ enum class KeyKind : uint8_t {
     FanActualRpm,
     FanTargetRpm,
     FanMode,
+    HeatLevel,
 };
 
 struct KeyDef {
@@ -52,6 +54,7 @@ inline constexpr KeyDef kAllKeys[] = {
     {fourcc('F', '0', 'A', 'c'), kTypeFlt,  4u,  KeyKind::FanActualRpm, false, true},
     {fourcc('F', '0', 'T', 'g'), kTypeFlt,  4u,  KeyKind::FanTargetRpm, false, true},
     {fourcc('F', '0', 'm', 'd'), kTypeUi8,  1u,  KeyKind::FanMode,      false, true},
+    {fourcc('m', 'T', 'P', 'L'), kTypeSi32, 4u,  KeyKind::HeatLevel,    false, false},
 };
 
 
@@ -93,6 +96,7 @@ inline const KeyDef *find_key_by_code(uint32_t code, bool has_nvme, const fan::T
 // Observed on Mac17,7. Only advertise writable attributes for real controls.
 inline uint8_t attributes(KeyKind kind, const fan::Telemetry &ft) noexcept {
     if (kind == KeyKind::FanActualRpm) return 0x84;
+    if (kind == KeyKind::HeatLevel) return 0x85;
     if (kind == KeyKind::FanMode && (ft.controllable || ft.manual)) return 0xd0;
     if (kind == KeyKind::FanTargetRpm) return ft.controllable ? 0xd4 : 0x84;
     return kSmcAttrReadable;

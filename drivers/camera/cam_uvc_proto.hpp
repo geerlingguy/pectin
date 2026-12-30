@@ -729,6 +729,24 @@ struct IspStats {
     uint32_t samples = 0u;
 };
 
+struct IspSums {
+    uint64_t r = 0ULL, g = 0ULL, b = 0ULL, y = 0ULL;
+    uint32_t samples = 0u;
+
+    void add(uint8_t red, uint8_t green, uint8_t blue, uint8_t luma) noexcept {
+        r += red;
+        g += green;
+        b += blue;
+        y += luma;
+        ++samples;
+    }
+    IspStats means() const noexcept {
+        if (samples == 0u) return {};
+        return {static_cast<uint32_t>(r / samples), static_cast<uint32_t>(g / samples),
+                static_cast<uint32_t>(b / samples), static_cast<uint32_t>(y / samples), samples};
+    }
+};
+
 struct AeAwbController {
     /* Current state */
     uint32_t exposure_lines = 880u; /* ~16.6 ms at IMX219 VTS=1763 */
@@ -821,6 +839,10 @@ inline constexpr uint32_t uvc_exposure_100us_to_lines(uint32_t exp_100us, uint16
     return imx219_clamp_exposure(lines, vts);
 }
 
+inline constexpr uint8_t white_balance(uint8_t raw, uint32_t gain_x256) noexcept {
+    return clamp_u8(static_cast<int32_t>((static_cast<uint32_t>(raw) * gain_x256 + 128u) >> 8));
+}
+
 /* Full-resolution RGGB10-packed -> YUY2 (1:1, e.g. 1280x720 -> 1280x720) with inline AWB +
  * brightness + subsampled AE/AWB stats accumulation. */
 inline bool debayer_rggb10_packed_to_yuy2_isp(const uint8_t *src, uint32_t src_stride,
@@ -833,8 +855,7 @@ inline bool debayer_rggb10_packed_to_yuy2_isp(const uint8_t *src, uint32_t src_s
         dst_stride < w * 2u) {
         return false;
     }
-    uint64_t sum_r = 0ULL, sum_g = 0ULL, sum_b = 0ULL, sum_y = 0ULL;
-    uint32_t samples = 0u;
+    IspSums sums;
 
     for (uint32_t y = 0; y < h; y += 2u) {
         const uint8_t *r0 = src + y * src_stride;
@@ -854,8 +875,8 @@ inline bool debayer_rggb10_packed_to_yuy2_isp(const uint8_t *src, uint32_t src_s
                 const uint8_t raw_g  = static_cast<uint8_t>((static_cast<uint32_t>(raw_gr) + raw_gb) >> 1);
 
                 /* Apply integer AWB gains */
-                const uint8_t r_wb = clamp_u8(static_cast<int32_t>((static_cast<uint32_t>(raw_r) * r_gain_x256 + 128u) >> 8));
-                const uint8_t b_wb = clamp_u8(static_cast<int32_t>((static_cast<uint32_t>(raw_b) * b_gain_x256 + 128u) >> 8));
+                const uint8_t r_wb = white_balance(raw_r, r_gain_x256);
+                const uint8_t b_wb = white_balance(raw_b, b_gain_x256);
 
                 uint8_t y00, u0, v0, y01, u1, v1, y10, u2, v2, y11, u3, v3;
                 rgb8_to_bt601(r_wb, raw_g,  b_wb, y00, u0, v0);
@@ -885,23 +906,53 @@ inline bool debayer_rggb10_packed_to_yuy2_isp(const uint8_t *src, uint32_t src_s
                 o1[px * 2u + 2u] = y11;
                 o1[px * 2u + 3u] = v_bot;
 
-                if (sample_row && ((px & 14u) == 0u)) {
-                    sum_r += raw_r;
-                    sum_g += raw_g;
-                    sum_b += raw_b;
-                    sum_y += y00;
-                    ++samples;
-                }
+                if (sample_row && ((px & 14u) == 0u)) sums.add(raw_r, raw_g, raw_b, y00);
             }
         }
     }
-    if (samples > 0u) {
-        out_stats.mean_r = static_cast<uint32_t>(sum_r / samples);
-        out_stats.mean_g = static_cast<uint32_t>(sum_g / samples);
-        out_stats.mean_b = static_cast<uint32_t>(sum_b / samples);
-        out_stats.mean_y = static_cast<uint32_t>(sum_y / samples);
-        out_stats.samples = samples;
+    out_stats = sums.means();
+    return true;
+}
+
+/* RGGB10-packed -> YUY2 at half the width and height, one pixel per 2x2 quad, with the same
+ * AWB, brightness and AE/AWB stats as at full resolution. */
+inline bool debayer_rggb10_packed_half_to_yuy2_isp(const uint8_t *src, uint32_t src_stride,
+                                                   uint32_t src_w, uint32_t src_h,
+                                                   uint8_t *dst_yuy2, uint32_t dst_stride,
+                                                   uint32_t r_gain_x256, uint32_t b_gain_x256,
+                                                   int32_t brightness, IspStats &out_stats) noexcept {
+    out_stats = {};
+    if (!src || !dst_yuy2 || (src_w & 3u) != 0u || (src_h & 1u) != 0u || src_w < 4u || src_h < 2u ||
+        dst_stride < src_w) {
+        return false;
     }
+    IspSums sums;
+
+    for (uint32_t y = 0; y < src_h; y += 2u) {
+        const uint8_t *r0 = src + y * src_stride;
+        const uint8_t *r1 = r0 + src_stride;
+        uint8_t *out = dst_yuy2 + (y >> 1) * dst_stride;
+
+        for (uint32_t x = 0; x < src_w; x += 4u) {
+            const uint32_t grp = (x >> 2) * 5u;
+            uint8_t luma[2], u[2], v[2];
+            for (uint32_t q = 0; q < 2u; ++q) {
+                const uint8_t raw_r = r0[grp + q * 2u];
+                const uint8_t raw_g = static_cast<uint8_t>((static_cast<uint32_t>(r0[grp + q * 2u + 1u]) +
+                                                            r1[grp + q * 2u]) >> 1);
+                const uint8_t raw_b = r1[grp + q * 2u + 1u];
+                rgb8_to_bt601(white_balance(raw_r, r_gain_x256), raw_g, white_balance(raw_b, b_gain_x256),
+                              luma[q], u[q], v[q]);
+                luma[q] = clamp_u8(static_cast<int32_t>(luma[q]) + brightness);
+                if (((y | (x + q * 2u)) & 14u) == 0u) sums.add(raw_r, raw_g, raw_b, luma[q]);
+            }
+            out[x + 0u] = luma[0];
+            out[x + 1u] = static_cast<uint8_t>((static_cast<uint32_t>(u[0]) + u[1]) >> 1);
+            out[x + 2u] = luma[1];
+            out[x + 3u] = static_cast<uint8_t>((static_cast<uint32_t>(v[0]) + v[1]) >> 1);
+        }
+    }
+    out_stats = sums.means();
     return true;
 }
 
@@ -929,6 +980,33 @@ inline void fill_yuy2_colorbars(uint8_t *dst_yuy2, uint32_t w, uint32_t h, uint3
             row[x * 2u + 3u] = kBars[idx][2];
         }
     }
+}
+
+/* A raw sensor frame, or null if none arrived in time. */
+struct RawFrame {
+    const uint8_t *bytes;
+    uint32_t stride, width, height;
+};
+
+struct PictureFormat {
+    uint32_t width, height;
+    bool half_res;
+    uint32_t r_gain_x256, b_gain_x256;
+    int32_t brightness;
+};
+
+/* Write the next picture to yuy2, which still holds the previous one. A missing sensor frame
+ * repeats that picture. The color bars only show until the sensor delivers its first frame. */
+inline bool next_picture(const RawFrame &raw, const PictureFormat &f, uint8_t *yuy2, bool had_live,
+                         uint32_t &bars_num, IspStats &stats) noexcept {
+    const uint32_t scale = f.half_res ? 2u : 1u;
+    if (raw.bytes && raw.width == f.width * scale && raw.height == f.height * scale) {
+        const auto convert = f.half_res ? debayer_rggb10_packed_half_to_yuy2_isp : debayer_rggb10_packed_to_yuy2_isp;
+        if (convert(raw.bytes, raw.stride, raw.width, raw.height, yuy2, f.width * 2u,
+                    f.r_gain_x256, f.b_gain_x256, f.brightness, stats)) return true;
+    }
+    if (!had_live) fill_yuy2_colorbars(yuy2, f.width, f.height, ++bars_num);
+    return false;
 }
 
 }  // namespace pectin::cam::uvc

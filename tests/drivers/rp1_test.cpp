@@ -138,10 +138,10 @@ int main() {
     h.at(0x8014) = 0x81000000;
     assert(!h.inspect().base);
     using namespace header;
-    for (unsigned op = 0; op <= RP1Watch + 1; ++op) {
+    for (unsigned op = 0; op <= RP1SPIPins + 1; ++op) {
         assert(accepts(Interface::i2c, op) == (op == RP1Inventory || op == RP1I2CTransfer));
         assert(accepts(Interface::spi, op) == (op == RP1Inventory || op == RP1SPITransfer));
-        assert(accepts(Interface::gpio, op) == (op <= RP1Edges || op == RP1Watch));
+        assert(accepts(Interface::gpio, op) == (op <= RP1Edges || op == RP1Watch || op == RP1Pulse || op == RP1Clock || op == RP1I2CPins || op == RP1SPIPins));
         assert(permits(op, true, 501) && permits(op, false, 0));
         assert(permits(op, false, 501) == (op == RP1Inventory));
     }

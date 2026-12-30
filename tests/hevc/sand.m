@@ -3,7 +3,7 @@
 #import <AVFoundation/AVFoundation.h>
 #include <unistd.h>
 #define CHECK(x, ...) do { if (!(x)) { printf("FAILED %s:%d %s: ", __FILE__, __LINE__, #x); printf("" __VA_ARGS__); puts(""); exit(1); } } while (0)
-#include "../../media/hevc/src/sand.h"
+#include "sand.h"
 #include <sys/mman.h>
 #include <mach/mach_time.h>
 static uint8_t *guarded(size_t n, void **whole, size_t *total) {    // ends right at a forbidden page

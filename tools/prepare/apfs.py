@@ -8,7 +8,7 @@ import plistlib
 import re
 import struct
 import subprocess
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import progress
 
@@ -69,15 +69,58 @@ def checksum(block):
     return struct.pack("<II", low, mod - (total + low) % mod)
 
 
-def assign_xart(image, volume_id):
-    """Only for the freshly created, detached iSC. Never edit a disk device."""
-    # Apple File System Reference, apfs_superblock_t and APFS_VOL_ROLE_XART.
-    # Check every checkpoint copy before changing any of them.
+@contextmanager
+def detached(image):
+    """Only for private images that are not attached. Never edit a disk device."""
     if not image.is_file() or image.is_symlink():
-        raise ValueError("Expected a regular iBoot image file")
+        raise ValueError("Expected a regular APFS image file")
     with image.open("r+b") as f, mmap.mmap(f.fileno(), 0) as raw:
         if raw[32:36] != b"NXSB" or struct.unpack_from("<I", raw, 36)[0] != 4096:
-            raise ValueError("Unexpected iBoot image geometry")
+            raise ValueError("Unexpected APFS image geometry")
+        yield raw
+
+
+def replace(raw, blocks):
+    for start, block in blocks.items():
+        block[:8] = checksum(block)
+        raw[start:start+4096] = block
+    raw.flush()
+
+
+def assign_container(image):
+    """Give a freshly cloned macOS image its own container UUID."""
+    # When macOS mounts a volume, its APFS driver looks up the container by UUID. With two drives that share one,
+    # it updates the wrong drive's volumes and startup stops. Apple's apfs.util -s needs an administrator.
+    # Apple File System Reference, nx_superblock_t and "Mounting an Apple File System Partition":
+    # block zero locates the checkpoint descriptor area, which holds the other copies.
+    # Check every copy before changing any of them.
+    identity = uuid4()
+    with detached(image) as raw:
+        count, = struct.unpack_from("<I", raw, 0x68)
+        base, = struct.unpack_from("<Q", raw, 0x70)
+        if count >> 31:
+            raise ValueError("The APFS checkpoint descriptor area is not contiguous")
+        source = raw[0x48:0x58]
+        updates = {}
+        for start in (0, *range(base * 4096, (base + count) * 4096, 4096)):
+            block = bytearray(raw[start:start+4096])
+            if block[32:36] != b"NXSB":
+                continue  # A checkpoint mapping block
+            if block[:8] != checksum(block) or block[0x48:0x58] != source:
+                raise ValueError("Unexpected APFS container superblock")
+            block[0x48:0x58] = identity.bytes
+            updates[start] = block
+        if len(updates) < 2:
+            raise ValueError("Missing APFS checkpoint superblock")
+        replace(raw, updates)
+    return identity
+
+
+def assign_xart(image, volume_id):
+    """Set the xART role in the freshly created iSC."""
+    # Apple File System Reference, apfs_superblock_t and APFS_VOL_ROLE_XART.
+    # Check every checkpoint copy before changing any of them.
+    with detached(image) as raw:
         updates = {}
         pos = raw.find(b"APSB")
         while pos >= 0:
@@ -92,13 +135,10 @@ def assign_xart(image, volume_id):
                     struct.unpack_from("<H", block, 0x3C4)[0] != 0):
                 raise ValueError("Unexpected xART volume superblock")
             struct.pack_into("<H", block, 0x3C4, 4 << 6)
-            block[:8] = checksum(block)
             updates[start] = block
         if not updates:
             raise ValueError("Missing xART superblock")
-        for start, block in updates.items():
-            raw[start:start+4096] = block
-        raw.flush()
+        replace(raw, updates)
 
 
 def iboot(image, size):
@@ -152,8 +192,8 @@ def check_group(item, size, expected=None):
         raise ValueError("The APFS container does not fill the macOS partition")
     ids = roles(item, {"System", "Data", "Preboot", "VM"})
     ref = item["ContainerReference"]
-    # Clones share container and System UUIDs. After mounting, listVolumeGroups
-    # can return another clone's devices under this container's reference.
+    # Every installation has the same System UUID, and drives prepared before
+    # assign_container also share a container UUID. Check each device by itself.
     by_id = {v["DeviceIdentifier"]: v for v in item["Volumes"]}
 
     def member(role):
@@ -204,10 +244,13 @@ def system(work, release, size):
         if size < source.stat().st_size:
             raise ValueError("Insufficient space for macOS")
         subprocess.run(["/bin/cp", "-c", source, image], check=True)
+        container_id = assign_container(image)
         os.truncate(image, size)
     with attached(image) as dev:
         with progress.activity("Creating the macOS volume group"):
             item = container(dev)
+            if UUID(item["APFSContainerUUID"]) != container_id:
+                raise ValueError("The macOS container did not get its own UUID")
             ref = item["ContainerReference"]
             system_id = roles(item, {"System"})["System"]
             disk("apfs", "resizeContainer", dev, "0")

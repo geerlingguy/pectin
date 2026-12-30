@@ -324,7 +324,6 @@ extern char kpi_sysctl__kern_children[];
 extern pectin::SysctlOid kpi_pl031_sysctl_monotonicclock;
 extern pectin::SysctlOid kpi_pl031_sysctl_monotonicclock_usecs;
 uint64_t kpi_mach_absolute_time(void);
-uint64_t kpi_mach_continuous_time(void);
 uintptr_t kpi_ml_io_map(uint64_t phys_addr, uint64_t size);
 void *kpi_IOMallocData(size_t size);
 void kpi_IOFreeData(void *address, size_t size);
@@ -439,6 +438,7 @@ bool kpi_IORegistryEntry_init(pectin::IORegistryEntry *self, pectin::OSDictionar
 extern const pectin::OSMetaClass kpi_gMetaClass_IORegistryEntry;
 extern const pectin::IORegistryPlane *kpi_gIODTPlane;
 bool kpi_IORegistryEntry_setPropStr(void *self, const char *key, const char *val);
+void kpi_IORegistryEntry_removeProperty(void *self, const char *key);
 bool kpi_IORegistryEntry_setPropU64(void *self, const char *key, uint64_t val, unsigned int bits);
 bool kpi_IORegistryEntry_setPropBool(void *self, const char *key, bool val);
 bool kpi_IORegistryEntry_setPropObj(void *self, const char *key, pectin::OSObject *val);
@@ -496,6 +496,12 @@ uint32_t kpi_IOSurface_getHeight(const pectin::IOSurface *surf);
 uint32_t kpi_IOSurface_getBytesPerRow(const pectin::IOSurface *surf);
 uint32_t kpi_IOSurface_getBytesPerElement(const pectin::IOSurface *surf);
 uint32_t kpi_IOSurface_getPixelFormat(const pectin::IOSurface *surf);
+uint32_t kpi_IOSurface_getPlaneCount(const pectin::IOSurface *surf);
+uint64_t kpi_IOSurface_getPlaneOffset(const pectin::IOSurface *surf, uint32_t plane);
+uint32_t kpi_IOSurface_getPlaneBytesPerRow(const pectin::IOSurface *surf, uint32_t plane);
+void kpi_IOSurface_increment_use_count(pectin::IOSurface *surf);
+void kpi_IOSurface_decrement_use_count(pectin::IOSurface *surf);
+void kpi_IOSurface_getBulkAttachments(const pectin::IOSurface *surf, void *block, uint64_t *size);
 
 // RP1 USB adapter, adapted from Cam396/ProjectMalum (MIT), copyright (c) 2026 cam396.
 // See docs/apple-usb.md and third_party/licenses/cam396.txt.
@@ -556,6 +562,7 @@ void *kpi_ifnet_softc(pectin::ifnet_t interface);
 uint16_t kpi_ifnet_flags(pectin::ifnet_t interface);
 pectin::errno_t kpi_ifnet_set_flags(pectin::ifnet_t interface, uint16_t new_flags, uint16_t mask);
 pectin::errno_t kpi_ifnet_set_eflags(pectin::ifnet_t interface, uint32_t new_flags, uint32_t mask);
+pectin::errno_t kpi_ifnet_set_wake_flags(pectin::ifnet_t interface, uint32_t properties, uint32_t mask);
 pectin::errno_t kpi_ifnet_set_offload(pectin::ifnet_t interface, pectin::ifnet_offload_t offload);
 pectin::errno_t kpi_ifnet_set_mtu(pectin::ifnet_t interface, uint32_t mtu);
 pectin::errno_t kpi_ifnet_set_addrlen(pectin::ifnet_t interface, uint8_t addrlen);
@@ -586,6 +593,8 @@ void kpi_mbuf_setlen(pectin::mbuf_t mbuf, size_t len);
 pectin::errno_t kpi_mbuf_setdata(pectin::mbuf_t mbuf, void *data, size_t len);
 pectin::addr64_t kpi_mbuf_data_to_physical(void *ptr);
 pectin::mbuf_t kpi_mbuf_next(const pectin::mbuf_t mbuf);
+pectin::errno_t kpi_mbuf_setnext(pectin::mbuf_t mbuf, pectin::mbuf_t next);
+pectin::errno_t kpi_mbuf_setflags_mask(pectin::mbuf_t mbuf, uint32_t flags, uint32_t mask);
 pectin::errno_t kpi_mbuf_setnextpkt(pectin::mbuf_t mbuf, pectin::mbuf_t next);
 size_t kpi_mbuf_pkthdr_len(const pectin::mbuf_t mbuf);
 void kpi_mbuf_pkthdr_setlen(pectin::mbuf_t mbuf, size_t len);

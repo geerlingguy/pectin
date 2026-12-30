@@ -1,5 +1,7 @@
 // Views inherit the texture swizzle unless they supply their own. Reject invalid swizzles.
+// Textures made for a CAMetalLayer, and their views, say so.
 #import <Foundation/Foundation.h>
+#import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -7,6 +9,10 @@
 static int fails = 0;
 #define CHECK(c, ...) do { if (c) printf("ok   " __VA_ARGS__); else { printf("FAIL " __VA_ARGS__); ++fails; } printf("\n"); } while (0)
 static uint32_t pk(MTLTextureSwizzleChannels c) { return c.red | c.green << 8 | c.blue << 16 | (uint32_t)c.alpha << 24; }
+@interface NSObject (Drawable)
+- (BOOL)isDrawable;
+- (void)setIsDrawable:(BOOL)drawable;
+@end
 int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
   if (argc < 2 || !dlopen(argv[1], RTLD_NOW)) { printf("dlopen failed: %s\n", dlerror()); return 2; }
   id<MTLDevice> dev = (__bridge id)CFBridgingRetain(class_createInstance(objc_getClass(PECTIN_DEVICE_CLASS), 0));
@@ -40,6 +46,20 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
   td.swizzle = MTLTextureSwizzleChannelsMake(2, 7, 4, 5);
   id<MTLTexture> badt = [dev newTextureWithDescriptor:td];
   CHECK(!badt, "a descriptor with a channel value above 5 is refused");
+  td.swizzle = MTLTextureSwizzleChannelsMake(2, 3, 4, 5);
+  td.pixelFormat = MTLPixelFormatBGRA8Unorm;
+  IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+      (id)kIOSurfaceWidth: @16, (id)kIOSurfaceHeight: @8, (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA')});
+  for (int marked = 0; marked < 2; ++marked) {
+    [(NSObject *)td setIsDrawable:marked];
+    const char *kind = marked ? "layer" : "plain";
+    id<MTLTexture> layer = [dev newTextureWithDescriptor:td iosurface:surface plane:0], own = [dev newTextureWithDescriptor:td];
+    id<MTLTexture> view = [layer newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
+    CHECK(layer && [(NSObject *)layer isDrawable] == marked, "%s descriptor: IOSurface texture", kind);
+    CHECK(view && view != layer && [(NSObject *)view isDrawable] == marked, "%s descriptor: view of it", kind);
+    CHECK(own && [(NSObject *)own isDrawable] == marked, "%s descriptor: texture with its own memory", kind);
+  }
+  CFRelease(surface);
   printf("%s\n", fails ? "FAILED" : "PASSED");
   return fails ? 1 : 0;
 }}

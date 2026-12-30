@@ -23,6 +23,7 @@
 #include "platform.hpp"
 #include "apple_block_raw.hpp"
 #include "nvme_bcm2712.hpp"
+#include "nvram_controller.hpp"
 #include "sdhci_bcm2712.hpp"
 
 /* Kernelcache addresses resolved from the reference kernelcache by kernel/interfaces/build.py
@@ -35,15 +36,7 @@ namespace pectin::nvstore {
 
 namespace {
 
-using storage::RawDiskRef;
-
-// Bind the operations once, only after matching the physical provider of root.
-struct StartupDisk : RawDiskRef {
-    const char *name;
-    bool (*read)(const RawDiskRef &, uint64_t, uint32_t, void *) noexcept;
-    bool (*write)(const RawDiskRef &, uint64_t, uint32_t, const void *) noexcept;
-    bool (*sync)(const RawDiskRef &) noexcept;
-};
+using storage::StartupDisk;
 
 inline constexpr uint32_t kPageSize = 4096u;
 inline constexpr uint32_t kMetaPages = 2u;
@@ -66,6 +59,9 @@ inline constexpr uint8_t kNvTypeGuid[16] = {0x7au, 0xbbu, 0x9au, 0xf8u, 0xaeu, 0
 /* Apple APFS partition type, in GPT byte order. */
 inline constexpr uint8_t kApfsTypeGuid[16] = {0xefu, 0x57u, 0x34u, 0x7cu, 0x00u, 0x00u, 0xaau, 0x11u,
                                               0xaau, 0x11u, 0x00u, 0x30u, 0x65u, 0x43u, 0xecu, 0xacu};
+/* EFI system partition type of the BOOT volume, in GPT byte order. */
+inline constexpr uint8_t kEfiTypeGuid[16] = {0x28u, 0x73u, 0x2au, 0xc1u, 0x1fu, 0xf8u, 0xd2u, 0x11u,
+                                             0xbau, 0x4bu, 0x00u, 0xa0u, 0xc9u, 0x3eu, 0xc9u, 0x3bu};
 inline constexpr auto &kMagic = pectin::keystore::kStoreMagic;
 
 struct MetaEntry {
@@ -610,15 +606,27 @@ const char *resolve_root_disk(StartupDisk &ref, uint8_t (&uuid)[16]) noexcept {
     return nullptr;
 }
 
-const char *find_store_partition(const StartupDisk &ref, const uint8_t (&root_uuid)[16],
-                                 uint64_t &nv_first, uint64_t &nv_last) noexcept {
+/* The primary GPT of the startup disk. The entries stay allocated until release(). */
+struct Gpt {
+    uint8_t *entries;
+    size_t allocated;
+    uint32_t count, entry_size;
+    uint64_t usable_first, usable_last;
+
+    const uint8_t *entry(uint32_t i) const noexcept { return entries + static_cast<size_t>(i) * entry_size; }
+    void release() noexcept {
+        if (entries) kpi_IOFreeData(entries, allocated);
+        entries = nullptr;
+    }
+};
+
+const char *read_gpt(const StartupDisk &ref, Gpt &gpt) noexcept {
+    gpt = {};
     const uint32_t bs = ref.block_size;
     if ((bs != 512u && bs != kPageSize) || ref.total_blocks < 3u) return "unsupported startup disk geometry";
     auto *hdr = static_cast<uint8_t *>(kpi_IOMallocData(bs));
     if (!hdr) return "out of memory reading startup GPT";
     const char *failure = "startup disk GPT is unreadable or invalid";
-    uint8_t *ents = nullptr;
-    size_t ents_alloc = 0u;
     do {
         if (!ref.read(ref, 1u, 1u, hdr) || !bytes_equal(hdr, "EFI PART", 8u)) break;
         const uint32_t hsize = rd32(hdr + 12);
@@ -626,80 +634,66 @@ const char *find_store_partition(const StartupDisk &ref, const uint8_t (&root_uu
         const uint32_t hcrc = rd32(hdr + 16);
         mem_zero(hdr + 16u, 4u);
         if (crc32(hdr, hsize) != hcrc || rd64(hdr + 24u) != 1u) break;
-        const uint64_t usable_first = rd64(hdr + 40u);
-        const uint64_t usable_last = rd64(hdr + 48u);
+        gpt.usable_first = rd64(hdr + 40u);
+        gpt.usable_last = rd64(hdr + 48u);
         const uint64_t ent_lba = rd64(hdr + 72u);
-        const uint32_t nents = rd32(hdr + 80u);
-        const uint32_t esize = rd32(hdr + 84u);
-        if (nents == 0u || nents > 1024u || esize < 128u || esize > 1024u || (esize % 8u) != 0u) break;
-        const size_t ents_bytes = static_cast<size_t>(nents) * esize;
+        gpt.count = rd32(hdr + 80u);
+        gpt.entry_size = rd32(hdr + 84u);
+        if (gpt.count == 0u || gpt.count > 1024u || gpt.entry_size < 128u || gpt.entry_size > 1024u ||
+            (gpt.entry_size % 8u) != 0u) break;
+        const size_t ents_bytes = static_cast<size_t>(gpt.count) * gpt.entry_size;
         const uint32_t eblks = static_cast<uint32_t>((ents_bytes + bs - 1u) / bs);
-        if (usable_last < usable_first || usable_last >= ref.total_blocks - 1u ||
-            ent_lba < 2u || ent_lba >= usable_first || eblks > usable_first - ent_lba) break;
-        ents_alloc = static_cast<size_t>(eblks) * bs;
-        ents = static_cast<uint8_t *>(kpi_IOMallocData(ents_alloc));
-        if (!ents || !ref.read(ref, ent_lba, eblks, ents) ||
-            crc32(ents, ents_bytes) != rd32(hdr + 88u)) break;
-
-        const uint8_t *root = nullptr;
-        const uint8_t *nv = nullptr;
+        if (gpt.usable_last < gpt.usable_first || gpt.usable_last >= ref.total_blocks - 1u ||
+            ent_lba < 2u || ent_lba >= gpt.usable_first || eblks > gpt.usable_first - ent_lba) break;
+        gpt.allocated = static_cast<size_t>(eblks) * bs;
+        gpt.entries = static_cast<uint8_t *>(kpi_IOMallocData(gpt.allocated));
+        if (!gpt.entries || !ref.read(ref, ent_lba, eblks, gpt.entries) ||
+            crc32(gpt.entries, ents_bytes) != rd32(hdr + 88u)) break;
         failure = nullptr;
-        for (uint32_t i = 0; i < nents; ++i) {
-            const uint8_t *e = ents + static_cast<size_t>(i) * esize;
-            if (all_zero(e, 16u)) continue;
-            const uint64_t first = rd64(e + 32u);
-            const uint64_t last = rd64(e + 40u);
-            if (first < usable_first || last < first || last > usable_last) {
-                failure = "startup GPT contains an invalid partition extent";
-                break;
-            }
-            if (bytes_equal(e + 16u, root_uuid, sizeof(root_uuid))) {
-                if (root || !bytes_equal(e, kApfsTypeGuid, 16u)) {
-                    failure = "startup media UUID does not identify a unique APFS GPT entry";
-                    break;
-                }
-                root = e;
-            }
-            if (bytes_equal(e, kNvTypeGuid, 16u)) {
-                if (nv || all_zero(e + 16u, 16u)) {
-                    failure = "startup GPT does not contain a unique valid keystore partition";
-                    break;
-                }
-                nv = e;
-                nv_first = first;
-                nv_last = last;
-            }
-        }
-        if (failure) break;
-        if (!root || !nv) {
-            failure = !root ? "startup media UUID is missing from its GPT" : "startup disk has no keystore partition";
-            break;
-        }
-        const uint32_t bpp = kPageSize / bs;
-        if (nv_first % bpp != 0u || (nv_last - nv_first + 1u) / bpp < kMinPartPages) {
-            failure = "keystore partition is misaligned or too small";
-            break;
-        }
-        for (uint32_t i = 0; i < nents; ++i) {
-            const uint8_t *e = ents + static_cast<size_t>(i) * esize;
-            if (e == nv || all_zero(e, 16u)) continue;
-            if (bytes_equal(e + 16u, nv + 16u, 16u) || (rd64(e + 32u) <= nv_last && rd64(e + 40u) >= nv_first)) {
-                failure = "keystore GPT entry overlaps another partition or shares its UUID";
-                break;
-            }
-        }
     } while (false);
-    if (ents) kpi_IOFreeData(ents, ents_alloc);
+    if (failure) gpt.release();
     kpi_IOFreeData(hdr, bs);
     return failure;
 }
 
-void probe_thread(void *) noexcept {
-    StartupDisk ref{};
-    uint8_t root_uuid[16];
-    uint64_t nv_first = 0u, nv_last = 0u;
-    const char *why = resolve_root_disk(ref, root_uuid);
-    if (!why) why = find_store_partition(ref, root_uuid, nv_first, nv_last);
+const char *find_store_partition(const StartupDisk &ref, const Gpt &gpt, const uint8_t (&root_uuid)[16],
+                                 uint64_t &nv_first, uint64_t &nv_last) noexcept {
+    const uint8_t *root = nullptr;
+    const uint8_t *nv = nullptr;
+    for (uint32_t i = 0; i < gpt.count; ++i) {
+        const uint8_t *e = gpt.entry(i);
+        if (all_zero(e, 16u)) continue;
+        const uint64_t first = rd64(e + 32u);
+        const uint64_t last = rd64(e + 40u);
+        if (first < gpt.usable_first || last < first || last > gpt.usable_last)
+            return "startup GPT contains an invalid partition extent";
+        if (bytes_equal(e + 16u, root_uuid, sizeof(root_uuid))) {
+            if (root || !bytes_equal(e, kApfsTypeGuid, 16u))
+                return "startup media UUID does not identify a unique APFS GPT entry";
+            root = e;
+        }
+        if (bytes_equal(e, kNvTypeGuid, 16u)) {
+            if (nv || all_zero(e + 16u, 16u)) return "startup GPT does not contain a unique valid keystore partition";
+            nv = e;
+            nv_first = first;
+            nv_last = last;
+        }
+    }
+    if (!root) return "startup media UUID is missing from its GPT";
+    if (!nv) return "startup disk has no keystore partition";
+    const uint32_t bpp = kPageSize / ref.block_size;
+    if (nv_first % bpp != 0u || (nv_last - nv_first + 1u) / bpp < kMinPartPages)
+        return "keystore partition is misaligned or too small";
+    for (uint32_t i = 0; i < gpt.count; ++i) {
+        const uint8_t *e = gpt.entry(i);
+        if (e == nv || all_zero(e, 16u)) continue;
+        if (bytes_equal(e + 16u, nv + 16u, 16u) || (rd64(e + 32u) <= nv_last && rd64(e + 40u) >= nv_first))
+            return "keystore GPT entry overlaps another partition or shares its UUID";
+    }
+    return nullptr;
+}
+
+void open_store(const StartupDisk &ref, const char *why, uint64_t nv_first, uint64_t nv_last) noexcept {
     IOLock *lk = store_lock();
     if (!lk) return;
     platform::ScopedIoLock guard(lk);
@@ -716,6 +710,32 @@ void probe_thread(void *) noexcept {
     klog("[pectin:nv] startup keystore @ LBA %llu..%llu on %s %04x:%04x\n", nv_first, nv_last,
          ref.name, ref.vid, ref.pid);
     decide_locked(persistent ? Mode::Persistent : Mode::Volatile, why);
+}
+
+/* NVRAM belongs to the drive, not to the board, so it opens even when the keystore does not. */
+void open_nvram(const StartupDisk &ref, const Gpt &gpt) noexcept {
+    for (uint32_t i = 0; i < gpt.count; ++i) {
+        const uint8_t *e = gpt.entry(i);
+        const uint64_t first = rd64(e + 32u), last = rd64(e + 40u);
+        if (!bytes_equal(e, kEfiTypeGuid, 16u) || first < gpt.usable_first || last < first || last > gpt.usable_last)
+            continue;
+        if (nvram::open_file(ref, first, last - first + 1u)) return;
+    }
+    nvram::no_file();
+}
+
+void probe_thread(void *) noexcept {
+    StartupDisk ref{};
+    uint8_t root_uuid[16];
+    uint64_t nv_first = 0u, nv_last = 0u;
+    Gpt gpt{};
+    const char *why = resolve_root_disk(ref, root_uuid);
+    if (!why) why = read_gpt(ref, gpt);
+    const char *no_store = why ? why : find_store_partition(ref, gpt, root_uuid, nv_first, nv_last);
+    open_store(ref, no_store, nv_first, nv_last);
+    if (why) nvram::no_file();
+    else open_nvram(ref, gpt);
+    gpt.release();
 }
 
 void start_probe_once() noexcept {
@@ -985,10 +1005,6 @@ void verify_root(uint64_t root_media_id, const char *root_name) noexcept {
              "different IOMedia\n",
              g_st.root_label, root_name);
     }
-}
-
-bool is_persistent() noexcept {
-    return __atomic_load_n(&g_st.mode, __ATOMIC_ACQUIRE) == static_cast<uint32_t>(Mode::Persistent);
 }
 
 bool read_note(void *out, uint32_t size) noexcept {

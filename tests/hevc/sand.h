@@ -1,5 +1,5 @@
-// Decoder picture (SAND columns) to two linear planes. No state, no
-// allocation, nothing about VideoToolbox: a GPU version can replace it.
+// Decoder picture (SAND columns) to two linear planes, on the CPU. What the
+// camera processor makes of a picture has to be the same, byte for byte.
 #ifndef SAND_H
 #define SAND_H
 #include <stdbool.h>

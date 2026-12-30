@@ -4,7 +4,6 @@
 #define MH_ENGINE_H
 #include "kept.h"
 #include "kern.h"
-#include "sand.h"
 enum mhe_status {
     MHE_OK,
     MHE_SKIPPED,        // no picture to show, no time for it, or the stream was closed
@@ -16,17 +15,22 @@ enum mhe_status {
     MHE_TAKEN_OVER      // only inside: the software decoder has this one
 };
 struct mhe_info { uint32_t width, height, depth, full_range; };   // visible size
+struct mhe_surface { uint32_t id, offset[2], stride[2]; };      // an IOSurface with two planes, bytes in its memory
 struct mhe_client {
     void *context;
-    // Both run on the worker thread, in decode order, without any lock held.
-    // take copies the picture out, the frame is reused once it returns.
-    void *(*take)(void *context, void *token, const struct sand_picture *picture, uint32_t full_range);
+    // Without any lock held. emit and software_ run on the worker thread, in
+    // decode order. make returns an empty picture and where the hardware shall
+    // put it: 8 bit as 420v, 10 bit as x420. drop takes one back that is not
+    // shown. Both come from other threads too, perhaps during emit, but never
+    // during software_ and never two of make at once.
+    void *(*make)(void *context, const struct mhe_info *info, struct mhe_surface *surface);
+    void (*drop)(void *made);
     void (*emit)(void *context, void *token, enum mhe_status status, void *taken, bool asynchronous);
     // The other decoder, for when the hardware cannot go on. Worker thread,
     // samples in decode order, starting at a key picture.
     void *(*software_open)(void *context, const struct kept *first);
     void (*software_give)(void *software, struct kept *k, bool hidden, bool reset);
-    void *(*software_take)(void *context, void *software, struct kept *k, enum mhe_status *status);     // waits, like take
+    void *(*software_take)(void *context, void *software, struct kept *k, enum mhe_status *status);     // waits
     void (*software_close)(void *software);
     void (*note)(const char *what, int value);      // may be called with a lock held
 };

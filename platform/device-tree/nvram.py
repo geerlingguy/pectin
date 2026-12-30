@@ -1,4 +1,6 @@
-"""Empty Apple CHRP NVRAM bank for /chosen/nvram-proxy-data.
+"""Empty NVRAM in Apple's CHRP layout, for /chosen/nvram-proxy-data and BOOT/nvram.bin.
+
+Run it with a path to create the file on an existing drive. It never replaces one.
 
 Layout follows xnu iokit/Kernel/IONVRAMCHRPHandler.cpp:
 
@@ -9,7 +11,9 @@ Layout follows xnu iokit/Kernel/IONVRAMCHRPHandler.cpp:
 """
 from __future__ import annotations
 
+from pathlib import Path
 import struct
+import sys
 from dataclasses import dataclass
 
 
@@ -17,7 +21,7 @@ from dataclasses import dataclass
 class NVRAMBootSpec:
     format: str = "chrp-v2"
     bank_size: int = 0x4000
-    bank_count: int = 1
+    bank_count: int = 2  # as on a Mac, so that a power loss while writing leaves the other one
     common_end: int = 0x2000
 
 
@@ -55,3 +59,15 @@ def empty_bank(spec: NVRAMBootSpec, generation: int = 1) -> bytes:
     buf[cend:cend + 16] = _chrp_header(0x70, size - cend, pre + "system")
     struct.pack_into("<I", buf, 16, _adler32(bytes(buf[20:])))
     return bytes(buf)
+
+
+def empty_banks(spec: NVRAMBootSpec = NVRAMBootSpec()) -> bytes:
+    """All banks as they are before macOS writes: one empty, the rest blank."""
+    return empty_bank(spec).ljust(spec.bank_size * spec.bank_count, b"\0")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: nvram.py /Volumes/BOOT/nvram.bin")
+    with Path(sys.argv[1]).open("xb") as file:
+        file.write(empty_banks())

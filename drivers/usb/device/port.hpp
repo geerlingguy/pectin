@@ -9,14 +9,20 @@ inline constexpr uint32_t interrupt = 73 + 32;
 
 // The same two settings as on Raspberry Pi OS. dtoverlay=dwc2 in config.txt switches the controller on, and
 // modules-load=dwc2,g_ether in cmdline.txt makes it a network adapter. Without a dr_mode the overlay sets otg,
-// either role. The driver only does the device's, so just host leaves the port alone.
-inline bool enabled(firmware::Tree t) noexcept {
-    constexpr auto node = "/axi/usb@480000";
-    const auto mode = t.get(node, "dr_mode");
+// either role, which is the device's here. dr_mode=host needs nothing in cmdline.txt.
+inline constexpr auto node = "/axi/usb@480000";
+inline bool switched_on(firmware::Tree t) noexcept {
     return firmware::text(t.get(node, "compatible"), "brcm,bcm2835-usb") &&
            firmware::cells(t.get(node, "reg"), {uint32_t(base >> 32), uint32_t(base), 0, uint32_t(bytes)}) &&
            firmware::cells(t.get(node, "interrupts"), {0, interrupt - 32, 4}) &&
-           firmware::text(t.get(node, "status"), "okay") &&
+           firmware::text(t.get(node, "status"), "okay");
+}
+inline bool host(firmware::Tree t) noexcept {
+    return switched_on(t) && firmware::text(t.get(node, "dr_mode"), "host");
+}
+inline bool enabled(firmware::Tree t) noexcept {
+    const auto mode = t.get(node, "dr_mode");
+    return switched_on(t) &&
            (firmware::text(mode, "peripheral") || firmware::text(mode, "otg")) &&
            firmware::loads(t.get("/chosen", "bootargs"), "g_ether");
 }

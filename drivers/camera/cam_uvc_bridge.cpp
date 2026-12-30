@@ -409,16 +409,9 @@ void produce_next_yuy2_frame(UvcCamSlot &slot) noexcept {
     }
 
     IspStats stats{};
-    bool ok_debayer = false;
-    if (got_live && raw_va) {
-        if (!half_res && raw_w == w && raw_h == h) {
-            ok_debayer = debayer_rggb10_packed_to_yuy2_isp(
-                raw_va, raw_stride, w, h, yuy2, w * 2u, r_gain, b_gain, brightness, stats);
-        } else if (half_res && (raw_w >> 1) == w && (raw_h >> 1) == h) {
-            ok_debayer = debayer_rggb10_packed_half_to_yuy2(
-                raw_va, raw_stride, raw_w, raw_h, yuy2, w * 2u);
-        }
-    }
+    const RawFrame raw{got_live ? raw_va : nullptr, raw_stride, raw_w, raw_h};
+    const bool ok_debayer = next_picture(raw, {w, h, half_res, r_gain, b_gain, brightness}, yuy2,
+                                         prev_seq != 0ULL, slot.fallback_frame_num, stats);
 
     bool do_exp = false, do_gain = false;
     uint32_t new_exp = 0u, new_gain = 256u;
@@ -431,8 +424,6 @@ void produce_next_yuy2_frame(UvcCamSlot &slot) noexcept {
                 new_exp = slot.ae_awb.exposure_lines;
                 new_gain = slot.ae_awb.gain_x256;
             }
-        } else {
-            fill_yuy2_colorbars(yuy2, w, h, ++slot.fallback_frame_num);
         }
     }
 

@@ -197,6 +197,11 @@ void receiver_detached(uint32_t port) noexcept {
     if (lock && port < 2) native::state.sinks[port].detach();
 }
 
+bool offer_scrambling(uint32_t port) noexcept {
+    hdmi_access::Guard lock;
+    return lock && port < 2 && native::state.sinks[port].again(mbox::scdc_write, kpi_IOSleep).success;
+}
+
 bool set_boot_pair(uint32_t primary, const BootTarget (&targets)[2],
                    ModeSetResult (&results)[2]) noexcept {
     using namespace native;

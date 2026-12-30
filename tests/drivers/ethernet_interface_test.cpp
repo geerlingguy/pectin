@@ -19,6 +19,8 @@ static_assert(api::decode(SIOCGIFXMEDIA).pointerOffset == offsetof(ifmediareq, i
 static_assert(api::decode(SIOCSIFLLADDR).operation == Operation::Address);
 static_assert(api::decode(SIOCSIFFLAGS).operation == Operation::Flags);
 static_assert(api::decode(SIOCSIFMTU).operation == Operation::Mtu);
+static_assert(api::decode(SIOCGIFDEVMTU).operation == Operation::Limits);
+static_assert(offsetof(ifreq, ifr_devmtu) == api::nameBytes);
 static_assert(api::decode(SIOCSIFMEDIA).operation == Operation::Select);
 static_assert(offsetof(ifreq, ifr_media) == api::nameBytes);
 static_assert(api::decode(SIOCADDMULTI).operation == Operation::Acknowledge);
@@ -115,10 +117,13 @@ int main() {
     choice();
     ifreq req{};
     assert(!api::mtu(nullptr));
-    for (int size = -1; size <= 1501; ++size) {
+    for (int size = -1; size <= 9001; ++size) {
         req.ifr_mtu = size;
-        assert(api::mtu(&req) == (size >= 68 && size <= 1500 ? unsigned(size) : 0));
+        assert(api::mtu(&req) == (size >= 68 && size <= 9000 ? unsigned(size) : 0));
     }
+    req = {};
+    api::limits(&req, 1500);
+    assert(req.ifr_devmtu.ifdm_current == 1500 && req.ifr_devmtu.ifdm_min == 68 && req.ifr_devmtu.ifdm_max == 9000);
     for (unsigned bits = 0; bits < 16; ++bits) {
         const bool running = bits & 1, all = bits & 2, up = bits & 4, promisc = bits & 8;
         auto update = api::changes(running, all, (up ? IFF_UP : 0) | (promisc ? IFF_PROMISC : 0) | IFF_RUNNING);

@@ -388,6 +388,31 @@ struct Session {
     }
 };
 
+// XNU learns how long the board slept from what this clock gained on
+// mach_absolute_time since the last wake (clock_wakeup_calendar_legacy).
+void test_sleep() {
+    constexpr uint64_t hz = 54000000, start = 7 * hz + 12345;
+    const Monotonic clock{500000000, start};
+    uint64_t ticks = start, slept = 0, last = 0;
+    const auto run = [&](uint64_t ms) { ticks += ms * hz / 1000; };
+    const auto gain = [&] { return clock.usecs(ticks, hz) - (ticks - slept) * 1000000 / hz; };
+    assert(clock.usecs(ticks, hz) == 500000000);
+    last = gain();
+    constexpr uint64_t sleeps[] = {30800, 0, 60000, 8 * 3600000};
+    for (const uint64_t ms : sleeps) {
+        run(1500);
+        ticks += ms * hz / 1000;
+        slept += ms * hz / 1000;
+        run(20);
+        const uint64_t asleep = gain() - last;
+        assert(asleep + 2 >= ms * 1000 && asleep <= ms * 1000 + 2);
+        last = gain();
+    }
+    // Microseconds stay exact after years, where ticks times a million would overflow.
+    assert((Monotonic{0, 0}.usecs(hz * 400000000 + 27, hz)) == 400000000000000);
+    assert((Monotonic{0, 0}.usecs(hz * 400000000 + 54, hz)) == 400000000000001);
+}
+
 // timed adds its own offset to the monotonic clock, so between two starts the
 // clock may only move by the time that passed.
 void test_starts() {
@@ -596,6 +621,7 @@ int main() {
     test_clock();
     test_calendar_offset();
     test_starts();
+    test_sleep();
     test_power_date();
     test_scheduled_start();
     printf("[RTC-TEST] PASS: all Pi 5 hardware RTC framing, epoch/Y2038, battery, and write-back tests passed!\n");

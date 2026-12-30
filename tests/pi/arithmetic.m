@@ -3,12 +3,12 @@
 #import <Metal/Metal.h>
 #include <math.h>
 
-enum { Lanes = 256, Fields = 20 };
+enum { Lanes = 256, Fields = 24 };
 static NSString *source =
     @"#include <metal_stdlib>\nusing namespace metal;\n"
      "kernel void arithmetic(device const uint4 *input [[buffer(0)]],"
      " device uint *out [[buffer(1)]], uint i [[thread_position_in_grid]]) {"
-     " uint4 v=input[i]; uint p=i*20;"
+     " uint4 v=input[i]; uint p=i*24;"
      " half x=as_type<half>(ushort(v.x)), y=as_type<half>(ushort(v.y));"
      " out[p]=as_type<ushort>(x+y); out[p+1]=as_type<ushort>(x-y);"
      " out[p+2]=as_type<ushort>(x*y); out[p+3]=as_type<ushort>(min(x,y));"
@@ -23,7 +23,11 @@ static NSString *source =
      " uint2 next=simd_shuffle_down(uint2(lane,v.w),ushort(1));"
      " uint prev=simd_shuffle_up(lane,ushort(1));"
      " out[p+16]=(i%16==15)?0:next.x; out[p+17]=(i%16==15)?0:next.y;"
-     " out[p+18]=(i%16==0)?0:prev; out[p+19]=simd_shuffle(lane,ushort(7)); }";
+     " out[p+18]=(i%16==0)?0:prev; out[p+19]=simd_shuffle(lane,ushort(7));"
+     // Apple's compiler turns these pairs of shifts into llvm.fshl and llvm.fshr
+     " uint n = v.w & 31u; ulong w = ulong(v.w) << 32 | v.z;"
+     " out[p+20]=(v.z << n) | (v.z >> (-n & 31u)); out[p+21]=(v.z >> n) | (v.z << (-n & 31u));"
+     " out[p+22]=(v.z << 7) | (v.w >> 25); out[p+23]=uint(((w << 11) | (w >> 53)) >> 32); }";
 
 static uint32_t bits(_Float16 value) {
     uint16_t u;
@@ -64,7 +68,9 @@ int main(void) {
                 a*b, !!isinf((float)(_Float16)(x+y)), total, prefix, prefix + (b & 255),
                 integers[(i % 16) ^ 1] & 255,
                 i%16 == 15 ? 0 : integers[i%16+1] & 255, i%16 == 15 ? 0 : integers[i%16+1],
-                i%16 == 0 ? 0 : integers[i%16-1] & 255, integers[7] & 255 };
+                i%16 == 0 ? 0 : integers[i%16-1] & 255, integers[7] & 255,
+                a << (b & 31) | a >> (-b & 31), a >> (b & 31) | a << (-b & 31), a << 7 | b >> 25,
+                b << 11 | a >> 21 };
             _Static_assert(sizeof(r) == sizeof(expected[i]), "missing arithmetic reference");
             memcpy(expected[i], r, sizeof(r));
         }

@@ -21,7 +21,8 @@
  * IOHIDEvent::keyboardEvent(mach_absolute_time(), 0x0C, 0x30, down, 0) for press and release.
  * loginwindow then applies the stock policy (0.35 s debounce, 1.5 s shutdown-dialog hold,
  * PowerButtonSleepsSystem). This driver publishes the same kind of service and reports the real
- * button edges only: no synthesized presses, holds or releases.
+ * button edges only. The one exception is a press that ended a sleep and was over before macOS ran
+ * again, see WakePress.
  *
  * Everything in this header is pure (no kernel calls) so the host tests exercise the exact code
  * the kext runs.
@@ -48,6 +49,16 @@ inline constexpr uint32_t kPwrGpioBit = 1u << (kPwrGpioLine % 32u);
 
 inline constexpr uint32_t gio_reg(uint32_t bank, uint32_t reg) noexcept {
     return bank * kGioBankStride + reg;
+}
+
+/* Which edges of the line interrupt. EI set: both. EI clear: only the one EC names, 1 = rising. The press
+ * is the falling edge and the release the rising one, and both have to interrupt, as Linux gpio-keys
+ * asks for (IRQ_TYPE_EDGE_BOTH in brcmstb_gpio_irq_set_type). */
+struct EdgeSelect {
+    uint32_t ei, ec;
+};
+inline constexpr EdgeSelect both_edges(EdgeSelect now) noexcept {
+    return {now.ei | kPwrGpioBit, now.ec & ~kPwrGpioBit};
 }
 
 /* Non-AON pinctrl (pinctrl@7d504100), read only for diagnostics. Field positions for gpio20 from
@@ -172,6 +183,23 @@ struct Debouncer {
         reported_pressed = candidate_pressed;
         if (edge_us) *edge_us = candidate_since_us;
         return reported_pressed ? Edge::Press : Edge::Release;
+    }
+
+    /* Nothing to wait for: the next change of the line comes with an interrupt. */
+    bool settled() const noexcept { return armed && candidate_pressed == reported_pressed; }
+};
+
+/* A press that ends a sleep can be shorter than the wake itself. The debouncer then only sees the
+ * released line, and macOS would not learn that somebody woke it. Report such a press afterwards. */
+struct WakePress {
+    bool waiting = false;
+
+    /* After each debouncer step. True when a press and its release have to be reported now. */
+    bool missed(bool woken, bool pressed, Edge edge) noexcept {
+        waiting |= woken;
+        if (!waiting || (pressed && edge != Edge::Press)) return false;
+        waiting = false;
+        return edge != Edge::Press;
     }
 };
 

@@ -190,6 +190,66 @@ void test_loginwindow_windows() {
     }
 }
 
+/* Presses that ended a sleep, sampled as poll_tick does from the first tick after the wake. */
+std::vector<Edge> wake_with(uint64_t held_ms) {
+    Debouncer d;
+    d.reset(ms(kDefaultDebounceMs));
+    uint64_t t = 0, at = 0;
+    for (; !d.armed; t += ms(kDefaultPollMs)) d.step(false, t, &at);
+    WakePress wake;
+    std::vector<Edge> out;
+    const uint64_t begin = t;
+    for (; t < begin + ms(1000); t += ms(kDefaultPollMs)) {
+        const bool pressed = t < begin + ms(held_ms);
+        const Edge e = d.step(pressed, t, &at);
+        if (e != Edge::None) out.push_back(e);
+        if (wake.missed(t == begin, pressed, e)) out.insert(out.end(), {Edge::Press, Edge::Release});
+    }
+    return out;
+}
+
+void test_wake_press() {
+    /* Over before the first sample, over before the debounce ends, and still held: one press each. */
+    const std::vector<Edge> once{Edge::Press, Edge::Release};
+    for (uint64_t held = 0; held <= 600; held += 5) assert(wake_with(held) == once);
+    /* Without a wake, a line that stays released reports nothing. */
+    WakePress wake;
+    assert(!wake.missed(false, false, Edge::None) && !wake.missed(false, true, Edge::None));
+}
+
+/* The driver as it runs: an interrupt starts the timer, which samples until the line has settled. */
+std::vector<Edge> run_interrupts(const Line &line, uint64_t until_us, EdgeSelect sel) {
+    Debouncer d;
+    d.reset(ms(kDefaultDebounceMs));
+    std::vector<Edge> out;
+    uint64_t next = ms(kDefaultPollMs), at = 0;
+    bool was = line.at(0);
+    for (uint64_t t = 0; t <= until_us; t += ms(1)) {
+        const bool now = line.at(t);
+        const bool rising = was && !now; /* active low: letting go raises the line */
+        if (now != was && ((sel.ei & kPwrGpioBit) || rising == ((sel.ec & kPwrGpioBit) != 0u))) next = t + ms(1);
+        was = now;
+        if (t != next) continue;
+        const Edge e = d.step(line.at(t), t, &at);
+        if (e != Edge::None) out.push_back(e);
+        if (!d.settled()) next = t + ms(kDefaultPollMs);
+    }
+    return out;
+}
+
+void test_interrupts() {
+    const std::vector<Edge> once{Edge::Press, Edge::Release};
+    const EdgeSelect both = both_edges({0u, 0xffffffffu});
+    assert(both.ei == kPwrGpioBit && both.ec == ~kPwrGpioBit); /* other lines keep their setting */
+    for (uint64_t hold : {100ULL, 304ULL, 1595ULL, 10000ULL})
+        assert(run_interrupts(Line{{{ms(2000), ms(2000 + hold)}}}, ms(14000), both) == once);
+    /* Held: the press is reported before the release. */
+    assert(run_interrupts(Line{{{ms(2000), ms(9000)}}}, ms(3000), both) == std::vector<Edge>{Edge::Press});
+    assert(run_interrupts(Line{{{ms(2000), ms(2300)}, {ms(2600), ms(2900)}}}, ms(5000), both).size() == 4);
+    /* What the driver did before: with only the rising edge, a press of any length got lost. */
+    assert(run_interrupts(Line{{{ms(2000), ms(3595)}}}, ms(14000), {0u, kPwrGpioBit}).empty());
+}
+
 }  // namespace
 
 int main() {
@@ -205,6 +265,8 @@ int main() {
     test_double_press();
     test_poll_and_debounce_ranges();
     test_loginwindow_windows();
-    printf("pwrbtn host tests: 12/12 passed\n");
+    test_wake_press();
+    test_interrupts();
+    printf("pwrbtn host tests: 14/14 passed\n");
     return 0;
 }

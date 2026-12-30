@@ -1,4 +1,4 @@
-/* ctz, clz, popcount and round through the translator, against Metal's rules.
+/* ctz, clz, popcount, funnel shifts and round through the translator, against Metal's rules.
  * Metal counts within the argument's type and answers that type, so ctz(0) and clz(0)
  * are its width; round gives +0.0 for a zero result, as an Apple GPU does. bits.ll
  * has one kernel per function and width, on constants: after constant folding, the
@@ -183,6 +183,54 @@ check_bit_kernel(const void *bc, size_t size, const char *fn, unsigned w)
    }
 }
 
+/* llvm.fshl/fshr: the upper or lower half of hi:lo shifted by n modulo the width */
+static uint64_t
+expect_funnel(bool right, unsigned w, uint64_t hi, uint64_t lo, unsigned n)
+{
+   n %= w;
+   if (!n)
+      return right ? lo : hi;
+   return (right ? hi << (w - n) | lo >> n : hi << n | lo >> (w - n)) & mask_for(w);
+}
+
+static void
+check_funnel_kernel(const void *bc, size_t size, bool right, unsigned w)
+{
+   char name[64];
+   snprintf(name, sizeof(name), "bits_%s_%u", right ? "fshr" : "fshl", w);
+   nir_shader *s = translate(bc, size, name);
+   CHECK(s != NULL, "%s: translation failed", name);
+   if (!s)
+      return;
+   fold(s);
+
+   struct stored st[16] = { 0 };
+   const unsigned n = collect_stores(s, st, 16);
+   ralloc_free(s);
+
+   /* two values, one value twice (a rotation), then a vector with the values
+    * swapped in its second component and a count for each */
+   const uint64_t hi = 0x0123456789ABCDEFull & mask_for(w), lo = 0xF00DFACE12345679ull & mask_for(w);
+   const unsigned counts[] = { 0, 5, w - 1, w + 3 };
+   uint64_t want[10];
+   for (unsigned i = 0; i < 4; i++) {
+      want[i] = expect_funnel(right, w, hi, lo, counts[i]);
+      want[4 + i] = expect_funnel(right, w, hi, hi, counts[i]);
+   }
+   want[8] = expect_funnel(right, w, hi, lo, 5);
+   want[9] = expect_funnel(right, w, lo, hi, w - 1);
+   CHECK(n == 10, "%s: %u stores, want 10", name, n);
+   if (n != 10)
+      return;
+   for (unsigned k = 0; k < n; k++) {
+      const struct stored *g = &st[k];
+      const bool shape_ok = w == 64 ? g->ncomp == 2 && g->bits == 32 : g->ncomp == 1 && g->bits == w;
+      const uint64_t got = w == 64 ? g->comp[0] | (g->comp[1] << 32) : g->comp[0];
+      CHECK(shape_ok && got == want[k], "%s store %u: got %u x %u-bit 0x%llx, want 0x%llx", name, k,
+            g->ncomp, g->bits, (unsigned long long)got, (unsigned long long)want[k]);
+   }
+}
+
 static void
 check_round_kernel(const void *bc, size_t size, const char *name, unsigned bits,
                    const uint64_t *want, unsigned n)
@@ -224,6 +272,13 @@ main(void)
          check_bit_kernel(bc, size, bit_fns[f], widths[wi]);
    if (!failures)
       puts("PASS ctz, clz and popcount at 8, 16, 32 and 64 bits, scalar and vector, count within the type and answer it");
+
+   for (unsigned wi = 0; wi < 4; wi++) {
+      check_funnel_kernel(bc, size, false, widths[wi]);
+      check_funnel_kernel(bc, size, true, widths[wi]);
+   }
+   if (!failures)
+      puts("PASS funnel shifts and rotations at 8, 16, 32 and 64 bits, scalar and vector, count modulo the width");
 
    /* round: a zero result is +0.0, also for a negative operand. Bit patterns, so
     * -0.0 and +0.0 are distinct. The float list is -0.0, -0.25, -0.5,

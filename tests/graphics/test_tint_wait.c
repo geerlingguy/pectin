@@ -13,7 +13,7 @@ static pthread_rwlock_t connection[3] = {PTHREAD_RWLOCK_INITIALIZER, PTHREAD_RWL
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t event = PTHREAD_COND_INITIALIZER;
 static uint64_t wanted, shown, changes;   /* matrices, and how often they changed */
-static bool closed, refuses, asleep;
+static bool closed, refuses, asleep, film;
 static unsigned interrupts;
 
 static unsigned failures, handed;   /* what the kernel makes of a buffer that comes back */
@@ -31,7 +31,7 @@ static kern_return_t call(mach_port_t port, uint32_t method, const uint64_t *in,
     pthread_mutex_lock(&lock);
     kern_return_t result = KERN_SUCCESS;
     if (refuses && port == draws) result = kIOReturnUnsupported;
-    while (!result && !closed && (wanted == shown || changes == in[2])) {
+    while (!result && !closed && !film && (wanted == shown || changes == in[2])) {
         if (interrupts) {
             --interrupts;
             result = kIOReturnAborted;
@@ -43,9 +43,10 @@ static kern_return_t call(mach_port_t port, uint32_t method, const uint64_t *in,
     }
     asleep = false;
     if (!result && closed) result = kIOReturnNotOpen;
-    out[0] = 0;
-    out[1] = 7;
+    out[0] = film ? 2 : 0;
+    out[1] = film ? 9 : 7;
     out[2] = changes;
+    film = false;
     pthread_mutex_unlock(&lock);
     pthread_rwlock_unlock(&connection[port]);
     return result;
@@ -81,8 +82,14 @@ static enum rv_again draw(void *context, unsigned display, uint32_t surface) {
     return result;
 }
 
+static atomic_uint films;
+static void refused(uint32_t surface) {
+    assert(surface == 9);
+    ++films;
+}
+
 static void *thread(void *port) {
-    return (void *)(intptr_t)pectin_follow_tints((mach_port_t)(uintptr_t)port, draw, &drawn);
+    return (void *)(intptr_t)pectin_follow_tints((mach_port_t)(uintptr_t)port, draw, &drawn, refused);
 }
 static void until_asleep(void) {
     pthread_mutex_lock(&lock);
@@ -150,6 +157,15 @@ int main(void) {
     }
     until_asleep();
     assert(shown == 50 && maps(draws));
+    /* A film that the display refused: nothing is drawn, and the wait goes on. */
+    const unsigned drawings = drawn;
+    pthread_mutex_lock(&lock);
+    film = true;
+    asleep = false;
+    pthread_cond_broadcast(&event);
+    pthread_mutex_unlock(&lock);
+    until_asleep();
+    assert(films == 1 && drawn == drawings && maps(draws));
     /* A matrix that it cannot draw is not tried again, the next one is. */
     unsigned before = drawn;
     set(51, RV_AGAIN_FAILED);

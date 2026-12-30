@@ -17,9 +17,9 @@ uint32_t apb(volatile uint32_t *base,unsigned offset) noexcept {
     __asm__ volatile("dmb ld" ::: "memory");
     return value;
 }
-bool relay(bool enable) noexcept {
+bool relay(uint32_t intid,bool enable) noexcept {
     register uint64_t x0 __asm__("x0")=0x77770008ull;
-    register uint64_t x1 __asm__("x1")=130u;
+    register uint64_t x1 __asm__("x1")=intid;
     register uint64_t x2 __asm__("x2")=enable ? 1u : 0u;
     __asm__ volatile("hvc #0" : "+r"(x0) : "r"(x1),"r"(x2) : "memory");
     return x0==0;

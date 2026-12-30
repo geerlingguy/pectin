@@ -48,7 +48,6 @@ void kpi_IOInterruptEventSource_enable(IOFilterInterruptEventSource *);
 void kpi_IOInterruptEventSource_disable(IOFilterInterruptEventSource *);
 void kpi_IOWorkLoop_removeEventSource(IOWorkLoop *, IOEventSource *);
 void kpi_IOService_detach(IOService *, IOService *provider);
-void kpi_IORegistryEntry_removeProperty(void *, const char *key);
 IOReturn kpi_IOService_changePowerStateTo(void *, unsigned long);
 extern const uint64_t kpi_vtable_IOUSBDeviceController[];
 extern const OSMetaClass kpi_gMetaClass_IOUSBDeviceController;

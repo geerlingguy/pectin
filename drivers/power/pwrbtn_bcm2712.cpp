@@ -62,6 +62,7 @@ struct State {
     MmioRegion l2;
     IOService *irq_nub;
     Debouncer deb;
+    WakePress wake;
     PressStats stats;
     CustomMetaClass meta;
     uint64_t *vptr;
@@ -70,6 +71,7 @@ struct State {
     IOTimerEventSource *timer;
     bool started;
     bool irq_enabled;
+    bool woken; /* set by the interrupt handler, taken by the timer */
 };
 State g;
 
@@ -133,10 +135,15 @@ constexpr uint64_t kGioL2Base = 0x107d508400ULL;
 constexpr uint32_t kGioL2MaskClear = 0x0cu;
 constexpr unsigned kGioIntId = 276u; /* BCM2712 gio L2 intc GIC SPI 244 */
 
-int64_t gio_relay(bool enable) noexcept {
-    register uint64_t x0 __asm__("x0") = 0x77770008ULL;
+/* Calls of kernel/shim/el2.c about this interrupt */
+constexpr uint64_t kRouteToAllCpus = 0x77770008ULL;
+constexpr uint64_t kEndsSleep = 0x77770009ULL;
+constexpr uint64_t kTakeWake = 0x7777000aULL; /* 1 if it ended the last sleep, once */
+
+int64_t el2_call(uint64_t id) noexcept {
+    register uint64_t x0 __asm__("x0") = id;
     register uint64_t x1 __asm__("x1") = kGioIntId;
-    register uint64_t x2 __asm__("x2") = enable ? 1u : 0u;
+    register uint64_t x2 __asm__("x2") = 1u;
     __asm__ volatile("hvc #0" : "+r"(x0) : "r"(x1), "r"(x2) : "memory");
     return static_cast<int64_t>(x0);
 }
@@ -145,6 +152,7 @@ void pwr_irq_handler(OSObject *, void *, IOService *, int) noexcept {
     const uint32_t st = g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegStat));
     if (st & kPwrGpioBit) {
         g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegStat), kPwrGpioBit);
+        if (el2_call(kTakeWake) == 1) __atomic_store_n(&g.woken, true, __ATOMIC_RELEASE);
         if (g.timer) (void)kpi_IOTimerEventSource_setTimeoutMS(g.timer, 1u);
     }
 }
@@ -160,20 +168,22 @@ void setup_pwr_irq() noexcept {
     }
     auto *owner = reinterpret_cast<OSObject *>(g.irq_nub);
     if (kpi_IOService_registerInterrupt(g.irq_nub, 0, owner, pwr_irq_handler, nullptr) != kIOReturnSuccess) return;
-    if (kpi_IOService_enableInterrupt(g.irq_nub, 0) != kIOReturnSuccess || gio_relay(true) != 0) {
+    if (kpi_IOService_enableInterrupt(g.irq_nub, 0) != kIOReturnSuccess || el2_call(kRouteToAllCpus) != 0) {
         (void)kpi_IOService_unregisterInterrupt(g.irq_nub, 0);
         return;
     }
-    const uint32_t ei = g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegEi)) & ~kPwrGpioBit;
-    const uint32_t ec = g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegEc)) | kPwrGpioBit;
+    const EdgeSelect sel = both_edges({g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegEi)),
+                                       g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegEc))});
     const uint32_t mk = g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegMask)) | kPwrGpioBit;
     g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegStat), kPwrGpioBit);
-    g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegEi), ei);
-    g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegEc), ec);
+    g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegEi), sel.ei);
+    g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegEc), sel.ec);
     g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegMask), mk);
     g.l2.wr32(kGioL2MaskClear, 1u);
     g.irq_enabled = true;
-    klog("[pectin:power] PWR_GPIO edge interrupt enabled (GIC INTID=%u)\n", kGioIntId);
+    const bool wakes = el2_call(kEndsSleep) == 0;
+    klog("[pectin:power] PWR_GPIO edge interrupt enabled (GIC INTID=%u)%s\n", kGioIntId,
+         wakes ? ", ends sleep" : "");
 }
 
 /* Runs on the service's own work loop, like AppleVirtualPlatformButtons' event sources. */
@@ -181,13 +191,21 @@ void poll_tick(OSObject *, IOTimerEventSource *timer) noexcept {
     const uint32_t data = g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegData));
     const bool was_armed = g.deb.armed;
     uint64_t edge_us = 0ULL;
-    const Edge e = g.deb.step(level_is_pressed(data), now_usec(), &edge_us);
+    const bool pressed = level_is_pressed(data);
+    const Edge e = g.deb.step(pressed, now_usec(), &edge_us);
+    const bool woken = __atomic_exchange_n(&g.woken, false, __ATOMIC_ACQ_REL);
     if (!was_armed && g.deb.armed) {
         kpi_IORegistryEntry_setPropBool(g.svc, "Armed", true);
         klog("[pectin:power] PWR_GPIO idle high: armed\n");
     }
     if (e != Edge::None) report(e, edge_us);
-    if (!g.irq_enabled || !g.deb.armed || g.deb.candidate_pressed != g.deb.reported_pressed) {
+    if (g.wake.missed(woken, pressed, e)) {
+        klog("[pectin:power] a short press ended the sleep\n");
+        const uint64_t now = now_usec();
+        report(Edge::Press, now);
+        report(Edge::Release, now);
+    }
+    if (!g.irq_enabled || !g.deb.settled()) {
         (void)kpi_IOTimerEventSource_setTimeoutMS(timer, g.poll_ms);
     }
 }

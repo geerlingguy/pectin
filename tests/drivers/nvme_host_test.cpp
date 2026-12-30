@@ -1,10 +1,13 @@
 #include "controller.hpp"
 #include "host_memory.hpp"
 #include "identify.hpp"
+#include "pcie_switch.hpp"
 #include "smart.hpp"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <utility>
+#include <vector>
 
 using namespace pectin::nvme::protocol;
 
@@ -370,7 +373,145 @@ static void features() {
     static_assert(shutdown_ms(0) == 5000 && shutdown_ms(8000001) == 8001 && shutdown_ms(90000000) == 60000);
 }
 
+// A PCIe hierarchy that routes configuration and memory accesses as its bridges are programmed.
+struct Node {
+    uint32_t kind, port, bar_size;
+    std::vector<std::pair<uint8_t, Node *>> children;
+    unsigned link_ms, start_ms;   // when it appears on its link and when it stops asking for a retry
+    uint32_t reg[64]{};
+
+    Node(uint32_t k, uint32_t type, uint32_t bar = 0, unsigned link = 0, unsigned start = 0)
+        : kind(k), port(type), bar_size(bar), link_ms(link), start_ms(start) {
+        reg[0] = 0x11821b21;
+        reg[1] = 1u << 20;
+        reg[2] = kind << 8 | 1;
+        reg[13] = 0x50;
+        reg[0x50 / 4] = 0x6005;   // MSI, then PCI Express, then MSI-X
+        reg[0x60 / 4] = 0x8010 | port << 20;
+        reg[0x80 / 4] = 0x11;
+    }
+
+    bool bridge() const { return kind == pectin::nvme::pci::bridge_class; }
+
+    Node *find(uint8_t bus, uint8_t device) {
+        const uint8_t secondary = reg[6] >> 8, last = reg[6] >> 16;
+        if (!bridge() || bus < secondary || bus > last) return nullptr;
+        for (auto &[number, child] : children) {
+            if (bus == secondary && number == device) return child;
+            if (bus != secondary)
+                if (auto *found = child->find(bus, device)) return found;
+        }
+        return nullptr;
+    }
+
+    Node *decode(uint32_t address) {
+        if ((reg[1] & 2) == 0 && bridge()) return nullptr;
+        if (!bridge()) return bar_size && address - (reg[4] & ~15u) < bar_size ? this : nullptr;
+        const uint32_t base = reg[8] << 16 & 0xfff00000, limit = reg[8] | 0xfffff;
+        if (address < base || address > limit) return nullptr;
+        Node *found = nullptr;
+        for (auto &[number, child] : children)
+            if (auto *hit = child->decode(address)) {
+                assert(!found);
+                found = hit;
+            }
+        return found;
+    }
+};
+
+struct Bus {
+    Node &top;
+    unsigned now = 0;
+
+    Node *at(pectin::nvme::pci::Location where) {
+        Node *node = where.bus == 1 ? (where.device ? nullptr : &top) : top.find(where.bus, where.device);
+        return node && now >= node->link_ms ? node : nullptr;
+    }
+    uint32_t read(pectin::nvme::pci::Location where, uint16_t offset) {
+        Node *node = at(where);
+        if (!node) return ~0u;
+        return !offset && now < node->start_ms ? 0xffff0001 : node->reg[offset / 4];
+    }
+    void write(pectin::nvme::pci::Location where, uint16_t offset, uint32_t value) {
+        Node *node = at(where);
+        assert(node && now >= node->start_ms);
+        if (offset == 0x10 && !node->bridge()) value = node->bar_size ? (value & ~(node->bar_size - 1)) | 4 : 0;
+        node->reg[offset / 4] = value;
+    }
+    void sleep(unsigned ms) { now += ms; }
+};
+
+static void pcie_switch() {
+    using namespace pectin::nvme::pci;
+    constexpr uint32_t base = 0x80000000, end = 0x81000000;
+    constexpr uint32_t upstream = 5, downstream = 6, endpoint = 0;
+    struct Slots {
+        Node top{bridge_class, upstream}, left{bridge_class, downstream}, right{bridge_class, downstream};
+        Bus bus{top};
+        // Slots 3 and 7 are those of the ASM1182e.
+        Slots(Node *a, Node *b) {
+            top.children = {{3, &left}, {7, &right}};
+            if (a) left.children = {{0, a}};
+            if (b) right.children = {{0, b}};
+        }
+    };
+
+    // Two SSDs, one with a late link and one that asks for retries.
+    {
+        Node a{nvme_class, endpoint, 0x4000, 100}, b{nvme_class, endpoint, 0x200000, 0, 400};
+        Slots s{&a, &b};
+        Tree<Bus> tree{s.bus, base, end};
+        tree.bridge({1, 0});
+        assert(tree.count == 2 && tree.last_bus == 4);
+        assert(tree.drives[0].bus == 3 && tree.drives[1].bus == 4);
+        assert(s.top.reg[6] == 0x00040201 && s.left.reg[6] == 0x00030302 && s.right.reg[6] == 0x00040402);
+        assert(s.bus.at(tree.drives[0]) == &a && s.bus.at(tree.drives[1]) == &b);
+        for (Node *drive : {&a, &b}) {
+            const uint32_t address = drive->reg[4] & ~15u;
+            assert(address % drive->bar_size == 0 && s.top.decode(address) == drive);
+            assert(s.top.decode(address + drive->bar_size - 1) == drive);
+        }
+        assert(capability(s.bus, tree.drives[0], msix) == 0x80 && !capability(s.bus, tree.drives[0], 9));
+        // The driver switches on the SSD it uses, not the walk.
+        assert(!(a.reg[1] & 6) && !(b.reg[1] & 6));
+    }
+    // An empty slot costs one wait and stays closed.
+    {
+        Node b{nvme_class, endpoint, 0x4000};
+        Slots s{nullptr, &b};
+        Tree<Bus> tree{s.bus, base, end};
+        tree.bridge({1, 0});
+        assert(tree.count == 1 && s.bus.now == 250 && s.top.decode(b.reg[4] & ~15u) == &b);
+        assert(!(s.left.reg[1] & 6) && (s.left.reg[8] << 16 & 0xfff00000) > (s.left.reg[8] & 0xfff00000));
+    }
+    // Both empty: still one wait, nothing opened.
+    {
+        Slots s{nullptr, nullptr};
+        Tree<Bus> tree{s.bus, base, end};
+        tree.bridge({1, 0});
+        assert(!tree.count && s.bus.now == 250 && !(s.top.reg[1] & 6));
+    }
+    // Another kind of device gets no address, nor does an SSD that does not fit.
+    {
+        Node a{0x020000, endpoint, 0x4000}, b{nvme_class, endpoint, 0x2000000};
+        Slots s{&a, &b};
+        Tree<Bus> tree{s.bus, base, end};
+        tree.bridge({1, 0});
+        assert(!tree.count && !a.reg[4] && !(a.reg[1] & 6) && !(b.reg[1] & 6));
+    }
+    // A switch behind a switch.
+    {
+        Node a{nvme_class, endpoint, 0x4000}, b{nvme_class, endpoint, 0x4000};
+        Slots inner{&a, nullptr}, outer{&inner.top, &b};
+        Tree<Bus> tree{outer.bus, base, end};
+        tree.bridge({1, 0});
+        assert(tree.count == 2 && tree.last_bus == 7);
+        for (Node *drive : {&a, &b}) assert(outer.top.decode(drive->reg[4] & ~15u) == drive);
+    }
+}
+
 int main() {
+    pcie_switch();
     features();
     host_memory_buffer();
     smart_requests();
@@ -384,5 +525,5 @@ int main() {
     polled(16);
     polled(2);
     wrap(64);
-    puts("PASS NVMe initialization, SMART requests and refresh, reports, physical pages, queue wrap, command IDs, DMA words, errors, late and mismatched completions");
+    puts("PASS NVMe initialization, SMART requests and refresh, reports, physical pages, queue wrap, command IDs, DMA words, errors, late and mismatched completions, SSDs behind a PCIe switch");
 }

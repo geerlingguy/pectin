@@ -2,14 +2,19 @@
 // Adapted from the credited port. The GIC-400 signals IRQs to EL1 directly.
 #include "power.h"
 #include "sampling.h"
+#include "sleep.h"
 #include <stdint.h>
 #include "frame.h"
 
 #ifdef TARGET_PI5
 #define UART_BASE 0x1c00030000ULL
 #define UART10_BASE 0x107d001000ULL
+#ifndef GICD_BASE // tests/cpu/sleep.c runs this file on QEMU's virt machine
 #define GICD_BASE 0x107fff9000ULL
 #define GICC_BASE 0x107fffa000ULL
+#define POWER_BASE 0x107d200000ULL
+#define CORE_AFFINITY_SHIFT 8 // BCM2712 numbers cores in Aff1
+#endif
 #else
 #define UART_BASE 0x09000000ULL
 #endif
@@ -18,6 +23,8 @@
 #define BOOT_ARGS_PA    0x48280000ULL
 #define MAX_CPUS        4
 
+#define HCR_FMO   (1ULL << 3)
+#define HCR_IMO   (1ULL << 4)
 #define HCR_TID1  (1ULL << 16)
 #define HCR_TSC   (1ULL << 19)
 #define HCR_TIDCP (1ULL << 20)
@@ -32,6 +39,9 @@
 #define PECTIN_HVC_EL0_TIER1       0x77770002ULL
 #define PECTIN_HVC_BREADCRUMB      0x77770003ULL
 #define PECTIN_HVC_SPI_ROUTE       0x77770008ULL
+#define PECTIN_HVC_WAKE_SOURCE     0x77770009ULL
+#define PECTIN_HVC_WAKE_TAKE       0x7777000aULL
+#define PECTIN_HVC_WAKE_EARLY      0x7777000bULL
 #define PECTIN_HVC_CLASS_COUNTS    0x7777000cULL
 
 /* UART writes are synchronous while the trapped CPU waits. Stage 1 only
@@ -47,6 +57,9 @@ static volatile uint64_t g_cpu_ctx[MAX_CPUS];
 #define BOOT_CMDLINE_PA (0x48280000ULL + 0x6cULL)
 static volatile uint32_t g_online[MAX_CPUS];
 static volatile uint32_t g_gic_if[MAX_CPUS];      /* own GIC CPU interface bit (banked ITARGETSR0) */
+static LineSet g_wake_sources;                    /* shared interrupts that end a sleep */
+static uint32_t g_woken_by;                       /* the one that ended the last sleep, until taken */
+static volatile uint32_t g_early_wake;            /* one that came while macOS fell asleep, or 0 */
 
 static inline uint64_t read_cntpct(void);
 static inline uint64_t read_cntfrq(void);
@@ -191,12 +204,13 @@ static void class_counts(TrapFrame *tf) {
     }
 }
 
-static int el2_cmdline_has(const char *needle) {
+/* Where the text behind it starts, or 0 */
+static uint32_t el2_cmdline_has(const char *needle) {
     const volatile char *p = (const volatile char *)BOOT_CMDLINE_PA;
     for (uint32_t i = 0; i < 1024u && p[i] != 0; ++i) {
         uint32_t j = 0;
         while (needle[j] != 0 && (i + j) < 1024u && p[i + j] == needle[j]) ++j;
-        if (needle[j] == 0) return 1;
+        if (needle[j] == 0) return i + j;
     }
     return 0;
 }
@@ -329,7 +343,97 @@ void el2_handle_sync(TrapFrame *tf) {
 #endif
 }
 
+#ifdef TARGET_PI5
+/* A core has told XNU that it is off shortly before it calls CPU_OFF. */
+static int wait_until_parked(unsigned cpu) {
+    const uint64_t begin = read_cntpct(), budget = read_cntfrq() / 10u;
+    while (g_online[cpu])
+        if (read_cntpct() - begin > budget) return 0;
+    return 1;
+}
+
+/* Return from this exception as from a reset: EL1h, all interrupts masked, MMU
+ * off. The caller stores the result, the context argument, in x0. */
+static uint64_t restart_at(TrapFrame *frame, uint64_t cpu, uint64_t entry, uint64_t context) {
+    el2_setup_cpu(cpu);
+    for (unsigned i = 0; i < 31u; ++i) frame->x[i] = 0;
+    frame->elr = entry;
+    frame->spsr = 0xfu << 6 | 5u;
+    return context;
+}
+
+/* CPU_OFF. The core waits here for the next CPU_ON instead of losing power, so
+ * its caches stay coherent and firmware still counts it as on. */
+static uint64_t park(TrapFrame *frame) {
+    const uint64_t cpu = el2_current_cpu();
+    if (cpu == 0) return PSCI_DENIED;
+    volatile uint32_t *gicd = (volatile uint32_t *)GICD_BASE;
+    volatile uint32_t *gicc = (volatile uint32_t *)GICC_BASE;
+    gicc[0] &= ~1u;
+    drop_software_interrupts(gicd);
+    /* Without event streams, only the SEV of wake_secondary ends the WFE. */
+    __asm__ volatile("msr cnthctl_el2, %0\nmsr cntkctl_el1, xzr\ndsb sy\nisb" :: "r"(3ULL) : "memory");
+    g_cpu_entry[cpu] = 0;
+    __asm__ volatile("dmb ish" ::: "memory");
+    g_online[cpu] = 0;
+    __asm__ volatile("dsb sy" ::: "memory");
+    while (g_cpu_entry[cpu] == 0) __asm__ volatile("wfe" ::: "memory");
+    __asm__ volatile("dmb ish" ::: "memory");
+    return restart_at(frame, cpu, g_cpu_entry[cpu], g_cpu_ctx[cpu]);
+}
+
+/* Read at boot, while the arguments are still there: pectin_max_sleep=SECONDS, for tests with nobody at the board. 0: no limit */
+static uint64_t g_longest_sleep;                  /* in ticks of the counter */
+
+static uint64_t longest_sleep(void) {
+    const uint32_t at = el2_cmdline_has(" pectin_max_sleep=");
+    uint64_t seconds = 0;
+    if (!at) return 0;
+    for (const volatile char *p = (const volatile char *)BOOT_CMDLINE_PA + at; *p >= '0' && *p <= '9' && seconds < 100000; ++p)
+        seconds = seconds * 10 + (uint64_t)(*p - '0');
+    return seconds * read_cntfrq();
+}
+
+/* SYSTEM_SUSPEND. The board keeps its power and memory. This core idles until a
+ * wake source interrupts, which the kernel then takes like any other interrupt.
+ * Without a wake source nothing could end the sleep, so it ends at once. */
+static uint64_t suspend(TrapFrame *frame) {
+    const uint64_t cpu = el2_current_cpu();
+    const uint64_t entry = frame->x[1], context = frame->x[2];
+    if (cpu != 0) return PSCI_DENIED;
+    for (unsigned i = 1; i < MAX_CPUS; ++i)
+        if (!wait_until_parked(i)) return PSCI_DENIED;
+
+    volatile uint32_t *gicd = (volatile uint32_t *)GICD_BASE;
+    volatile uint32_t *power = (volatile uint32_t *)POWER_BASE;
+    LineSet enabled;
+    uart_puts("[EL2 sleep] suspend\n");
+    el2_flush_xnu_smp_handoff();
+    quiet_interrupts(gicd, g_wake_sources, enabled);
+    /* Interrupts go to EL2, where PSTATE masks them, so they stay pending for the kernel. */
+    __asm__ volatile("msr hcr_el2, %0\nisb" :: "r"(HCR_RW | HCR_IMO | HCR_FMO));
+    unsigned line = g_early_wake;
+    g_early_wake = 0;
+    const uint32_t watchdog = pause_watchdog(power);
+    /* The timer's event stream ends each WFE after about a millisecond. WFI would need the
+     * CPU interface of the interrupt controller to let the wake source through. */
+    __asm__ volatile("msr cnthctl_el2, %0\nisb" :: "r"(3ULL | 1ULL << 2 | 15ULL << 4));
+    const uint64_t begin = read_cntpct(), limit = g_longest_sleep;
+    while (!line && has_lines(g_wake_sources) && !(line = wake_line(gicd, g_wake_sources)) &&
+           (!limit || read_cntpct() - begin < limit))
+        __asm__ volatile("dsb sy\nwfe" ::: "memory");
+    resume_watchdog(power, watchdog);
+    restore_interrupts(gicd, enabled);
+    g_woken_by = line;
+    uart_puts("[EL2 sleep] woken by interrupt "); uart_hex(line); uart_puts("\n");
+    return restart_at(frame, cpu, entry, context);
+}
+#endif
+
 static uint64_t wake_secondary(unsigned cpu, uint64_t start, uint64_t context) {
+#ifdef TARGET_PI5
+    if (!wait_until_parked(cpu)) return PSCI_ALREADY_ON;
+#endif
     // Entry is the release flag for both the parked and firmware-started path.
     g_cpu_ctx[cpu] = context;
     __asm__ volatile("dmb ishst" ::: "memory");
@@ -339,7 +443,7 @@ static uint64_t wake_secondary(unsigned cpu, uint64_t start, uint64_t context) {
     uint64_t affinity = cpu;
 #ifdef TARGET_PI5
     el2_flush_xnu_smp_handoff();
-    affinity <<= 8; // BCM2712 numbers cores in Aff1
+    affinity <<= CORE_AFFINITY_SHIFT;
 #endif
     uint64_t status = psci_smc4(CPU_ON64, affinity,
                                 (uintptr_t)el2_secondary_trampoline, cpu);
@@ -351,11 +455,18 @@ static uint64_t wake_secondary(unsigned cpu, uint64_t start, uint64_t context) {
     return wake_result(status);
 }
 
-static uint64_t handle_power_call(const TrapFrame *frame) {
+static uint64_t handle_power_call(TrapFrame *frame) {
     struct power_call call = power_request(frame->x[0], frame->x[1], MAX_CPUS);
     switch (call.action) {
     case Wake: return wake_secondary(call.value, frame->x[2], frame->x[3]);
     case PowerDown: return psci_smc4(call.value, 0, 0, 0);
+#ifdef TARGET_PI5
+    case Park: return park(frame);
+    case Suspend: return suspend(frame);
+#else
+    case Park:
+    case Suspend: break;
+#endif
     case Unknown:
         if (report(Service)) {
             uart_puts("[EL2 unknown service] "); uart_hex(frame->x[0]);
@@ -399,9 +510,22 @@ static void el2_handle_sync_body(TrapFrame *tf, uint64_t esr) {
 
     if (ec == 0x16u || ec == 0x17u) {
         uint64_t fid = tf->x[0];
+        if (ec == 0x17u) tf->elr += 4; // a trapped SMC, unlike HVC, has not advanced
 #ifdef TARGET_PI5
         if (ec == 0x16u && fid == PECTIN_HVC_CLASS_COUNTS) {
             class_counts(tf);
+        } else if (fid == PECTIN_HVC_WAKE_SOURCE) {
+            const uint32_t intid = (uint32_t)tf->x[1];
+            const int valid = intid >= 32u && intid < SPI_LIMIT;
+            if (valid) set_line(g_wake_sources, intid, tf->x[2] != 0);
+            tf->x[0] = valid ? 0ULL : (uint64_t)-2LL;
+        } else if (fid == PECTIN_HVC_WAKE_TAKE) {
+            const int woke = g_woken_by && g_woken_by == (uint32_t)tf->x[1];
+            if (woke) g_woken_by = 0;
+            tf->x[0] = woke;
+        } else if (fid == PECTIN_HVC_WAKE_EARLY) {
+            g_early_wake = tf->x[2] ? (uint32_t)tf->x[1] : 0;
+            tf->x[0] = 0;
         } else
 #endif
         if (fid == PECTIN_HVC_SPI_ROUTE) {
@@ -456,7 +580,6 @@ static void el2_handle_sync_body(TrapFrame *tf, uint64_t esr) {
         } else {
             tf->x[0] = handle_power_call(tf);
         }
-        if (ec == 0x17u) tf->elr += 4;
         return;
     }
 
@@ -500,6 +623,7 @@ void el2_main(uintptr_t port) {
 #ifdef TARGET_PI5
     if (port == UART_BASE || port == UART10_BASE) console_base = port;
     verbose_uart = console_base && el2_cmdline_has(" serial=3");
+    g_longest_sleep = longest_sleep();
 #else
     (void)port;
 #endif

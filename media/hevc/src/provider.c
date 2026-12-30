@@ -1,6 +1,7 @@
 #include "provider.h"
 #include "engine.h"
 #include "software.h"
+#include <IOSurface/IOSurfaceRef.h>
 #include <VideoToolbox/VideoToolbox.h>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
@@ -27,7 +28,7 @@ static void note(const char *what, int value) { if (mhp_note) mhp_note(what, val
     X(CMBlockBufferGetDataPointer) X(CMBlockBufferGetDataLength) X(CMBlockBufferCopyDataBytes) \
     X(CVPixelBufferPoolCreatePixelBuffer) X(CVPixelBufferPoolGetPixelBufferAttributes) X(CVPixelBufferLockBaseAddress) X(CVPixelBufferUnlockBaseAddress) \
     X(CVPixelBufferGetBaseAddressOfPlane) X(CVPixelBufferGetBytesPerRowOfPlane) X(CVPixelBufferGetPixelFormatType) \
-    X(CVPixelBufferGetWidth) X(CVPixelBufferGetHeight) X(CVBufferRemoveAllAttachments)
+    X(CVPixelBufferGetWidth) X(CVPixelBufferGetHeight) X(CVPixelBufferGetIOSurface) X(CVBufferRemoveAllAttachments)
 #define STRINGS(X) \
     X(kCVPixelBufferPixelFormatTypeKey) X(kCVPixelBufferWidthKey) X(kCVPixelBufferHeightKey) X(kCVPixelBufferIOSurfacePropertiesKey) \
     X(kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms) X(kCMFormatDescriptionExtension_ContainsAlphaChannel) \
@@ -109,19 +110,20 @@ static CVPixelBufferRef fresh(struct provider *p, OSType format, uint32_t width,
     return 0;
 }
 
-// Worker thread, all of these.
-static void *take(void *context, void *token, const struct sand_picture *s, uint32_t full_range) {
-    (void)token;
-    CVPixelBufferRef b = fresh(context, format_of(s->depth, full_range), s->width, s->height);
-    if (!b) return 0;
-    bool good = false;
-    if (!vt.CVPixelBufferLockBaseAddress(b, 0)) {
-        struct sand_planes o = {{vt.CVPixelBufferGetBaseAddressOfPlane(b, 0), vt.CVPixelBufferGetBaseAddressOfPlane(b, 1)},
-                                {vt.CVPixelBufferGetBytesPerRowOfPlane(b, 0), vt.CVPixelBufferGetBytesPerRowOfPlane(b, 1)}};
-        good = sand_convert(s, &o, 0, s->height);
-        vt.CVPixelBufferUnlockBaseAddress(b, 0);
+// On threads of the engine, see mhe_client.
+static void drop(void *made) { CFRelease(made); }
+static void *make_picture(void *context, const struct mhe_info *i, struct mhe_surface *s) {
+    CVPixelBufferRef b = fresh(context, format_of(i->depth, i->full_range), i->width, i->height);
+    IOSurfaceRef memory = b ? vt.CVPixelBufferGetIOSurface(b) : 0;
+    // The addresses are valid only while locked. For writing, so that the
+    // surface counts as changed.
+    if (!memory || vt.CVPixelBufferLockBaseAddress(b, 0)) { if (b) drop(b); return 0; }
+    s->id = IOSurfaceGetID(memory);
+    for (int plane = 0; plane < 2; plane++) {
+        s->offset[plane] = (uint32_t)((uint8_t *)vt.CVPixelBufferGetBaseAddressOfPlane(b, plane) - (uint8_t *)IOSurfaceGetBaseAddress(memory));
+        s->stride[plane] = (uint32_t)vt.CVPixelBufferGetBytesPerRowOfPlane(b, plane);
     }
-    if (!good) { CFRelease(b); return 0; }
+    vt.CVPixelBufferUnlockBaseAddress(b, 0);
     return b;
 }
 static void *software_open(void *context, const struct kept *k) {
@@ -204,7 +206,7 @@ static OSStatus start(VTVideoDecoderRef object, VTVideoDecoderSession session, C
     if (type != kCMVideoCodecType_HEVC && type != 'hev1') return kVTVideoDecoderUnsupportedDataFormatErr;       // real Dolby Vision
     CFDataRef h = copy_hvcc(format);
     if (!h) return kVTVideoDecoderUnsupportedDataFormatErr;
-    struct mhe_client c = {p, take, emit, software_open, software_give, software_take, software_close, note};
+    struct mhe_client c = {p, make_picture, drop, emit, software_open, software_give, software_take, software_close, note};
     struct mhe_info info;
     p->session = session;
     enum mhe_status s = mhe_probe(CFDataGetBytePtr(h), (size_t)CFDataGetLength(h), &info);

@@ -23,6 +23,8 @@ def verify_boot_files(boot):
     """Check the shared firmware payload before selecting any drive."""
     if (boot / "cmdline.txt").exists():
         raise ValueError("A universal runtime must not select a particular disk")
+    if (boot / "nvram.bin").exists():
+        raise ValueError("A universal runtime must not replace a drive's NVRAM")
     if (boot / "config.txt").read_bytes() != (Path(__file__).resolve().parents[1] / "config/config.txt").read_bytes():
         raise ValueError("Unexpected boot configuration. Rebuild the runtime")
     for name in ("armstub8-2712.bin", *DEVICE_TREES):

@@ -21,6 +21,8 @@ import progress
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 from rosetta import adapt
+sys.path.append(str(Path(__file__).resolve().parents[2] / "platform/device-tree"))
+from nvram import empty_banks
 
 MIB = 1024 * 1024
 SECTOR = 512
@@ -277,6 +279,7 @@ def assemble(work, release, runtime, size, user, *, auto_login=False, ssh=False,
     config_path.write_text(boot_config(config_path.read_text(), uart_log=uart_log,
                                        uart_console=uart_console, fan_curve=fan_curve))
     (boot / ".metadata_never_index").touch()
+    (boot / "nvram.bin").write_bytes(empty_banks())
     fat = work / "boot.cdr"
     volume(boot, fat, "BOOT", "MS-DOS FAT32", BOOT)
     isc = work / "isc.raw"

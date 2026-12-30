@@ -89,6 +89,20 @@ def panic_log(work):
     return run(image, "virt", b"PASS panic log kept once\n", 10, "-m", "1G")
 
 
+def sleep(work):
+    image, guest = work / "shim.elf", work / "guest.elf"
+    subprocess.run([*compiler, "-Os", "-Wall", "-Wextra", "-Werror", "-DTARGET_PI5", "-DGICD_BASE=0x08000000",
+                    "-DGICC_BASE=0x08010000", "-DPOWER_BASE=0x5f000000", "-DCORE_AFFINITY_SHIFT=0", "-T", shim / "resident.ld",
+                    "-Wl,--defsym=resident_base=0x40080000,--defsym=resident_bytes=65536",
+                    shim / "cpu.S", shim / "el2.c", "-o", image], check=True)
+    # KERNEL_ENTRY_PA of the shim
+    subprocess.run([*compiler, "-O2", "-Wall", "-Wextra", "-Werror", "-mstrict-align", "-I", shim,
+                    "-Wl,--section-start=.entry=0x45ed0480,-Ttext=0x45ed1000,--no-warn-rwx-segments",
+                    tests / "sleep.c", "-o", guest], check=True)
+    return run(image, "virt,virtualization=on,gic-version=2", b"PASS core off, suspend and wake\n", 20,
+               "-smp", "4", "-m", "512", "-device", f"loader,file={guest}")
+
+
 with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor() as pool:
-    for result in pool.map(lambda test: test(Path(directory)), (entry, fast_path, emulation, device_memory, panic_log)):
+    for result in pool.map(lambda test: test(Path(directory)), (entry, fast_path, emulation, device_memory, panic_log, sleep)):
         print(result)

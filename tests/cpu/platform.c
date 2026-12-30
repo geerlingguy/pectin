@@ -60,11 +60,14 @@ static void firmware(void) {
         else assert(c.action == Reply && c.value == (uint64_t)-2);
     }
     assert(wake_result(-4) == 0 && wake_result(-3) == (uint64_t)-3 && !wake_result(0));
-    const uint64_t ids[] = {CPU_ON64, SYSTEM_RESET, SYSTEM_OFF, 0x84000003, 0x84000012};
-    for (unsigned i = 0; i < 5; ++i) {
-        struct power_call f = power_request(0x8400000a, ids[i], 4);
-        assert(f.action == Reply && f.value == (i < 3 ? 0 : UINT64_MAX));
-        if (i) assert(power_request(ids[i], 0, 4).action == (i < 3 ? PowerDown : Unknown));
+    const struct { uint64_t id; enum action action; } calls[] = {
+        {CPU_ON64, Reply}, {SYSTEM_RESET, PowerDown}, {SYSTEM_OFF, PowerDown}, {CPU_OFF, Park},
+        {SYSTEM_SUSPEND64, Suspend}, {0x84000003, Unknown}, {0x84000012, Unknown},
+    };
+    for (unsigned i = 0; i < sizeof calls / sizeof *calls; ++i) {
+        struct power_call f = power_request(0x8400000a, calls[i].id, 4);
+        assert(f.action == Reply && f.value == (calls[i].action == Unknown ? UINT64_MAX : 0));
+        assert(power_request(calls[i].id, 0, 4).action == calls[i].action);
     }
     uint16_t cnt = 0;
     for (unsigned i = 1; i < 100000; ++i)

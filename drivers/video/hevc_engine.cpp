@@ -1,4 +1,5 @@
 #include "hevc_engine.hpp"
+#include "display_iommu.hpp"
 #include "hevc_bus.hpp"
 #include "hevc_irq_bus.hpp"
 #include "vc_mailbox.hpp"
@@ -14,10 +15,10 @@ using namespace pectin;
 using hw::bus::Reg;
 using hw::bus::read;
 using hw::bus::write;
+using hw::bus::Gate;
+using hw::bus::operating;
+using hw::bus::settle;
 namespace irqbus=hw::irqbus;
-constexpr uint32_t operating=(1u<<26)|(1u<<19)|(1u<<16)|(1u<<11)|3u;
-constexpr uint32_t clear_tlb=4u, clearing=128u, shared_busy=4u;
-constexpr uint32_t c0_disabled=0x80000000u, c0_enabled=0x80000001u;
 constexpr uint32_t single=1u<<31, cap=0x8000000fu;
 constexpr uint32_t debug_c0=0x20804774u, misc_c0=0x80003ffcu;
 constexpr uint32_t enabled_hevc=0x44u, latch=0x11u;
@@ -44,19 +45,14 @@ bool die(uint32_t line) noexcept {
 }
 #define MUST(x) do { if (!(x)) return die(__LINE__); } while (0)
 
-MmioRegion isp;
 volatile uint32_t *apb=nullptr;
 uint32_t *root=nullptr, *fault=nullptr;
 uint32_t root_page=0, illegal_page=0;
 Space *current=nullptr;
 
-// No PiSP job, no peer on the shared translation cache.
-bool peaceful() noexcept {
-    // The last four bits are the minor revision: 0 on the 8 GB Pi 5, 1 on the Pi 500+.
-    if (!isp.valid() || (isp.rd32(0)&~15u)!=0x02252700u) return false;
-    for (unsigned i=0;i<2;++i) if (isp.rd32(0x14) || isp.rd32(0x10)) return false;
-    return !read(Reg::control4) && !read(Reg::control5);
-}
+// Nobody else on the shared translation cache, except the display with exactly
+// the setup of display_iommu.cpp.
+bool alone() noexcept { return display::iommu::sound() && !read(Reg::control5); }
 bool table(uint32_t *&cpu,uint32_t &page) noexcept {
     // One contiguous host page, no mapper, kept for this boot.
     auto *d=kpi_IOBufferMemoryDescriptor_withOptions(0x883u,host_page,host_page);
@@ -84,27 +80,16 @@ bool programmed() noexcept {
         read(Reg::cap)==cap && !read(Reg::start) && !read(Reg::end);
 }
 bool translating() noexcept {
-    return read(Reg::control)==operating && read(Reg::shared)==c0_enabled && programmed();
+    return read(Reg::control)==operating && read(Reg::shared)==hw::bus::shared_enabled && programmed();
 }
-// Requests a flush and waits at most 50 us for it. Done is done: being
-// descheduled meanwhile must not look like a fault, so the clock only counts
-// while the unit still reports busy.
-bool flush(Reg reg,uint32_t value,uint32_t request,uint32_t busy,uint32_t expected) noexcept {
-    write(reg,value);
-    hw::bus::barrier();
-    const uint64_t start=hw::bus::usec();
-    for (;;) {
-        const auto late=hw::bus::usec()-start>=50;      // before the read it judges
-        const auto v=read(reg);
-        if ((v&~(busy|request))!=expected) return false;    // includes every fault bit
-        if (!(v&busy)) return v==expected;
-        if (late) return false;
-    }
+// Before the first flush. The display may have switched the cache on already.
+bool cache_ready() noexcept {
+    return read(Reg::shared)==(display::iommu::cache_used() ? hw::bus::shared_enabled : hw::bus::shared_disabled);
 }
 // Shared cache first, then IOMMU2, which this also enables the first time.
 bool translate() noexcept {
-    return peaceful() && flush(Reg::shared,3u,2u,shared_busy,c0_enabled) && programmed() && peaceful() &&
-        flush(Reg::control,operating|clear_tlb,clear_tlb,clearing,operating) && translating();
+    return alone() && settle(Reg::shared,3u,2u,hw::bus::shared_busy,hw::bus::shared_enabled) && programmed() && alone() &&
+        settle(Reg::control,operating|hw::bus::clear_tlb,hw::bus::clear_tlb,hw::bus::clearing,operating) && translating();
 }
 // The firmware is asked at most once a second while jobs run.
 uint64_t asked=0;
@@ -125,6 +110,7 @@ void publish_root(const Space *s) noexcept {
     hw::bus::publish(root,host_page);
     hw::bus::barrier();
 }
+// The caller holds the gate. If this is another space, neither unit runs.
 bool select(Space &s) noexcept {
     if (current==&s) return true;
     s.reachable=true;       // before the first store, and it stays if this fails
@@ -188,7 +174,7 @@ bool bind() noexcept {
     if (on!=enabled_hevc || irqbus::read()) return false;
     // The handler and its state are static and stay registered until reboot.
     return kpi_IOService_registerInterrupt(line.nub,0,reinterpret_cast<OSObject *>(line.nub),isr,nullptr)==kIOReturnSuccess &&
-        kpi_IOService_enableInterrupt(line.nub,0)==kIOReturnSuccess && irqbus::relay(true);
+        kpi_IOService_enableInterrupt(line.nub,0)==kIOReturnSuccess && irqbus::relay(130,true);
 }
 // Writes one phase, starts it and sleeps until its interrupt.
 bool phase(const hfe_write *w,unsigned n,uint32_t wanted) noexcept {
@@ -242,7 +228,7 @@ bool suitable() noexcept {
 bool healthy() noexcept {
     mbox::Telemetry t;
     mbox::query_telemetry(t);
-    return is_bcm2712_board(t.board_rev) && t.temp_millic && t.temp_millic<75000u && !(t.throttled&0xffffu);
+    return is_bcm2712_board(t.board_rev) && t.temp_millic && t.temp_millic<75000u;
 }
 bool start() noexcept {
     if (!usable()) return false;
@@ -250,16 +236,18 @@ bool start() noexcept {
     // Up to here a refusal can be repeated later. No decoder access yet.
     if (!healthy()) return false;
     if ((!root && !table(root,root_page)) || (!fault && !table(fault,illegal_page)) ||
-        (!isp.valid() && !isp.map(0x1000880000ull,0x18u)) || !hw::bus::map_once()) return false;
+        !hw::bus::map_once()) return false;
     // Both clocks are requested once per boot. From here every failure is final.
     uint32_t version=0;
     MUST(mbox::hevc_clocks_hold(version,apb));
     MUST(version==0x202u && apb);
-    MUST(mbox::hevc_clocks_live() && peaceful());
+    MUST(mbox::hevc_clocks_live() && isp::untouched());
+    Gate g;
+    MUST(alone());
     // The exact disabled C0 state, so nobody else has ever set up IOMMU2.
     MUST(read(Reg::debug)==debug_c0 && read(Reg::misc)==misc_c0 && !read(Reg::control) && !read(Reg::shoot));
     MUST(!read(Reg::root) && !read(Reg::illegal) && !read(Reg::start));
-    MUST(read(Reg::cap)==0xfffu && read(Reg::end)==0xfffu && read(Reg::shared)==c0_disabled);
+    MUST(read(Reg::cap)==0xfffu && read(Reg::end)==0xfffu && cache_ready());
     MUST(irqbus::apb(apb,60)==0x202u);
     MUST(bind());
     // Enable translation with an empty root table: nothing is reachable.
@@ -270,8 +258,10 @@ bool start() noexcept {
     write(Reg::end,0);
     write(Reg::illegal,single|illegal_page);
     hw::bus::barrier();
-    MUST(programmed() && !read(Reg::control) && read(Reg::shared)==c0_disabled);
+    MUST(programmed() && !read(Reg::control) && cache_ready());
     MUST(translate());
+    // Only now can the camera processor reach nothing but what we map.
+    MUST(isp::start());
     __atomic_store_n(&life,running,__ATOMIC_RELEASE);
     klog("[pectin:hevc] service ready\n");
     return true;
@@ -279,6 +269,7 @@ bool start() noexcept {
 bool isolate(Space &s) noexcept {
     if (!s.reachable) return true;
     if (__atomic_load_n(&life,__ATOMIC_ACQUIRE)!=running || current!=&s) return false;
+    Gate g;
     publish_root(nullptr);
     MUST(translate());
     s.reachable=false;
@@ -286,6 +277,10 @@ bool isolate(Space &s) noexcept {
     return true;
 }
 namespace {
+bool sound() noexcept {
+    Gate g;
+    return alone() && translating() && clean();
+}
 Ran stop(uint32_t line) noexcept { (void)die(line); return Ran::dead; }
 }
 #undef MUST
@@ -294,25 +289,48 @@ Ran run(Space &s,const hfe_write (&one)[HFE_PHASE1_WRITES],const hfe_write (&two
         uint32_t commands,Took &t) noexcept {
     t={0,0,0,0};
     if (__atomic_load_n(&life,__ATOMIC_ACQUIRE)!=running) return Ran::dead;
-    // Heat, under-voltage or throttling only refuse this job. A lost clock is final.
+    // Heat only refuses this job. A lost clock is final.
     if (!mbox::hevc_clocks_live() || !fit()) { MUST(mbox::hevc_clocks_owned()); return Ran::refused; }
-    MUST(peaceful() && translating());
-    MUST(select(s));
+    {
+        Gate g;
+        MUST(alone() && translating());
+        MUST(select(s));
+    }
     MUST(irqbus::apb(apb,60)==0x202u);
     MUST(phase(one,HFE_PHASE1_WRITES,0x45u));
     const uint64_t began=line.began;
     t.entropy=micros(line.began,line.ended);
     t.status=line.status;
     MUST(line.count==commands && line.consumed<=commands);
-    MUST(peaceful() && translating() && clean());
+    MUST(sound());
     // The vendor driver treats this as a failed picture on a healthy decoder.
     if (line.consumed!=commands) return Ran::stream;
     if (!mbox::hevc_clocks_live()) { MUST(mbox::hevc_clocks_owned()); return Ran::refused; }
     MUST(phase(two,HFE_PHASE2_WRITES,0x54u));
     t.rebuild=micros(line.began,line.ended);
     t.total=micros(began,line.ended);
-    MUST(mbox::hevc_clocks_owned() && peaceful() && translating() && clean());
+    MUST(mbox::hevc_clocks_owned() && sound());
+    return Ran::done;
+}
+Ran convert(Space &s,const isp::Job &j,uint32_t &us) noexcept {
+    us=0;
+    if (__atomic_load_n(&life,__ATOMIC_ACQUIRE)!=running) return Ran::dead;
+    {
+        Gate g;
+        MUST(alone() && translating());
+        MUST(select(s));
+        MUST(translate());      // the output was just mapped
+    }
+    if (!mbox::hevc_clocks_live()) { MUST(mbox::hevc_clocks_owned()); return Ran::refused; }
+    MUST(isp::run(j,us));
+    MUST(sound());
     return Ran::done;
 }
 #undef MUST
+bool forget(Space &s) noexcept {
+    if (__atomic_load_n(&life,__ATOMIC_ACQUIRE)!=running) return false;
+    Gate g;
+    // A space that is not in force was flushed when it was replaced.
+    return current!=&s || translate() || die(__LINE__);
+}
 } // namespace pectin::hevc::engine

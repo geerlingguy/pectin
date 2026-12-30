@@ -18,6 +18,8 @@ LDR_W8_X0_104 = 0xB9406808  # first instruction of IODMACommand::complete (fActi
 STR_X1_X19_80 = 0xF9002A61  # setSpecification: fOutSeg = outSegFunc
 LDR_X9_X0_80 = 0xF9402809  # prepare: reads fOutSeg
 LDR_W8_X19_168 = 0xB940AA68  # resolveLegacyInterrupts: reads IOPCIDevice::space
+STR_X1_X0_24 = 0xF9000C01  # AppleUSBXHCIEndpoint::initWithParameters: the controller
+STR_X0_X19_56 = 0xF9001E60  # and the endpoint context
 PERFORM_OPERATION = "__ZN18IOMemoryDescriptor16performOperationEjyy"
 # performOperation's kIOMemoryIncoherentIOFlush/Store path: `cmp w1, #2; b.ne; dsb sy; mov w0, #0`.
 PERFOP_NOOP = [0x7100083F, 0x540000A1, 0xD5033F9F, 0x52800000]
@@ -35,6 +37,11 @@ DMA_BUFFER_IN_TASK = "__ZN37AppleUSBHostDMABufferMemoryDescriptor17inTaskWithOpt
 XHCI = "com.apple.driver.usb.AppleUSBXHCI"
 XHCI_PCI = "com.apple.driver.usb.AppleUSBXHCIPCI"
 HOST_FAMILY = "com.apple.iokit.IOUSBHostFamily"
+
+
+TRANSFER_EVENT = "__ZN20AppleUSBXHCIEndpoint13transferEventEPN15StandardUSBXHCI18StandardUSBXHCITRBEy"
+ENDPOINT_INIT = ("__ZN20AppleUSBXHCIEndpoint18initWithParametersEP12AppleUSBXHCIP18AppleUSBXHCIDeviceP23AppleUSBXHCICommandRing"
+                 "PKN11StandardUSB18EndpointDescriptorEPKNS6_23ConfigurationDescriptorE")
 
 
 class BranchPatch(NamedTuple):
@@ -70,6 +77,10 @@ BRANCH_PATCHES = (
     BranchPatch("__ZN15AppleUSBXHCIPCI5startEP9IOService", (BTI_C, PACIBSP), "pectin_apple_usb_xhcipci_start_hook"),
     BranchPatch("__ZN12AppleUSBXHCI17interruptOccurredEP22IOInterruptEventSourcei", (BTI_C, PACIBSP),
                 "pectin_apple_usb_interrupt_hook"),
+    BranchPatch(TRANSFER_EVENT, (BTI_C,), "pectin_apple_usb_transfer_hook"),
+    # Every control request of a kernel or DriverKit driver passes through here.
+    BranchPatch("__ZN15IOUSBHostDevice21internalDeviceRequestEP9IOServiceRN11StandardUSB13DeviceRequestEPv"
+                "P18IOMemoryDescriptorRjP19IOUSBHostCompletionj", (BTI_C,), "pectin_apple_usb_request_hook"),
     BranchPatch(PERFORM_OPERATION, (PACIBSP,), "pectin_apple_usb_perfop_hook"),
     # AppleUSBXHCITDPool::getTD obtains TRB addresses through this virtual method.
     BranchPatch("__ZN37AppleUSBHostDMABufferMemoryDescriptor18getPhysicalSegmentEyPyj", (BTI_C,),
@@ -140,6 +151,13 @@ def check_pcidevice_layout(kc: bytes, resolve_legacy: int, set_device_interrupts
         raise RuntimeError("Unexpected setDeviceInterrupts prologue")
 
 
+def check_endpoint_layout(kc: bytes, init: int) -> None:
+    """Verify the two fields of an endpoint that pectin_apple_usb_transfer reads."""
+    words = {u32(kc, init + i) for i in range(0, 0x200, 4)}
+    if not {STR_X1_X0_24, STR_X0_X19_56} <= words:
+        raise RuntimeError("AppleUSBXHCIEndpoint has another layout in this kernelcache")
+
+
 def check_perfop_noop(kc: bytes, perform_operation: int) -> None:
     """Only replace barrier-only incoherent I/O operations."""
     words = [u32(kc, perform_operation + i) for i in range(0, 0x100, 4)]
@@ -204,6 +222,7 @@ def apply(kc: bytearray, syms: dict[str, int], kext_syms: dict[str, int]) -> Non
         raise ValueError("IODMACommand::setSpecification does not match the ABI profile")
     check_iodmacommand_layout(kc, spec, syms["__ZN12IODMACommand7prepareEyybb"])
     check_pcidevice_layout(kc, syms[RESOLVE_LEGACY], syms[SET_DEVICE_INTERRUPTS])
+    check_endpoint_layout(kc, syms[ENDPOINT_INIT])
     check_perfop_noop(kc, syms[PERFORM_OPERATION])
     for p in BRANCH_PATCHES:
         site = spec if p.target == SET_SPECIFICATION else syms[p.target]

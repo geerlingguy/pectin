@@ -1,1 +1,1 @@
-console=serial0,115200 quiet root=PARTUUID={root_uuid} modules-load=dwc2,g_ether,snd-dummy
+console=serial0,115200 quiet root=PARTUUID={root_uuid} modules-load=snd-dummy

@@ -71,6 +71,20 @@ constexpr bool to_calendar(int64_t offset_usecs, uint64_t monotonic_usecs,
 
 } // namespace offset
 
+// Counts on from a base with the timer's hardware counter. That keeps running while
+// the board sleeps, as XNU expects: on waking it takes the growth of this clock over
+// mach_absolute_time for the time asleep, and mach_continuous_time only follows then.
+struct Monotonic {
+    uint64_t base_usecs{};
+    uint64_t start{};
+
+    constexpr uint64_t usecs(uint64_t ticks, uint64_t frequency) const noexcept {
+        const uint64_t passed = ticks - start;
+        return base_usecs + passed / frequency * offset::kUsecPerSec +
+               passed % frequency * offset::kUsecPerSec / frequency;
+    }
+};
+
 // The service serialises writes. A failed mailbox operation must leave
 // the previous successful time and timestamp intact for the next retry.
 template<class Firmware>

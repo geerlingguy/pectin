@@ -529,8 +529,9 @@ void test_bayer_debayer() {
         uint8_t exp_y, exp_u, exp_v;
         rgb8_to_bt601(c.r, c.g, c.b, exp_y, exp_u, exp_v);
 
-        assert(debayer_rggb10_packed_half_to_yuy2(raw.data(), src_stride, src_w, src_h,
-                                                  yuy2.data(), (src_w / 2u) * 2u));
+        IspStats stats{};
+        assert(debayer_rggb10_packed_half_to_yuy2_isp(raw.data(), src_stride, src_w, src_h, yuy2.data(),
+                                                      (src_w / 2u) * 2u, 256u, 256u, 0, stats));
         for (size_t i = 0; i < yuy2.size(); i += 4u) {
             assert(yuy2[i + 0u] == exp_y);
             assert(yuy2[i + 1u] == exp_u);
@@ -548,8 +549,11 @@ void test_bayer_debayer() {
     }
 
     /* Invalid geometry / null pointer guards */
-    assert(!debayer_rggb10_packed_half_to_yuy2(nullptr, src_stride, src_w, src_h, yuy2.data(), src_w));
-    assert(!debayer_rggb10_packed_half_to_yuy2(raw.data(), src_stride, 6u, src_h, yuy2.data(), src_w));
+    IspStats none{};
+    assert(!debayer_rggb10_packed_half_to_yuy2_isp(nullptr, src_stride, src_w, src_h, yuy2.data(), src_w,
+                                                   256u, 256u, 0, none));
+    assert(!debayer_rggb10_packed_half_to_yuy2_isp(raw.data(), src_stride, 6u, src_h, yuy2.data(), src_w,
+                                                   256u, 256u, 0, none));
     assert(!debayer_rggb10_packed_to_nv12(raw.data(), src_stride, src_w, 3u,
                                           nv12_y.data(), src_w, nv12_uv.data(), src_w));
     printf("[PASS] test_bayer_debayer\n");
@@ -798,6 +802,19 @@ void test_uvc_isp_debayer_and_ae_awb() {
     assert(yuy2[0] == static_cast<uint8_t>(exp_y + 16u));
     assert(yuy2[1] == exp_u && yuy2[3] == exp_v);
 
+    /* The half-size picture gets the same colors and measures the same scene. */
+    fill_rggb10_packed_patch(raw, stride, w, h, 60u, 100u, 80u);
+    IspStats half{};
+    std::vector<uint8_t> small(w * h / 2u, 0u);
+    assert(debayer_rggb10_packed_to_yuy2_isp(raw.data(), stride, w, h, yuy2.data(), w * 2u,
+                                             427u, 320u, 16, stats));
+    assert(debayer_rggb10_packed_half_to_yuy2_isp(raw.data(), stride, w, h, small.data(), w,
+                                                  427u, 320u, 16, half));
+    assert(half.samples == stats.samples && half.mean_y == stats.mean_y);
+    assert(half.mean_r == 60u && half.mean_g == 100u && half.mean_b == 80u);
+    for (size_t i = 0; i < small.size(); ++i) assert(small[i] == yuy2[i % 4u]);
+    assert(small[0] == static_cast<uint8_t>(exp_y + 16u) && small[1] == exp_u && small[3] == exp_v);
+
     /* 2. AE dark scene -> ramps exposure up, then ramps gain up */
     AeAwbController ctrl{};
     ctrl.reset(1763u);
@@ -841,6 +858,34 @@ void test_uvc_isp_debayer_and_ae_awb() {
            ctrl.r_gain_x256, ctrl.b_gain_x256);
 }
 
+void test_uvc_next_picture() {
+    const uint32_t w = 64u, h = 32u;
+    const uint32_t stride = compute_csi_packed_stride(w, 10u);
+    std::vector<uint8_t> raw;
+    fill_rggb10_packed_patch(raw, stride, w, h, 60u, 100u, 80u);
+    const RawFrame live{raw.data(), stride, w, h}, missing{nullptr, 0u, 0u, 0u};
+    IspStats stats{};
+    for (const uint32_t scale : {1u, 2u}) {
+        const PictureFormat format{w / scale, h / scale, scale == 2u, 427u, 320u, 0};
+        std::vector<uint8_t> picture(format.width * format.height * 2u, 0u), bars(picture.size());
+        uint32_t shown = 0u;
+
+        /* Color bars until the first sensor frame */
+        assert(!next_picture(missing, format, picture.data(), false, shown, stats));
+        fill_yuy2_colorbars(bars.data(), format.width, format.height, 1u);
+        assert(shown == 1u && picture == bars);
+
+        /* A later gap, or a frame of another size, repeats the last picture */
+        assert(next_picture(live, format, picture.data(), false, shown, stats) && stats.samples > 0u);
+        assert(picture != bars);
+        const auto last = picture;
+        assert(!next_picture(missing, format, picture.data(), true, shown, stats));
+        assert(!next_picture({raw.data(), stride, w / 4u, h}, format, picture.data(), true, shown, stats));
+        assert(shown == 1u && picture == last);
+    }
+    printf("[PASS] test_uvc_next_picture\n");
+}
+
 }  // namespace
 
 int main() {
@@ -852,6 +897,7 @@ int main() {
     test_uvc_ep0_state_machine();
     test_uvc_payload_framer();
     test_uvc_isp_debayer_and_ae_awb();
-    printf("[ALL PASS] RP1 CSI-2 + Option B Virtual UVC host unit tests (8/8) succeeded!\n");
+    test_uvc_next_picture();
+    printf("[ALL PASS] RP1 CSI-2 + Option B Virtual UVC host unit tests (9/9) succeeded!\n");
     return 0;
 }

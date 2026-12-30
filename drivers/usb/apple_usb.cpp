@@ -6,6 +6,7 @@
 #include "rp1_endpoint.hpp"
 #include "rp1_msi.hpp"
 #include "boot_device.hpp"
+#include "usb_sleep.hpp"
 
 namespace pectin::apple_usb {
 namespace {
@@ -62,6 +63,38 @@ bool bring_up() {
              caps.interrupters, unsigned(active.online));
     }
     return hosts[0].online || hosts[1].online;
+}
+
+// macOS suspends its keyboard and mouse driver shortly before the board sleeps. A report in between
+// is received, but nobody asks the device for the next one, so the device could not end the sleep.
+// A USB disk is written to and switched off in that time. Its events don't count.
+bool falling_asleep;
+
+// The frame counter's wraps would end every sleep within two seconds.
+IOReturn system_power(void *, void *, uint32_t type, IOService *, void *, unsigned long) noexcept {
+    const bool sleeps = type == power::will_sleep;
+    if (!sleeps && type != power::will_not_sleep && type != power::will_wake) return kIOReturnSuccess;
+    __atomic_store_n(&falling_asleep, false, __ATOMIC_RELEASE);
+    if (sleeps) ends_next_sleep(0, false);
+    for (unsigned i = 0; i < kFunctions; ++i) {
+        if (!hosts[i].online) continue;
+        xhci::host::report_wraps(hosts[i].mmio, hosts[i].usbsts - 4u, !sleeps);
+        if (type == power::will_wake && ended_sleep(kControllers[i].intid()))
+            klog("[pectin:apple-usb] xHCI%u ended the sleep\n", i);
+    }
+    __atomic_store_n(&falling_asleep, sleeps, __ATOMIC_RELEASE);
+    return kIOReturnSuccess;
+}
+
+// Every event of a controller ends the sleep: a key, a mouse click or movement, a device plugged in.
+void wake_with_usb(void *provider) {
+    static bool attempted;
+    if (__atomic_exchange_n(&attempted, true, __ATOMIC_ACQ_REL)) return;
+    bool ready = StaysOn::keep(static_cast<IOService *>(provider)) &&
+                 kpi_registerPrioritySleepWakeInterest(system_power, nullptr, nullptr);
+    for (unsigned i = 0; ready && i < kFunctions; ++i)
+        if (hosts[i].online) ready = ends_sleep(kControllers[i].intid());
+    klog("[pectin:apple-usb] USB %s\n", ready ? "stays on in sleep and ends it" : "does not end sleep");
 }
 
 // The PCI resolver publishes legacy INTA as level-triggered. Keep its GIC
@@ -138,6 +171,7 @@ extern "C" bool pectin_apple_usb_prestart(void *self, void *provider) {
     }
     if (__atomic_load_n(&init_state, __ATOMIC_ACQUIRE) != ready || !hosts[c].online) return false;
     if (!publish_interrupt(provider, kControllers[c].intid())) return false;
+    wake_with_usb(provider);
     __atomic_store_n(&hosts[c].owner, self, __ATOMIC_RELEASE);
     return true;
 }
@@ -157,6 +191,18 @@ extern "C" void pectin_apple_usb_ack_irq(void *self) {
     }
 }
 
+// Every completed transfer of an endpoint without streams
+extern "C" void pectin_apple_usb_transfer(const void *endpoint, const uint32_t *event) {
+    if (!__atomic_load_n(&falling_asleep, __ATOMIC_ACQUIRE)) return;
+    const auto *fields = static_cast<void *const *>(endpoint);
+    const void *controller = fields[3];                                // the build checks both offsets
+    const auto *context = static_cast<const uint32_t *>(fields[7]);
+    if (!context || !xhci::host::device_report(context, event)) return;
+    for (unsigned i = 0; i < kFunctions; ++i)
+        if (__atomic_load_n(&hosts[i].owner, __ATOMIC_ACQUIRE) == controller)
+            ends_next_sleep(kControllers[i].intid(), true);
+}
+
 __asm__(".pushsection .text.apple_usb_hooks,\"ax\"\n"
         ".p2align 2\n"
         ".globl pectin_apple_usb_xhcipci_start_hook\n"
@@ -172,6 +218,32 @@ __asm__(".pushsection .text.apple_usb_hooks,\"ax\"\n"
         "1:\n"
         "  ldp  x29, x30, [sp], #32\n"
         "  ret\n"
+        "\n"
+        // IOUSBHostDevice::internalDeviceRequest(client, request, ...). A SET_IDLE (0x21, 0x0a) asks a
+        // keyboard to repeat its report every few milliseconds, which would end every sleep at once.
+        // Duration 0 means only on a change (HID 1.11, 7.2.4). Bits 24 to 31 hold the duration.
+        ".globl pectin_apple_usb_request_hook\n"
+        "pectin_apple_usb_request_hook:\n"
+        "  ldr  w9, [x2]\n"
+        "  mov  w10, #0x0a21\n"
+        "  cmp  w10, w9, uxth\n"
+        "  b.ne 1f\n"
+        "  strb wzr, [x2, #3]\n"
+        "1:\n"
+        "  b    kpi_IOUSBHostDevice_internalDeviceRequest + 4\n"
+        "\n"
+        // AppleUSBXHCIEndpoint::transferEvent(event, ...)
+        ".globl pectin_apple_usb_transfer_hook\n"
+        "pectin_apple_usb_transfer_hook:\n"
+        "  stp  x29, x30, [sp, #-48]!\n"
+        "  mov  x29, sp\n"
+        "  stp  x0, x1, [sp, #16]\n"
+        "  str  x2, [sp, #32]\n"
+        "  bl   pectin_apple_usb_transfer\n"
+        "  ldp  x0, x1, [sp, #16]\n"
+        "  ldr  x2, [sp, #32]\n"
+        "  ldp  x29, x30, [sp], #48\n"
+        "  b    kpi_AppleUSBXHCIEndpoint_transferEvent + 4\n"
         "\n"
         ".globl pectin_apple_usb_interrupt_hook\n"
         "pectin_apple_usb_interrupt_hook:\n"

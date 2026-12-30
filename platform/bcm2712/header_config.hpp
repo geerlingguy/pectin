@@ -57,11 +57,16 @@ constexpr SerialGroup groups[] = {
 
 inline constexpr unsigned kI2cVector = 9u;
 inline constexpr unsigned kSpiVector = 10u;
+// I2C0 to 3 of pins that a program turns into a bus
+inline constexpr unsigned kWireVector = 11u;
+// SPI1 of pins that a program turns into a bus
+inline constexpr unsigned kShiftVector = 15u;
 
 constexpr unsigned source(unsigned vector) {
-    return vector == 0 ? 0 : vector == 1 ? 25 : vector == kI2cVector ? 8 : vector == kSpiVector ? 19 : 40 + vector;
+    return vector == 0 ? 0 : vector == 1 ? 25 : vector == kI2cVector ? 8 : vector == kSpiVector ? 19 : vector == kShiftVector ? 20 :
+           vector >= kWireVector ? vector - kWireVector + 7 : 40 + vector;
 }
-static_assert(source(kI2cVector) == 8 && source(kSpiVector) == 19);
+static_assert(source(kI2cVector) == 8 && source(kSpiVector) == 19 && source(kWireVector + 3) == 10 && source(kShiftVector) == 20);
 
 inline Config discover(firmware::Tree t, bool headerConsole,Target *targets=nullptr) {
     using namespace firmware;

@@ -388,6 +388,7 @@ static void boot(uint32_t max_transfer) {
     d.bar0.map(uint64_t(drive->bar), sizeof drive->bar);
     d.rc.map(uint64_t(drive->rc), sizeof drive->rc);
     *reinterpret_cast<uint32_t *>(drive->rc + platform::kPcieExtCfgData + 4) = 6;
+    d.where = {1, 0};
     d.db_stride_bytes = 4;
     d.timeout_ms = 1000;
     d.scratch_dma = region(4096);
@@ -407,6 +408,7 @@ static void boot(uint32_t max_transfer) {
     g_nvme_irq = driver;
     drive->thread = std::thread([d = drive] { d->run(); });
     CHECK(enable_controller_and_create_ioq(d));
+    d.has_threads = true;
     CHECK(kpi_IOCreateThread(watch_drive, driver) && kpi_IOCreateThread(finish_requests, driver));
     set_io_online(d, true);
     d.online = true;
@@ -692,6 +694,29 @@ static void shutdown() {
     for (auto &io : all) end(std::move(io));
 }
 
+// Behind a switch, an SSD without the startup partition is opened, read and closed.
+extern "C" void kpi_IOLockFree(IOLock *) { CHECK(!"the threads still use the lock"); }
+extern "C" void kpi_IOSimpleLockFree(IOSimpleLock *) { CHECK(!"the threads still use the lock"); }
+extern "C" IOReturn kpi_IOService_disableInterrupt(IOService *, int) { return kIOReturnSuccess; }
+extern "C" IOReturn kpi_IOService_unregisterInterrupt(IOService *, int) { return kIOReturnSuccess; }
+static void closed(bool fatal) {
+    uint8_t sectors[34 * kSector];
+    int memory;
+    driver->irq_nub = reinterpret_cast<IOService *>(kpi_IOBufferMemoryDescriptor_withOptions(0, 16, 16));   // any object
+    driver->prp_list_dma.desc = reinterpret_cast<IOBufferMemoryDescriptor *>(&memory);
+    if (fatal) {   // the watchdog wants to reset the drive while it is closed
+        drive->fail_reads = 2;
+        drive->reg(pr::status) = 3;
+    }
+    CHECK(raw_transfer(*driver, false, 0, 34, sectors) == !fatal);
+    for (unsigned i = 0; !fatal && i < sizeof sectors; ++i) CHECK(sectors[i] == drive->media[i]);
+    driver->prp_list_dma.desc = nullptr;   // the test's own, not to be released
+    close_drive(driver);
+    CHECK(!(drive->reg(pr::config) & 1) && !raw_transfer(*driver, false, 0, 34, sectors));
+    real_sleep(30000000000ull);
+    CHECK(!(drive->reg(pr::config) & 1) && !driver->io_online && driver->resets <= fatal);
+}
+
 int main() {
     for (uint32_t most : {4096u, 131072u, 2097152u}) {
         boot(most);
@@ -708,6 +733,12 @@ int main() {
     failure_in_a_queue();
     boot(131072);
     shutdown();
+    boot(131072);
+    closed(false);
+    for (unsigned i = 0; i < 20; ++i) {
+        boot(131072);
+        closed(true);
+    }
     boot(131072);
     errors();
     boot(131072);

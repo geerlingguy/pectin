@@ -1,5 +1,6 @@
 #include "rp1.hpp"
 #include "rp1_endpoint.hpp"
+#include "rp1_msi.hpp"
 #include "platform.hpp"
 #include "vma2_kpi.hpp"
 
@@ -79,6 +80,8 @@ bool publish(const Endpoint &ep) {
     kpi_IORegistryEntry_setPropBool(dev,"IOBuiltin",true);
     if (!kpi_IOService_attach(dev,resources) || !kpi_IOService_start(dev,resources)) return false;
     state->service=dev;
+    // USB can turn on MSI-X before this node exists. System Information reads the property.
+    if (msi::enabled()) kpi_IORegistryEntry_setPropBool(dev,"IOPCIMSIMode",true);
     kpi_IOService_registerService(dev,0);
     return true;
 }

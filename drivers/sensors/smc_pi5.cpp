@@ -218,6 +218,9 @@ void fill_key_value(const KeyDef &def, uint32_t key_count, const fan::Telemetry 
         case KeyKind::FanMode:
             out.bytes[0] = ft.manual ? 1 : 0;
             break;
+        case KeyKind::HeatLevel:
+            put_le32(out.bytes, mbox::heat_level());
+            break;
     }
 }
 
@@ -403,6 +406,19 @@ IOReturn smc_newUserClient4(void *self, task_t owning_task, void *security_id, u
     return smc_newUserClient5(self, owning_task, security_id, type, nullptr, handler);
 }
 
+/* AppleSMC::smcReadKeyWithSMC, which AppleSMCSensorDispatcher calls with room for eight bytes. */
+uint8_t smc_readKey(void *, uint32_t key, uint8_t, uint64_t size, void *value) noexcept {
+    fan::Telemetry ft{};
+    fan::query_telemetry(ft);
+    const bool has_nvme = nvme::is_online();
+    const KeyDef *def = find_key_by_code(key, has_nvme, ft);
+    if (!def || !value || size < def->data_size) return kSmcResultKeyNotFound;
+    SmcKeyData out{};
+    fill_key_value(*def, active_key_count(has_nvme, ft), ft, out);
+    if (out.result == kSmcResultSuccess) mem_copy(value, out.bytes, def->data_size);
+    return out.result;
+}
+
 bool start_smc_service(IOService *resources) noexcept {
     const int smc_krc = kpi_OSKextLoadKextWithIdentifier("com.apple.driver.AppleSMC");
     const bool has_smc_base =
@@ -454,6 +470,7 @@ bool start_smc_service(IOService *resources) noexcept {
     set_vslot(g->smc_vptr, kpi::kSlotMatchPropertyTable, smc_matchPropertyTable);
     set_vslot(g->smc_vptr, kpi::kSlotNewUserClient5, smc_newUserClient5);
     set_vslot(g->smc_vptr, kpi::kSlotNewUserClient4, smc_newUserClient4);
+    set_vslot(g->smc_vptr, kpi::kSlotSmcReadKey, smc_readKey);
 
     mem_zero(g->smc_svc, svc_size);
     auto *svc = static_cast<IOService *>(g->smc_svc);
@@ -471,6 +488,8 @@ bool start_smc_service(IOService *resources) noexcept {
     if (!kpi_IOService_attach(svc, resources)) return false;
     kpi_IOService_start(svc, resources);
     kpi_IOService_registerService(svc, 0u);
+    // AppleSMCSensorDispatcher waits for this and accepts only a subclass of AppleSMC.
+    if (has_smc_base) kpi_IOService_publishResource("AppleSMCEmbeddedResource", static_cast<OSObject *>(g->smc_svc));
     fan::Telemetry ft{};
     fan::query_telemetry(ft);
     klog("[pectin:smc] Published AppleSMC (%s, %u keys, nvme=%u fan=%u)\n",

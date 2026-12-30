@@ -12,6 +12,7 @@ constexpr unsigned intid(unsigned vector) { return 160 + vector; }
 enum class Trigger { edge, level };
 
 bool prepare(uint64_t base);
+bool enabled();
 bool route(unsigned line, unsigned vector, Trigger trigger, unsigned lines = 1);
 void acknowledge(unsigned line);
 

@@ -19,4 +19,7 @@ for port in 0 1; do
         "$work/forced" "$chip" "$port" -1
     done
 done
+"$compiler" -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -Idrivers/display \
+    tests/drivers/sink_handshake_test.cpp -o "$work/handshake"
+"$work/handshake"
 echo "PASS HDMI callback rejection, ordering and lock ownership on C0/D0 and both ports"

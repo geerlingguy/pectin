@@ -1,9 +1,378 @@
 ; ctz, clz and popcount at every width, and round. Each kernel stores its results
 ; 8 bytes apart, in the order test_bits.c expects: the four values 0, 1, the top bit
-; and 0x5A5A..., one at a time and then as two vectors of two.
+; and 0x5A5A..., one at a time and then as two vectors of two. The funnel shifts take their
+; values through air.max.u, or LLVM would calculate them before the translator sees them.
 target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
 target triple = "air64_v29-apple-macosx27.2.0"
 
+define void @bits_fshl_8(ptr addrspace(1) %out) {
+  %hi = call i8 @air.max.u.i8(i8 -17, i8 0)
+  %lo = call i8 @air.max.u.i8(i8 121, i8 0)
+  %n0 = call i8 @air.max.u.i8(i8 0, i8 0)
+  %n1 = call i8 @air.max.u.i8(i8 5, i8 0)
+  %n2 = call i8 @air.max.u.i8(i8 7, i8 0)
+  %n3 = call i8 @air.max.u.i8(i8 11, i8 0)
+  %s0 = call i8 @llvm.fshl.i8(i8 %hi, i8 %lo, i8 %n0)
+  %p0 = getelementptr i8, ptr addrspace(1) %out, i64 0
+  store i8 %s0, ptr addrspace(1) %p0, align 1
+  %s1 = call i8 @llvm.fshl.i8(i8 %hi, i8 %lo, i8 %n1)
+  %p1 = getelementptr i8, ptr addrspace(1) %out, i64 8
+  store i8 %s1, ptr addrspace(1) %p1, align 1
+  %s2 = call i8 @llvm.fshl.i8(i8 %hi, i8 %lo, i8 %n2)
+  %p2 = getelementptr i8, ptr addrspace(1) %out, i64 16
+  store i8 %s2, ptr addrspace(1) %p2, align 1
+  %s3 = call i8 @llvm.fshl.i8(i8 %hi, i8 %lo, i8 %n3)
+  %p3 = getelementptr i8, ptr addrspace(1) %out, i64 24
+  store i8 %s3, ptr addrspace(1) %p3, align 1
+  %r0 = call i8 @llvm.fshl.i8(i8 %hi, i8 %hi, i8 %n0)
+  %p4 = getelementptr i8, ptr addrspace(1) %out, i64 32
+  store i8 %r0, ptr addrspace(1) %p4, align 1
+  %r1 = call i8 @llvm.fshl.i8(i8 %hi, i8 %hi, i8 %n1)
+  %p5 = getelementptr i8, ptr addrspace(1) %out, i64 40
+  store i8 %r1, ptr addrspace(1) %p5, align 1
+  %r2 = call i8 @llvm.fshl.i8(i8 %hi, i8 %hi, i8 %n2)
+  %p6 = getelementptr i8, ptr addrspace(1) %out, i64 48
+  store i8 %r2, ptr addrspace(1) %p6, align 1
+  %r3 = call i8 @llvm.fshl.i8(i8 %hi, i8 %hi, i8 %n3)
+  %p7 = getelementptr i8, ptr addrspace(1) %out, i64 56
+  store i8 %r3, ptr addrspace(1) %p7, align 1
+  %vh = call <2 x i8> @air.max.u.v2i8(<2 x i8> <i8 -17, i8 121>, <2 x i8> zeroinitializer)
+  %vl = call <2 x i8> @air.max.u.v2i8(<2 x i8> <i8 121, i8 -17>, <2 x i8> zeroinitializer)
+  %v = call <2 x i8> @llvm.fshl.v2i8(<2 x i8> %vh, <2 x i8> %vl, <2 x i8> <i8 5, i8 7>)
+  %e0 = extractelement <2 x i8> %v, i32 0
+  %p8 = getelementptr i8, ptr addrspace(1) %out, i64 64
+  store i8 %e0, ptr addrspace(1) %p8, align 1
+  %e1 = extractelement <2 x i8> %v, i32 1
+  %p9 = getelementptr i8, ptr addrspace(1) %out, i64 72
+  store i8 %e1, ptr addrspace(1) %p9, align 1
+  ret void
+}
+
+define void @bits_fshr_8(ptr addrspace(1) %out) {
+  %hi = call i8 @air.max.u.i8(i8 -17, i8 0)
+  %lo = call i8 @air.max.u.i8(i8 121, i8 0)
+  %n0 = call i8 @air.max.u.i8(i8 0, i8 0)
+  %n1 = call i8 @air.max.u.i8(i8 5, i8 0)
+  %n2 = call i8 @air.max.u.i8(i8 7, i8 0)
+  %n3 = call i8 @air.max.u.i8(i8 11, i8 0)
+  %s0 = call i8 @llvm.fshr.i8(i8 %hi, i8 %lo, i8 %n0)
+  %p0 = getelementptr i8, ptr addrspace(1) %out, i64 0
+  store i8 %s0, ptr addrspace(1) %p0, align 1
+  %s1 = call i8 @llvm.fshr.i8(i8 %hi, i8 %lo, i8 %n1)
+  %p1 = getelementptr i8, ptr addrspace(1) %out, i64 8
+  store i8 %s1, ptr addrspace(1) %p1, align 1
+  %s2 = call i8 @llvm.fshr.i8(i8 %hi, i8 %lo, i8 %n2)
+  %p2 = getelementptr i8, ptr addrspace(1) %out, i64 16
+  store i8 %s2, ptr addrspace(1) %p2, align 1
+  %s3 = call i8 @llvm.fshr.i8(i8 %hi, i8 %lo, i8 %n3)
+  %p3 = getelementptr i8, ptr addrspace(1) %out, i64 24
+  store i8 %s3, ptr addrspace(1) %p3, align 1
+  %r0 = call i8 @llvm.fshr.i8(i8 %hi, i8 %hi, i8 %n0)
+  %p4 = getelementptr i8, ptr addrspace(1) %out, i64 32
+  store i8 %r0, ptr addrspace(1) %p4, align 1
+  %r1 = call i8 @llvm.fshr.i8(i8 %hi, i8 %hi, i8 %n1)
+  %p5 = getelementptr i8, ptr addrspace(1) %out, i64 40
+  store i8 %r1, ptr addrspace(1) %p5, align 1
+  %r2 = call i8 @llvm.fshr.i8(i8 %hi, i8 %hi, i8 %n2)
+  %p6 = getelementptr i8, ptr addrspace(1) %out, i64 48
+  store i8 %r2, ptr addrspace(1) %p6, align 1
+  %r3 = call i8 @llvm.fshr.i8(i8 %hi, i8 %hi, i8 %n3)
+  %p7 = getelementptr i8, ptr addrspace(1) %out, i64 56
+  store i8 %r3, ptr addrspace(1) %p7, align 1
+  %vh = call <2 x i8> @air.max.u.v2i8(<2 x i8> <i8 -17, i8 121>, <2 x i8> zeroinitializer)
+  %vl = call <2 x i8> @air.max.u.v2i8(<2 x i8> <i8 121, i8 -17>, <2 x i8> zeroinitializer)
+  %v = call <2 x i8> @llvm.fshr.v2i8(<2 x i8> %vh, <2 x i8> %vl, <2 x i8> <i8 5, i8 7>)
+  %e0 = extractelement <2 x i8> %v, i32 0
+  %p8 = getelementptr i8, ptr addrspace(1) %out, i64 64
+  store i8 %e0, ptr addrspace(1) %p8, align 1
+  %e1 = extractelement <2 x i8> %v, i32 1
+  %p9 = getelementptr i8, ptr addrspace(1) %out, i64 72
+  store i8 %e1, ptr addrspace(1) %p9, align 1
+  ret void
+}
+
+define void @bits_fshl_16(ptr addrspace(1) %out) {
+  %hi = call i16 @air.max.u.i16(i16 -12817, i16 0)
+  %lo = call i16 @air.max.u.i16(i16 22137, i16 0)
+  %n0 = call i16 @air.max.u.i16(i16 0, i16 0)
+  %n1 = call i16 @air.max.u.i16(i16 5, i16 0)
+  %n2 = call i16 @air.max.u.i16(i16 15, i16 0)
+  %n3 = call i16 @air.max.u.i16(i16 19, i16 0)
+  %s0 = call i16 @llvm.fshl.i16(i16 %hi, i16 %lo, i16 %n0)
+  %p0 = getelementptr i8, ptr addrspace(1) %out, i64 0
+  store i16 %s0, ptr addrspace(1) %p0, align 2
+  %s1 = call i16 @llvm.fshl.i16(i16 %hi, i16 %lo, i16 %n1)
+  %p1 = getelementptr i8, ptr addrspace(1) %out, i64 8
+  store i16 %s1, ptr addrspace(1) %p1, align 2
+  %s2 = call i16 @llvm.fshl.i16(i16 %hi, i16 %lo, i16 %n2)
+  %p2 = getelementptr i8, ptr addrspace(1) %out, i64 16
+  store i16 %s2, ptr addrspace(1) %p2, align 2
+  %s3 = call i16 @llvm.fshl.i16(i16 %hi, i16 %lo, i16 %n3)
+  %p3 = getelementptr i8, ptr addrspace(1) %out, i64 24
+  store i16 %s3, ptr addrspace(1) %p3, align 2
+  %r0 = call i16 @llvm.fshl.i16(i16 %hi, i16 %hi, i16 %n0)
+  %p4 = getelementptr i8, ptr addrspace(1) %out, i64 32
+  store i16 %r0, ptr addrspace(1) %p4, align 2
+  %r1 = call i16 @llvm.fshl.i16(i16 %hi, i16 %hi, i16 %n1)
+  %p5 = getelementptr i8, ptr addrspace(1) %out, i64 40
+  store i16 %r1, ptr addrspace(1) %p5, align 2
+  %r2 = call i16 @llvm.fshl.i16(i16 %hi, i16 %hi, i16 %n2)
+  %p6 = getelementptr i8, ptr addrspace(1) %out, i64 48
+  store i16 %r2, ptr addrspace(1) %p6, align 2
+  %r3 = call i16 @llvm.fshl.i16(i16 %hi, i16 %hi, i16 %n3)
+  %p7 = getelementptr i8, ptr addrspace(1) %out, i64 56
+  store i16 %r3, ptr addrspace(1) %p7, align 2
+  %vh = call <2 x i16> @air.max.u.v2i16(<2 x i16> <i16 -12817, i16 22137>, <2 x i16> zeroinitializer)
+  %vl = call <2 x i16> @air.max.u.v2i16(<2 x i16> <i16 22137, i16 -12817>, <2 x i16> zeroinitializer)
+  %v = call <2 x i16> @llvm.fshl.v2i16(<2 x i16> %vh, <2 x i16> %vl, <2 x i16> <i16 5, i16 15>)
+  %e0 = extractelement <2 x i16> %v, i32 0
+  %p8 = getelementptr i8, ptr addrspace(1) %out, i64 64
+  store i16 %e0, ptr addrspace(1) %p8, align 2
+  %e1 = extractelement <2 x i16> %v, i32 1
+  %p9 = getelementptr i8, ptr addrspace(1) %out, i64 72
+  store i16 %e1, ptr addrspace(1) %p9, align 2
+  ret void
+}
+
+define void @bits_fshr_16(ptr addrspace(1) %out) {
+  %hi = call i16 @air.max.u.i16(i16 -12817, i16 0)
+  %lo = call i16 @air.max.u.i16(i16 22137, i16 0)
+  %n0 = call i16 @air.max.u.i16(i16 0, i16 0)
+  %n1 = call i16 @air.max.u.i16(i16 5, i16 0)
+  %n2 = call i16 @air.max.u.i16(i16 15, i16 0)
+  %n3 = call i16 @air.max.u.i16(i16 19, i16 0)
+  %s0 = call i16 @llvm.fshr.i16(i16 %hi, i16 %lo, i16 %n0)
+  %p0 = getelementptr i8, ptr addrspace(1) %out, i64 0
+  store i16 %s0, ptr addrspace(1) %p0, align 2
+  %s1 = call i16 @llvm.fshr.i16(i16 %hi, i16 %lo, i16 %n1)
+  %p1 = getelementptr i8, ptr addrspace(1) %out, i64 8
+  store i16 %s1, ptr addrspace(1) %p1, align 2
+  %s2 = call i16 @llvm.fshr.i16(i16 %hi, i16 %lo, i16 %n2)
+  %p2 = getelementptr i8, ptr addrspace(1) %out, i64 16
+  store i16 %s2, ptr addrspace(1) %p2, align 2
+  %s3 = call i16 @llvm.fshr.i16(i16 %hi, i16 %lo, i16 %n3)
+  %p3 = getelementptr i8, ptr addrspace(1) %out, i64 24
+  store i16 %s3, ptr addrspace(1) %p3, align 2
+  %r0 = call i16 @llvm.fshr.i16(i16 %hi, i16 %hi, i16 %n0)
+  %p4 = getelementptr i8, ptr addrspace(1) %out, i64 32
+  store i16 %r0, ptr addrspace(1) %p4, align 2
+  %r1 = call i16 @llvm.fshr.i16(i16 %hi, i16 %hi, i16 %n1)
+  %p5 = getelementptr i8, ptr addrspace(1) %out, i64 40
+  store i16 %r1, ptr addrspace(1) %p5, align 2
+  %r2 = call i16 @llvm.fshr.i16(i16 %hi, i16 %hi, i16 %n2)
+  %p6 = getelementptr i8, ptr addrspace(1) %out, i64 48
+  store i16 %r2, ptr addrspace(1) %p6, align 2
+  %r3 = call i16 @llvm.fshr.i16(i16 %hi, i16 %hi, i16 %n3)
+  %p7 = getelementptr i8, ptr addrspace(1) %out, i64 56
+  store i16 %r3, ptr addrspace(1) %p7, align 2
+  %vh = call <2 x i16> @air.max.u.v2i16(<2 x i16> <i16 -12817, i16 22137>, <2 x i16> zeroinitializer)
+  %vl = call <2 x i16> @air.max.u.v2i16(<2 x i16> <i16 22137, i16 -12817>, <2 x i16> zeroinitializer)
+  %v = call <2 x i16> @llvm.fshr.v2i16(<2 x i16> %vh, <2 x i16> %vl, <2 x i16> <i16 5, i16 15>)
+  %e0 = extractelement <2 x i16> %v, i32 0
+  %p8 = getelementptr i8, ptr addrspace(1) %out, i64 64
+  store i16 %e0, ptr addrspace(1) %p8, align 2
+  %e1 = extractelement <2 x i16> %v, i32 1
+  %p9 = getelementptr i8, ptr addrspace(1) %out, i64 72
+  store i16 %e1, ptr addrspace(1) %p9, align 2
+  ret void
+}
+
+define void @bits_fshl_32(ptr addrspace(1) %out) {
+  %hi = call i32 @air.max.u.i32(i32 -1985229329, i32 0)
+  %lo = call i32 @air.max.u.i32(i32 305419897, i32 0)
+  %n0 = call i32 @air.max.u.i32(i32 0, i32 0)
+  %n1 = call i32 @air.max.u.i32(i32 5, i32 0)
+  %n2 = call i32 @air.max.u.i32(i32 31, i32 0)
+  %n3 = call i32 @air.max.u.i32(i32 35, i32 0)
+  %s0 = call i32 @llvm.fshl.i32(i32 %hi, i32 %lo, i32 %n0)
+  %p0 = getelementptr i8, ptr addrspace(1) %out, i64 0
+  store i32 %s0, ptr addrspace(1) %p0, align 4
+  %s1 = call i32 @llvm.fshl.i32(i32 %hi, i32 %lo, i32 %n1)
+  %p1 = getelementptr i8, ptr addrspace(1) %out, i64 8
+  store i32 %s1, ptr addrspace(1) %p1, align 4
+  %s2 = call i32 @llvm.fshl.i32(i32 %hi, i32 %lo, i32 %n2)
+  %p2 = getelementptr i8, ptr addrspace(1) %out, i64 16
+  store i32 %s2, ptr addrspace(1) %p2, align 4
+  %s3 = call i32 @llvm.fshl.i32(i32 %hi, i32 %lo, i32 %n3)
+  %p3 = getelementptr i8, ptr addrspace(1) %out, i64 24
+  store i32 %s3, ptr addrspace(1) %p3, align 4
+  %r0 = call i32 @llvm.fshl.i32(i32 %hi, i32 %hi, i32 %n0)
+  %p4 = getelementptr i8, ptr addrspace(1) %out, i64 32
+  store i32 %r0, ptr addrspace(1) %p4, align 4
+  %r1 = call i32 @llvm.fshl.i32(i32 %hi, i32 %hi, i32 %n1)
+  %p5 = getelementptr i8, ptr addrspace(1) %out, i64 40
+  store i32 %r1, ptr addrspace(1) %p5, align 4
+  %r2 = call i32 @llvm.fshl.i32(i32 %hi, i32 %hi, i32 %n2)
+  %p6 = getelementptr i8, ptr addrspace(1) %out, i64 48
+  store i32 %r2, ptr addrspace(1) %p6, align 4
+  %r3 = call i32 @llvm.fshl.i32(i32 %hi, i32 %hi, i32 %n3)
+  %p7 = getelementptr i8, ptr addrspace(1) %out, i64 56
+  store i32 %r3, ptr addrspace(1) %p7, align 4
+  %vh = call <2 x i32> @air.max.u.v2i32(<2 x i32> <i32 -1985229329, i32 305419897>, <2 x i32> zeroinitializer)
+  %vl = call <2 x i32> @air.max.u.v2i32(<2 x i32> <i32 305419897, i32 -1985229329>, <2 x i32> zeroinitializer)
+  %v = call <2 x i32> @llvm.fshl.v2i32(<2 x i32> %vh, <2 x i32> %vl, <2 x i32> <i32 5, i32 31>)
+  %e0 = extractelement <2 x i32> %v, i32 0
+  %p8 = getelementptr i8, ptr addrspace(1) %out, i64 64
+  store i32 %e0, ptr addrspace(1) %p8, align 4
+  %e1 = extractelement <2 x i32> %v, i32 1
+  %p9 = getelementptr i8, ptr addrspace(1) %out, i64 72
+  store i32 %e1, ptr addrspace(1) %p9, align 4
+  ret void
+}
+
+define void @bits_fshr_32(ptr addrspace(1) %out) {
+  %hi = call i32 @air.max.u.i32(i32 -1985229329, i32 0)
+  %lo = call i32 @air.max.u.i32(i32 305419897, i32 0)
+  %n0 = call i32 @air.max.u.i32(i32 0, i32 0)
+  %n1 = call i32 @air.max.u.i32(i32 5, i32 0)
+  %n2 = call i32 @air.max.u.i32(i32 31, i32 0)
+  %n3 = call i32 @air.max.u.i32(i32 35, i32 0)
+  %s0 = call i32 @llvm.fshr.i32(i32 %hi, i32 %lo, i32 %n0)
+  %p0 = getelementptr i8, ptr addrspace(1) %out, i64 0
+  store i32 %s0, ptr addrspace(1) %p0, align 4
+  %s1 = call i32 @llvm.fshr.i32(i32 %hi, i32 %lo, i32 %n1)
+  %p1 = getelementptr i8, ptr addrspace(1) %out, i64 8
+  store i32 %s1, ptr addrspace(1) %p1, align 4
+  %s2 = call i32 @llvm.fshr.i32(i32 %hi, i32 %lo, i32 %n2)
+  %p2 = getelementptr i8, ptr addrspace(1) %out, i64 16
+  store i32 %s2, ptr addrspace(1) %p2, align 4
+  %s3 = call i32 @llvm.fshr.i32(i32 %hi, i32 %lo, i32 %n3)
+  %p3 = getelementptr i8, ptr addrspace(1) %out, i64 24
+  store i32 %s3, ptr addrspace(1) %p3, align 4
+  %r0 = call i32 @llvm.fshr.i32(i32 %hi, i32 %hi, i32 %n0)
+  %p4 = getelementptr i8, ptr addrspace(1) %out, i64 32
+  store i32 %r0, ptr addrspace(1) %p4, align 4
+  %r1 = call i32 @llvm.fshr.i32(i32 %hi, i32 %hi, i32 %n1)
+  %p5 = getelementptr i8, ptr addrspace(1) %out, i64 40
+  store i32 %r1, ptr addrspace(1) %p5, align 4
+  %r2 = call i32 @llvm.fshr.i32(i32 %hi, i32 %hi, i32 %n2)
+  %p6 = getelementptr i8, ptr addrspace(1) %out, i64 48
+  store i32 %r2, ptr addrspace(1) %p6, align 4
+  %r3 = call i32 @llvm.fshr.i32(i32 %hi, i32 %hi, i32 %n3)
+  %p7 = getelementptr i8, ptr addrspace(1) %out, i64 56
+  store i32 %r3, ptr addrspace(1) %p7, align 4
+  %vh = call <2 x i32> @air.max.u.v2i32(<2 x i32> <i32 -1985229329, i32 305419897>, <2 x i32> zeroinitializer)
+  %vl = call <2 x i32> @air.max.u.v2i32(<2 x i32> <i32 305419897, i32 -1985229329>, <2 x i32> zeroinitializer)
+  %v = call <2 x i32> @llvm.fshr.v2i32(<2 x i32> %vh, <2 x i32> %vl, <2 x i32> <i32 5, i32 31>)
+  %e0 = extractelement <2 x i32> %v, i32 0
+  %p8 = getelementptr i8, ptr addrspace(1) %out, i64 64
+  store i32 %e0, ptr addrspace(1) %p8, align 4
+  %e1 = extractelement <2 x i32> %v, i32 1
+  %p9 = getelementptr i8, ptr addrspace(1) %out, i64 72
+  store i32 %e1, ptr addrspace(1) %p9, align 4
+  ret void
+}
+
+define void @bits_fshl_64(ptr addrspace(1) %out) {
+  %hi = call i64 @air.max.u.i64(i64 81985529216486895, i64 0)
+  %lo = call i64 @air.max.u.i64(i64 -1148986566933981575, i64 0)
+  %n0 = call i64 @air.max.u.i64(i64 0, i64 0)
+  %n1 = call i64 @air.max.u.i64(i64 5, i64 0)
+  %n2 = call i64 @air.max.u.i64(i64 63, i64 0)
+  %n3 = call i64 @air.max.u.i64(i64 67, i64 0)
+  %s0 = call i64 @llvm.fshl.i64(i64 %hi, i64 %lo, i64 %n0)
+  %p0 = getelementptr i8, ptr addrspace(1) %out, i64 0
+  store i64 %s0, ptr addrspace(1) %p0, align 8
+  %s1 = call i64 @llvm.fshl.i64(i64 %hi, i64 %lo, i64 %n1)
+  %p1 = getelementptr i8, ptr addrspace(1) %out, i64 8
+  store i64 %s1, ptr addrspace(1) %p1, align 8
+  %s2 = call i64 @llvm.fshl.i64(i64 %hi, i64 %lo, i64 %n2)
+  %p2 = getelementptr i8, ptr addrspace(1) %out, i64 16
+  store i64 %s2, ptr addrspace(1) %p2, align 8
+  %s3 = call i64 @llvm.fshl.i64(i64 %hi, i64 %lo, i64 %n3)
+  %p3 = getelementptr i8, ptr addrspace(1) %out, i64 24
+  store i64 %s3, ptr addrspace(1) %p3, align 8
+  %r0 = call i64 @llvm.fshl.i64(i64 %hi, i64 %hi, i64 %n0)
+  %p4 = getelementptr i8, ptr addrspace(1) %out, i64 32
+  store i64 %r0, ptr addrspace(1) %p4, align 8
+  %r1 = call i64 @llvm.fshl.i64(i64 %hi, i64 %hi, i64 %n1)
+  %p5 = getelementptr i8, ptr addrspace(1) %out, i64 40
+  store i64 %r1, ptr addrspace(1) %p5, align 8
+  %r2 = call i64 @llvm.fshl.i64(i64 %hi, i64 %hi, i64 %n2)
+  %p6 = getelementptr i8, ptr addrspace(1) %out, i64 48
+  store i64 %r2, ptr addrspace(1) %p6, align 8
+  %r3 = call i64 @llvm.fshl.i64(i64 %hi, i64 %hi, i64 %n3)
+  %p7 = getelementptr i8, ptr addrspace(1) %out, i64 56
+  store i64 %r3, ptr addrspace(1) %p7, align 8
+  %vh = call <2 x i64> @air.max.u.v2i64(<2 x i64> <i64 81985529216486895, i64 -1148986566933981575>, <2 x i64> zeroinitializer)
+  %vl = call <2 x i64> @air.max.u.v2i64(<2 x i64> <i64 -1148986566933981575, i64 81985529216486895>, <2 x i64> zeroinitializer)
+  %v = call <2 x i64> @llvm.fshl.v2i64(<2 x i64> %vh, <2 x i64> %vl, <2 x i64> <i64 5, i64 63>)
+  %e0 = extractelement <2 x i64> %v, i32 0
+  %p8 = getelementptr i8, ptr addrspace(1) %out, i64 64
+  store i64 %e0, ptr addrspace(1) %p8, align 8
+  %e1 = extractelement <2 x i64> %v, i32 1
+  %p9 = getelementptr i8, ptr addrspace(1) %out, i64 72
+  store i64 %e1, ptr addrspace(1) %p9, align 8
+  ret void
+}
+
+define void @bits_fshr_64(ptr addrspace(1) %out) {
+  %hi = call i64 @air.max.u.i64(i64 81985529216486895, i64 0)
+  %lo = call i64 @air.max.u.i64(i64 -1148986566933981575, i64 0)
+  %n0 = call i64 @air.max.u.i64(i64 0, i64 0)
+  %n1 = call i64 @air.max.u.i64(i64 5, i64 0)
+  %n2 = call i64 @air.max.u.i64(i64 63, i64 0)
+  %n3 = call i64 @air.max.u.i64(i64 67, i64 0)
+  %s0 = call i64 @llvm.fshr.i64(i64 %hi, i64 %lo, i64 %n0)
+  %p0 = getelementptr i8, ptr addrspace(1) %out, i64 0
+  store i64 %s0, ptr addrspace(1) %p0, align 8
+  %s1 = call i64 @llvm.fshr.i64(i64 %hi, i64 %lo, i64 %n1)
+  %p1 = getelementptr i8, ptr addrspace(1) %out, i64 8
+  store i64 %s1, ptr addrspace(1) %p1, align 8
+  %s2 = call i64 @llvm.fshr.i64(i64 %hi, i64 %lo, i64 %n2)
+  %p2 = getelementptr i8, ptr addrspace(1) %out, i64 16
+  store i64 %s2, ptr addrspace(1) %p2, align 8
+  %s3 = call i64 @llvm.fshr.i64(i64 %hi, i64 %lo, i64 %n3)
+  %p3 = getelementptr i8, ptr addrspace(1) %out, i64 24
+  store i64 %s3, ptr addrspace(1) %p3, align 8
+  %r0 = call i64 @llvm.fshr.i64(i64 %hi, i64 %hi, i64 %n0)
+  %p4 = getelementptr i8, ptr addrspace(1) %out, i64 32
+  store i64 %r0, ptr addrspace(1) %p4, align 8
+  %r1 = call i64 @llvm.fshr.i64(i64 %hi, i64 %hi, i64 %n1)
+  %p5 = getelementptr i8, ptr addrspace(1) %out, i64 40
+  store i64 %r1, ptr addrspace(1) %p5, align 8
+  %r2 = call i64 @llvm.fshr.i64(i64 %hi, i64 %hi, i64 %n2)
+  %p6 = getelementptr i8, ptr addrspace(1) %out, i64 48
+  store i64 %r2, ptr addrspace(1) %p6, align 8
+  %r3 = call i64 @llvm.fshr.i64(i64 %hi, i64 %hi, i64 %n3)
+  %p7 = getelementptr i8, ptr addrspace(1) %out, i64 56
+  store i64 %r3, ptr addrspace(1) %p7, align 8
+  %vh = call <2 x i64> @air.max.u.v2i64(<2 x i64> <i64 81985529216486895, i64 -1148986566933981575>, <2 x i64> zeroinitializer)
+  %vl = call <2 x i64> @air.max.u.v2i64(<2 x i64> <i64 -1148986566933981575, i64 81985529216486895>, <2 x i64> zeroinitializer)
+  %v = call <2 x i64> @llvm.fshr.v2i64(<2 x i64> %vh, <2 x i64> %vl, <2 x i64> <i64 5, i64 63>)
+  %e0 = extractelement <2 x i64> %v, i32 0
+  %p8 = getelementptr i8, ptr addrspace(1) %out, i64 64
+  store i64 %e0, ptr addrspace(1) %p8, align 8
+  %e1 = extractelement <2 x i64> %v, i32 1
+  %p9 = getelementptr i8, ptr addrspace(1) %out, i64 72
+  store i64 %e1, ptr addrspace(1) %p9, align 8
+  ret void
+}
+
+declare i8 @air.max.u.i8(i8, i8)
+declare <2 x i8> @air.max.u.v2i8(<2 x i8>, <2 x i8>)
+declare i8 @llvm.fshl.i8(i8, i8, i8)
+declare <2 x i8> @llvm.fshl.v2i8(<2 x i8>, <2 x i8>, <2 x i8>)
+declare i8 @llvm.fshr.i8(i8, i8, i8)
+declare <2 x i8> @llvm.fshr.v2i8(<2 x i8>, <2 x i8>, <2 x i8>)
+declare i16 @air.max.u.i16(i16, i16)
+declare <2 x i16> @air.max.u.v2i16(<2 x i16>, <2 x i16>)
+declare i16 @llvm.fshl.i16(i16, i16, i16)
+declare <2 x i16> @llvm.fshl.v2i16(<2 x i16>, <2 x i16>, <2 x i16>)
+declare i16 @llvm.fshr.i16(i16, i16, i16)
+declare <2 x i16> @llvm.fshr.v2i16(<2 x i16>, <2 x i16>, <2 x i16>)
+declare i32 @air.max.u.i32(i32, i32)
+declare <2 x i32> @air.max.u.v2i32(<2 x i32>, <2 x i32>)
+declare i32 @llvm.fshl.i32(i32, i32, i32)
+declare <2 x i32> @llvm.fshl.v2i32(<2 x i32>, <2 x i32>, <2 x i32>)
+declare i32 @llvm.fshr.i32(i32, i32, i32)
+declare <2 x i32> @llvm.fshr.v2i32(<2 x i32>, <2 x i32>, <2 x i32>)
+declare i64 @air.max.u.i64(i64, i64)
+declare <2 x i64> @air.max.u.v2i64(<2 x i64>, <2 x i64>)
+declare i64 @llvm.fshl.i64(i64, i64, i64)
+declare <2 x i64> @llvm.fshl.v2i64(<2 x i64>, <2 x i64>, <2 x i64>)
+declare i64 @llvm.fshr.i64(i64, i64, i64)
+declare <2 x i64> @llvm.fshr.v2i64(<2 x i64>, <2 x i64>, <2 x i64>)
 declare <2 x i16> @air.clz.v2i16(<2 x i16>)
 declare <2 x i16> @air.ctz.v2i16(<2 x i16>)
 declare <2 x i16> @air.popcount.v2i16(<2 x i16>)
@@ -435,7 +804,7 @@ define void @bits_round_f16(ptr addrspace(1) %out) {
   ret void
 }
 
-!air.kernel = !{!101, !102, !103, !104, !105, !106, !107, !108, !109, !110, !111, !112, !113, !114}
+!air.kernel = !{!101, !102, !103, !104, !105, !106, !107, !108, !109, !110, !111, !112, !113, !114, !157, !161, !165, !169, !173, !177, !181, !185}
 
 !101 = !{ptr @bits_ctz_8, !115, !116}
 !115 = !{}
@@ -493,3 +862,35 @@ define void @bits_round_f16(ptr addrspace(1) %out) {
 !154 = !{}
 !155 = !{!156}
 !156 = !{i32 0, !"air.buffer", !"air.buffer_size", i32 4096, !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"ptr"}
+!157 = !{ptr @bits_fshl_8, !158, !159}
+!158 = !{}
+!159 = !{!160}
+!160 = !{i32 0, !"air.buffer", !"air.buffer_size", i32 4096, !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"ptr"}
+!161 = !{ptr @bits_fshr_8, !162, !163}
+!162 = !{}
+!163 = !{!164}
+!164 = !{i32 0, !"air.buffer", !"air.buffer_size", i32 4096, !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"ptr"}
+!165 = !{ptr @bits_fshl_16, !166, !167}
+!166 = !{}
+!167 = !{!168}
+!168 = !{i32 0, !"air.buffer", !"air.buffer_size", i32 4096, !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"ptr"}
+!169 = !{ptr @bits_fshr_16, !170, !171}
+!170 = !{}
+!171 = !{!172}
+!172 = !{i32 0, !"air.buffer", !"air.buffer_size", i32 4096, !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"ptr"}
+!173 = !{ptr @bits_fshl_32, !174, !175}
+!174 = !{}
+!175 = !{!176}
+!176 = !{i32 0, !"air.buffer", !"air.buffer_size", i32 4096, !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"ptr"}
+!177 = !{ptr @bits_fshr_32, !178, !179}
+!178 = !{}
+!179 = !{!180}
+!180 = !{i32 0, !"air.buffer", !"air.buffer_size", i32 4096, !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"ptr"}
+!181 = !{ptr @bits_fshl_64, !182, !183}
+!182 = !{}
+!183 = !{!184}
+!184 = !{i32 0, !"air.buffer", !"air.buffer_size", i32 4096, !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"ptr"}
+!185 = !{ptr @bits_fshr_64, !186, !187}
+!186 = !{}
+!187 = !{!188}
+!188 = !{i32 0, !"air.buffer", !"air.buffer_size", i32 4096, !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"ptr"}

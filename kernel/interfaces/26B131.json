@@ -16,12 +16,20 @@
       "count": 77,
       "methods": {
         "kSlotMdGetLength": [62, "__ZNK18IOMemoryDescriptor9getLengthEv"],
-        "kSlotMdGetPhysicalSegment": [43, "__ZN25IOGeneralMemoryDescriptor18getPhysicalSegmentEyPyj"]
+        "kSlotMdGetPhysicalSegment": [43, "__ZN25IOGeneralMemoryDescriptor18getPhysicalSegmentEyPyj"],
+        "kSlotMdPrepare": [67, "__ZN25IOGeneralMemoryDescriptor7prepareEj"],
+        "kSlotMdComplete": [68, "__ZN25IOGeneralMemoryDescriptor8completeEj"]
       }
     },
     "__ZTV8AppleSMC": {
       "count": 311,
       "constant": "kVtableSlotsAppleSMC"
+    },
+    "__ZTV20AppleSMCKeysEndpoint": {
+      "count": 311,
+      "methods": {
+        "kSlotSmcReadKey": [277, "__ZN20AppleSMCKeysEndpoint17smcReadKeyWithSMCEjhyPv"]
+      }
     },
     "__ZTV19AppleUSBAudioEngine": {
       "count": 435,
@@ -34,7 +42,18 @@
       "count": 385,
       "constant": "kVtableSlotsAppleUSBHostController",
       "methods": {
+        "kSlotUsbHcLowerPower": [286, "__ZN22AppleUSBHostController20lowerOnePowerStateToEm"],
+        "kSlotUsbHcRaisePower": [287, "__ZN22AppleUSBHostController20raiseOnePowerStateToEm"],
         "kSlotUsbHcCreatePorts": [360, "__ZN22AppleUSBHostController11createPortsEv"]
+      }
+    },
+    "__ZTV24AppleUSB20HostController": {
+      "count": 391,
+      "constant": "kVtableSlotsAppleUSB20HostController",
+      "methods": {
+        "kSlotUsbHc20SetRoute": [386, "__ZN24AppleUSB20HostController28setupSplitTransactionRoutingEtjtj"],
+        "kSlotUsbHc20CreateAddressPipe": [388, "___cxa_pure_virtual"],
+        "kSlotUsbHc20AddressInUse": [390, "___cxa_pure_virtual"]
       }
     },
     "__ZTV16AppleUSBHostPort": {
@@ -44,11 +63,17 @@
     "__ZTV17AppleUSBIORequest": {
       "count": 85,
       "methods": {
+        "kSlotUsbReqUpdate": [43, "__ZN17AppleUSBIORequest6updateEv"],
         "kSlotUsbReqComplete": [45, "__ZN17AppleUSBIORequest8completeEv"],
         "kSlotUsbReqCancel": [46, "__ZN17AppleUSBIORequest6cancelEv"],
         "kSlotUsbReqGetBuffer": [48, "__ZNK17AppleUSBIORequest9getBufferEv"],
+        "kSlotUsbReqGetTimeout": [49, "__ZNK17AppleUSBIORequest20getCompletionTimeoutEv"],
         "kSlotUsbReqGetIOLength": [50, "__ZNK17AppleUSBIORequest11getIOLengthEv"],
+        "kSlotUsbReqGetClient": [51, "__ZNK17AppleUSBIORequest9getClientEv"],
         "kSlotUsbReqGetRequest": [52, "__ZNK17AppleUSBIORequest10getRequestEv"],
+        "kSlotUsbReqGetStartFrame": [53, "__ZNK17AppleUSBIORequest13getStartFrameEv"],
+        "kSlotUsbReqGetTransactions": [54, "__ZNK17AppleUSBIORequest18getTransactionListEv"],
+        "kSlotUsbReqGetNumTransactions": [55, "__ZNK17AppleUSBIORequest18getNumTransactionsEv"],
         "kSlotUsbReqSetStatus": [56, "__ZN17AppleUSBIORequest9setStatusEi"],
         "kSlotUsbReqSetBytesTransferred": [57, "__ZN17AppleUSBIORequest19setBytesTransferredEj"],
         "kSlotUsbReqSetTimeStamp": [58, "__ZN17AppleUSBIORequest12setTimeStampEy"],
@@ -227,7 +252,8 @@
       "constant": "kVtableSlotsIONVRAMController",
       "methods": {
         "kSlotNvramRegisterService": [188, "__ZN17IONVRAMController15registerServiceEj"],
-        "kSlotNvramSync": [272, "__ZN17IONVRAMController4syncEv"],
+        "kSlotNvramSelect": [273, "__ZN17IONVRAMController6selectEj"],
+        "kSlotNvramEraseBank": [274, "__ZN17IONVRAMController9eraseBankEv"],
         "kSlotNvramRead": [275, "___cxa_pure_virtual"],
         "kSlotNvramWrite": [276, "___cxa_pure_virtual"]
       }
@@ -248,6 +274,8 @@
         "kSlotFree": [22, "__ZN9IOService4freeEv"],
         "kSlotConfigureReport": [137, "__ZN9IOService15configureReportEP19IOReportChannelListjPvS2_"],
         "kSlotSystemWillShutdown": [135, "__ZN9IOService18systemWillShutdownEj"],
+        "kSlotSetAggressiveness": [254, "__ZN9IOService17setAggressivenessEmm"],
+        "kSlotSetPowerState": [259, "__ZN9IOService13setPowerStateEmPS_"],
         "kSlotUpdateReport": [138, "__ZN9IOService12updateReportEP19IOReportChannelListjPvS2_"],
         "kSlotStart": [190, "__ZN9IOService5startEPS_"],
         "kSlotStop": [191, "__ZN9IOService4stopEPS_"],

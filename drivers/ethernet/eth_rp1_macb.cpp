@@ -3,7 +3,7 @@
  *
  * Architecture:
  *   - Direct RP1 Cadence GEM (rev 0x00070109 @ 0x1f00100000) 64-bit Scatter-Gather DMA
- *   - 512-slot RX ring with 2 KiB XNU mbuf clusters and 512 TX descriptors
+ *   - 512-slot RX ring with 2 KiB XNU mbuf clusters and 512 TX descriptors, jumbo frames over several slots
  *   - True zero-copy RX & scatter-gather TX directly via mbuf_data_to_physical()
  *   - Hardware IPv4/TCP/UDP/IPv6 TX & RX checksum offload (TXCOEN + RXCOEN + RBOF=2)
  *   - Line-rate RP1 AXI pipelining (GEM_AMP = 0x00010808: ar2r=8, aw2w=8, aw2b_fill=1)
@@ -16,11 +16,12 @@
 #include "eth_rp1_macb.hpp"
 #include "packets.hpp"
 #include "interface.hpp"
-#include "queue_memory.hpp"
+#include "wake.hpp"
 #include "boot_device.hpp"
 #include "rp1.hpp"
 #include "rp1_msi.hpp"
 #include "platform.hpp"
+#include "usb_sleep.hpp"
 #include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
 
@@ -28,6 +29,7 @@ namespace pectin::eth {
 
 namespace {
 
+inline constexpr uint32_t kIntid         = rp1::msi::intid(rp1::msi::ethVector);
 inline constexpr uint32_t kDefaultPhyAddr = 1u;  /* Pi 5: ethernet-phy@1; CM5 IO: ethernet-phy@0 */
 uint32_t g_phy_addr                      = kDefaultPhyAddr;
 inline constexpr uint32_t kRxRingSize    = 512u; /* 512 * 16B = 8 KiB (uncached ml_io_map ring) */
@@ -58,6 +60,7 @@ inline constexpr uint32_t kIsrRovr       = 1u << 10;
 inline constexpr uint32_t kRxIrqs        = kIsrRcomp | kIsrRxubr | kIsrRovr;
 inline constexpr uint32_t kTxIrqs        = kIsrTcomp | kIsrTxubr;
 
+inline constexpr uint32_t kRegJml        = 0x0048u; /* Jumbo Max Length */
 inline constexpr uint32_t kRegAmp        = 0x0054u; /* AXI Max Pipeline */
 inline constexpr uint32_t kRegHrb        = 0x0080u; /* Multicast Hash Bottom */
 inline constexpr uint32_t kRegHrt        = 0x0084u; /* Multicast Hash Top */
@@ -178,6 +181,7 @@ inline constexpr uint16_t kIffRunning        = 0x0040u;
 inline constexpr uint16_t kIffSimplex        = 0x0800u;
 inline constexpr uint16_t kIffMulticast      = 0x8000u;
 inline constexpr uint32_t kMbufDontWait      = 1u;
+inline constexpr uint32_t kMbufPkthdr        = 2u;
 inline constexpr uint32_t kIfnetCsumIp       = 0x00000001u;
 inline constexpr uint32_t kIfnetCsumTcp      = 0x00000002u;
 inline constexpr uint32_t kIfnetCsumUdp      = 0x00000004u;
@@ -220,6 +224,9 @@ struct DriverState {
     IOLock *rx_lock;       /* one reader of the receive ring at a time */
     bool rx_polled;        /* XNU polls the receive ring and its interrupts stay off (rx_lock) */
     bool irq_pending;      /* the GEM interrupted since the worker last armed it (irq_lock) */
+    bool asleep;           /* the GEM only looks for magic packets (written under irq_lock) */
+    bool resting;          /* the worker has noticed that and leaves the GEM alone (irq_lock) */
+    bool armed;            /* the next interrupt can only be a magic packet */
     uint64_t irqs;
     uint64_t dma_hi_mask;  /* 0x10_0000_0000ULL (64 GiB hole-free RC_BAR4) */
     uint64_t rp1_bar1_pa;  /* Live RP1 BAR1 CPU physical base (0x1c_0000_0000 or 0x1f_0000_0000) */
@@ -268,6 +275,7 @@ struct DriverState {
 DriverState *g_drv = nullptr;
 /* Selected once on the serialized bring-up path, before publishing en0. */
 uint8_t g_boot_mac[6]{};
+bool g_wake_on_lan = false;   // macOS can pass the setting before the driver has started
 bool g_boot_mac_valid = false;
 
 bool cache_boot_mac(const uint8_t mac[6], const char *source) noexcept {
@@ -321,7 +329,8 @@ void write_mac_hw(const uint8_t mac[6]) noexcept {
 }
 
 void apply_mac_link_config(uint32_t speed_mbps, bool fdx, bool promisc) noexcept {
-    g_drv->mmio.wr32(kRegNcfgr, gem::configuration({speed_mbps, fdx, g_drv->flow}, promisc));
+    g_drv->mmio.wr32(kRegNcfgr, gem::configuration({speed_mbps, fdx, g_drv->flow}, promisc,
+                                                    g_drv->mtu > 1500u));
 }
 
 /* An MDIO read with nobody driving MDIO (PHY absent / held in reset) returns 0xFFFF. */
@@ -691,6 +700,8 @@ void rearm_rx(uint32_t slot) noexcept {
 bool init_rings() noexcept {
     static_assert(kRxRingSize * sizeof(gem::Descriptor) <= kHostPageSize);
     static_assert(kTxRingSize * sizeof(gem::Descriptor) <= kHostPageSize);
+    static_assert(gem::max_frame <= kHostPageSize);   // the linear copy
+    static_assert((gem::jumbo_length + kRxBufOffset + kRxBufSize - 1) / kRxBufSize == gem::max_buffers);
     RingMemory memory;
     void *mapped[gem::page_count]{};
     if (!gem::allocate_pages(memory, g_drv->owners, mapped, g_drv->physical)) return false;
@@ -758,32 +769,56 @@ struct InputBatch {
 
     void acquire() const { platform::dsb_ld(); }
 
-    void recycle(unsigned slot, bool complete) {
+    void recycle(unsigned slot, unsigned count, bool complete) {
         if (complete) {
             ++driver.rx_drops;
             ++stats.dropped;
         } else {
             ++stats.errors_in;
         }
-        rearm_rx(slot);
+        for (; count; --count, slot = (slot + 1) & RxRing::mask) rearm_rx(slot);
     }
 
-    bool deliver(unsigned slot, unsigned length, gem::Checksum checked) {
-        uint64_t address = 0;
-        mbuf_t replacement = alloc_rx_mbuf(&address);
-        if (!replacement) return false;
-        mbuf_t packet = driver.rx_mbufs[slot];
+    // Put a new buffer in the slot and return the filled one.
+    mbuf_t take(unsigned slot, mbuf_t replacement, uint64_t address) {
+        mbuf_t filled = driver.rx_mbufs[slot];
         driver.rx_mbufs[slot] = replacement;
         arm_rx_desc(slot, address);
+        return filled;
+    }
+
+    bool deliver(unsigned slot, unsigned count, unsigned length, gem::Checksum checked) {
+        mbuf_t replacements[gem::max_buffers];
+        uint64_t addresses[gem::max_buffers];
+        for (unsigned i = 0; i < count; ++i) {
+            replacements[i] = alloc_rx_mbuf(&addresses[i]);
+            if (replacements[i]) continue;
+            while (i--) kpi_mbuf_freem(replacements[i]);
+            return false;
+        }
+        mbuf_t packet = take(slot, replacements[0], addresses[0]);
 
         auto *base = static_cast<uint8_t *>(kpi_mbuf_data(packet));
-        cpu_cache_clean_inv(base, length + kRxBufOffset);
+        const unsigned held = count == 1 ? length : kRxBufSize - kRxBufOffset;
+        cpu_cache_clean_inv(base, held + kRxBufOffset);
         auto *header = base + kRxBufOffset;
         const unsigned payload = length - gem::header_bytes;
         if (driver.rx_frame_logs < kFrameLogMax)
             log_frame("RX", ++driver.rx_frame_logs, header, length, length);
         kpi_mbuf_pkthdr_setheader(packet, header);
-        kpi_mbuf_setdata(packet, header + gem::header_bytes, payload);
+        kpi_mbuf_setdata(packet, header + gem::header_bytes, held - gem::header_bytes);
+        mbuf_t end = packet;
+        for (unsigned i = 1, left = length - held; i < count; ++i) {
+            mbuf_t part = take((slot + i) & RxRing::mask, replacements[i], addresses[i]);
+            const unsigned bytes = left < kRxBufSize ? left : kRxBufSize;
+            void *data = kpi_mbuf_data(part);
+            cpu_cache_clean_inv(data, bytes);
+            kpi_mbuf_setdata(part, data, bytes);
+            kpi_mbuf_setflags_mask(part, 0u, kMbufPkthdr);   // only the first one is a packet
+            kpi_mbuf_setnext(end, part);
+            end = part;
+            left -= bytes;
+        }
         kpi_mbuf_pkthdr_setlen(packet, payload);
         kpi_mbuf_pkthdr_setrcvif(packet, driver.ifp);
         kpi_mbuf_setnextpkt(packet, nullptr);
@@ -819,7 +854,7 @@ uint32_t poll_rx_batch() noexcept {
     if (g_drv->rx_polled) return 0;
     InputBatch batch{*g_drv};
     auto count = gem::drain<kRxRingSize>(g_drv->rx_ring, g_drv->rx_tail, kRxBatchMax,
-                                         kRxBufSize - kRxBufOffset, batch);
+                                         kRxBufSize, kRxBufOffset, batch);
     batch.submit();
     return count;
 }
@@ -830,7 +865,8 @@ void macb_input_poll(ifnet_t, uint32_t, uint32_t max_count, mbuf_t *first, mbuf_
     InputBatch batch{*g_drv};
     if (g_drv->running && max_count) {
         platform::ScopedIoLock guard(g_drv->rx_lock);
-        gem::drain<kRxRingSize>(g_drv->rx_ring, g_drv->rx_tail, max_count, kRxBufSize - kRxBufOffset, batch);
+        gem::drain<kRxRingSize>(g_drv->rx_ring, g_drv->rx_tail, max_count, kRxBufSize, kRxBufOffset,
+                                batch);
         batch.check_status();
     }
     if (first) *first = batch.first;
@@ -989,6 +1025,7 @@ void configure_interface(DriverState &d, ifnet_t interface) noexcept {
     if (!update.engine) return;
     {
         platform::ScopedIoLock tx(d.tx_lock), rx(d.rx_lock);
+        if (d.asleep) return;   // set_power looks again
         if (update.running) start_engines_locked(d);
         else stop_engines_locked(d);
     }
@@ -1014,6 +1051,10 @@ errno_t macb_ioctl(ifnet_t interface, unsigned long command, void *payload) noex
             wake_worker(d);
             break;
         }
+        case iface::Operation::Limits:
+            if (!payload) return 22;
+            iface::limits(payload, d.mtu);
+            break;
         case iface::Operation::Flags:
             configure_interface(d, interface);
             break;
@@ -1026,6 +1067,8 @@ errno_t macb_ioctl(ifnet_t interface, unsigned long command, void *payload) noex
         case iface::Operation::Mtu:
             if (const unsigned size = iface::mtu(payload)) {
                 d.mtu = size;
+                apply_mac_link_config(d.speed_mbps, d.full_duplex, d.promisc);
+                update_timesync_mtu(size);
                 kpi_ifnet_set_mtu(interface, size);
             } else return 22;
             break;
@@ -1042,6 +1085,13 @@ errno_t macb_ioctl(ifnet_t interface, unsigned long command, void *payload) noex
  * ========================================================================= */
 void eth_interrupt(OSObject *, void *, IOService *, int) noexcept {
     auto &d = *g_drv;
+    if (__atomic_load_n(&d.armed, __ATOMIC_ACQUIRE)) {
+        // macOS takes this interrupt while it falls asleep, but no longer stops for it.
+        const bool matched = gem::wake::take_match(d.mmio);
+        rp1::msi::acknowledge(rp1::msi::eth);
+        if (matched) apple_usb::ends_next_sleep(kIntid, true);
+        return;
+    }
     d.mmio.wr32(kRegIdr, kRxIrqs | kTxIrqs);
     (void)d.mmio.rd32(kRegImr);   // the GEM drops its level request before RP1 re-arms the line
     rp1::msi::acknowledge(rp1::msi::eth);
@@ -1090,7 +1140,7 @@ void wake_worker(DriverState &d) noexcept {
 bool rings_have_work(const DriverState &d) noexcept {
     platform::dsb_ld();
     const bool rx = !__atomic_load_n(&d.rx_polled, __ATOMIC_ACQUIRE);
-    return (rx && (d.rx_ring[d.rx_tail].low & gem::rx_owned)) ||
+    return (rx && gem::ready<kRxRingSize>(d.rx_ring, d.rx_tail, platform::dsb_ld).slots) ||
            (d.tx_tail != d.tx_head && (d.tx_ring[d.tx_tail].status & gem::tx_owned));
 }
 
@@ -1124,11 +1174,73 @@ void wait_for_interrupt(DriverState &d, uint64_t until_us) noexcept {
     d.mmio.wr32(kRegIdr, irqs);
 }
 
+// Whether the GEM belongs to the sleep. Then waits for up to a second.
+bool rest(DriverState &d) noexcept {
+    uint64_t second = 0, now = 0;
+    kpi_nanoseconds_to_absolutetime(1000000000ULL, &second);
+    kpi_clock_get_uptime(&now);
+    int wait = kThreadAwakened;
+    const bool prev = kpi_ml_set_interrupts_enabled(false);
+    kpi_IOSimpleLockLock(d.irq_lock);
+    const bool asleep = d.resting = d.asleep;
+    if (asleep) wait = kpi_assert_wait_deadline(&d.irq_pending, kThreadUnint, now + second);
+    kpi_IOSimpleLockUnlock(d.irq_lock);
+    kpi_ml_set_interrupts_enabled(prev);
+    if (wait == kThreadWaiting) (void)kpi_thread_block(nullptr);
+    return asleep;
+}
+
+void set_asleep(DriverState &d, bool asleep) noexcept {
+    const bool prev = kpi_ml_set_interrupts_enabled(false);
+    kpi_IOSimpleLockLock(d.irq_lock);
+    d.asleep = asleep;
+    d.resting = false;
+    kpi_IOSimpleLockUnlock(d.irq_lock);
+    kpi_ml_set_interrupts_enabled(prev);
+    wake_worker(d);
+}
+
+// Give the GEM to the sleep, if the setting is on. Otherwise it keeps running and wakes nobody.
+void arm_wake(DriverState &d) noexcept {
+    if (d.asleep || !d.running || !__atomic_load_n(&g_wake_on_lan, __ATOMIC_ACQUIRE)) return;
+    set_asleep(d, true);
+    // The worker may still be talking to the PHY.
+    if (!platform::wait_us_until(200000, 50, [&] { return __atomic_load_n(&d.resting, __ATOMIC_ACQUIRE); })) {
+        set_asleep(d, false);
+        klog("[pectin:ethernet] busy, so magic packets don't end this sleep\n");
+        return;
+    }
+    platform::ScopedIoLock tx(d.tx_lock), rx(d.rx_lock);
+    stop_engines_locked(d);
+    d.mmio.wr32(kRegIdr, 0xFFFFFFFFu);
+    (void)d.mmio.rd32(kRegImr);
+    __atomic_store_n(&d.armed, true, __ATOMIC_RELEASE);
+    gem::wake::arm(d.mmio, to_rp1_dma(d.physical[gem::parked]));
+    if (!apple_usb::ends_sleep(kIntid)) klog("[pectin:ethernet] magic packets don't end this sleep\n");
+}
+
+void disarm_wake(DriverState &d) noexcept {
+    if (!d.asleep) return;
+    {
+        platform::ScopedIoLock tx(d.tx_lock), rx(d.rx_lock);
+        gem::wake::disarm(d.mmio);
+        __atomic_store_n(&d.armed, false, __ATOMIC_RELEASE);
+        (void)apple_usb::ends_sleep(kIntid, false);
+        apple_usb::ends_next_sleep(kIntid, false);   // the interrupt that ended this one
+        if (apple_usb::ended_sleep(kIntid)) klog("[pectin:ethernet] a magic packet ended the sleep\n");
+        start_engines_locked(d);
+        set_asleep(d, false);
+    }
+    configure_interface(d, d.ifp);   // it may have been turned off meanwhile
+    kpi_ifnet_start(d.ifp);
+}
+
 void interrupt_worker_thread(void *) {
     auto &d = *g_drv;
     uint64_t last_phy_us = now_usec();
     uint64_t sent = 0;
     for (;;) {
+        if (rest(d)) continue;
         const uint32_t status = d.mmio.rd32(kRegIsr);
         if (status) d.mmio.wr32(kRegIsr, status);
         const uint32_t rx_n = poll_rx_batch();
@@ -1224,7 +1336,25 @@ bool publish_interface(DriverState &d) noexcept {
     return true;
 }
 
+// Tells macOS, which then asks a Bonjour sleep proxy to send the packet when someone needs this Pi.
+void publish_wake_on_lan(DriverState &d) noexcept {
+    constexpr uint32_t magic_packet = 1;   // IFNET_WAKE_ON_MAGIC_PACKET
+    const bool on = __atomic_load_n(&g_wake_on_lan, __ATOMIC_ACQUIRE);
+    kpi_ifnet_set_wake_flags(d.ifp, on ? magic_packet : 0, magic_packet);
+}
+
 }  // namespace
+
+void set_wake_on_lan(bool on) noexcept {
+    __atomic_store_n(&g_wake_on_lan, on, __ATOMIC_RELEASE);
+    if (g_drv && g_drv->online) publish_wake_on_lan(*g_drv);
+}
+
+void set_power(bool on) noexcept {
+    if (!g_drv || !g_drv->online) return;
+    if (on) disarm_wake(*g_drv);
+    else arm_wake(*g_drv);
+}
 
 void prepare_boot_mac() noexcept {
     if (g_boot_mac_valid) return;
@@ -1371,6 +1501,7 @@ bool register_ethernet() noexcept {
     write_mac_hw(g_drv->mac);
     g_drv->mmio.wr32(kRegHrb, 0xFFFFFFFFu);
     g_drv->mmio.wr32(kRegHrt, 0xFFFFFFFFu);
+    g_drv->mmio.wr32(kRegJml, gem::jumbo_length);
 
     /* Configure GEM_NCFGR for 1000FD until the PHY reports the real result. Autoneg was just
      * restarted in phy_configure(), so the link is normally still down here; the worker
@@ -1402,6 +1533,7 @@ bool register_ethernet() noexcept {
     g_drv->mmio.wr32(kRegNcr, kNcrRun);
     g_drv->online = true;
     g_drv->last_stats_us = now_usec();
+    publish_wake_on_lan(*g_drv);
     update_timesync_link(g_drv->link_up, g_drv->speed_mbps);
     if (g_drv->link_up) post_link_event(true);
     if (!kpi_IOCreateThread(interrupt_worker_thread, nullptr)) {

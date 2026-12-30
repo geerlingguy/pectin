@@ -2,7 +2,7 @@
 /* Raspberry Pi 5 (RP1) MIPI CSI-2 Camera register definitions,
  * Synopsys DesignWare I2C polling master, Synopsys D-PHY hsfreqrange & test-bus
  * programming, multi-sensor auto-probe dispatch (IMX219, OV5647, IMX708 + DW9807,
- * IMX477, IMX296), and integer-only Bayer RGGB10 -> YUY2/NV12 debayer engine.
+ * IMX477, IMX296), and integer-only Bayer RGGB10 -> NV12 debayer engine.
  *
  * Pure freestanding C++20 header with ZERO kernelcache dependencies so identical
  * code compiles in both the ARM64 macOS 27.2.1 kext (-mgeneral-regs-only) and
@@ -934,7 +934,7 @@ inline bool probe_known_sensors(DwI2cMaster<Bus, DelayUs> &i2c, SensorProbeResul
 }
 
 /* =========================================================================
- * 7. Fast Integer-Only Bayer RGGB10 -> YUY2 (YUYV 4:2:2) & NV12 (4:2:0)
+ * 7. Fast Integer-Only Bayer RGGB10 -> NV12 (4:2:0)
  *    Safe inside ARM64 kernel (-mgeneral-regs-only, zero FP/NEON registers).
  * ========================================================================= */
 inline constexpr uint8_t clamp_u8(int32_t v) noexcept {
@@ -957,55 +957,6 @@ inline uint8_t raw10_packed_pixel_msb8(const uint8_t *row, uint32_t x) noexcept 
     const uint32_t group = x >> 2;
     const uint32_t lane = x & 3u;
     return row[group * 5u + lane];
-}
-
-/* Fast 2x2-downsampled RGGB10-packed -> YUY2 (YUYV 4:2:2).
- * Input:  src_w x src_h MIPI CSI-2 RAW10 packed (src_w must be multiple of 4, src_h even).
- * Output: (src_w/2) x (src_h/2) YUY2 (2 bytes/pixel, dst_stride >= dst_w * 2).
- * Example: IMX219 1640x1232 RAW10 -> 820x616 YUY2 (or crop 1280x720 -> 640x360) with zero
- * zipper artifacts and ~4x lower memory bandwidth! */
-inline bool debayer_rggb10_packed_half_to_yuy2(const uint8_t *src, uint32_t src_stride,
-                                               uint32_t src_w, uint32_t src_h,
-                                               uint8_t *dst_yuy2, uint32_t dst_stride) noexcept {
-    if (!src || !dst_yuy2 || (src_w & 3u) != 0u || (src_h & 1u) != 0u || src_w < 4u || src_h < 2u) {
-        return false;
-    }
-    const uint32_t dst_w = src_w >> 1;
-    const uint32_t dst_h = src_h >> 1;
-    if (dst_stride < dst_w * 2u) return false;
-
-    for (uint32_t dy = 0; dy < dst_h; ++dy) {
-        const uint8_t *r0 = src + (dy * 2u) * src_stride;
-        const uint8_t *r1 = src + (dy * 2u + 1u) * src_stride;
-        uint8_t *out = dst_yuy2 + dy * dst_stride;
-
-        for (uint32_t dx = 0; dx < dst_w; dx += 2u) {
-            const uint32_t sx = dx * 2u; /* multiple of 4 -> aligned 5-byte group! */
-            const uint32_t grp = (sx >> 2) * 5u;
-            /* Pixel 0 (2x2 RGGB quad at sx+0..1) */
-            const uint8_t r_a = r0[grp + 0u];
-            const uint8_t g_a = static_cast<uint8_t>((static_cast<uint32_t>(r0[grp + 1u]) +
-                                                      static_cast<uint32_t>(r1[grp + 0u])) >> 1);
-            const uint8_t b_a = r1[grp + 1u];
-            /* Pixel 1 (2x2 RGGB quad at sx+2..3) */
-            const uint8_t r_b = r0[grp + 2u];
-            const uint8_t g_b = static_cast<uint8_t>((static_cast<uint32_t>(r0[grp + 3u]) +
-                                                      static_cast<uint32_t>(r1[grp + 2u])) >> 1);
-            const uint8_t b_b = r1[grp + 3u];
-
-            uint8_t y0, u0, v0, y1, u1, v1;
-            rgb8_to_bt601(r_a, g_a, b_a, y0, u0, v0);
-            rgb8_to_bt601(r_b, g_b, b_b, y1, u1, v1);
-
-            const uint8_t u_avg = static_cast<uint8_t>((static_cast<uint32_t>(u0) + u1) >> 1);
-            const uint8_t v_avg = static_cast<uint8_t>((static_cast<uint32_t>(v0) + v1) >> 1);
-            out[dx * 2u + 0u] = y0;
-            out[dx * 2u + 1u] = u_avg;
-            out[dx * 2u + 2u] = y1;
-            out[dx * 2u + 3u] = v_avg;
-        }
-    }
-    return true;
 }
 
 /* Full-resolution 2x2-quad RGGB10-packed -> NV12 (Y plane + interleaved UV 4:2:0 plane).

@@ -64,6 +64,23 @@ template <class IO> Capabilities probe(IO &io, const Tuning &tuning = {}) {
     return caps;
 }
 
+// Whether a device sent data on an interrupt endpoint, as keyboards and mice do. Disks use bulk endpoints.
+// Endpoint context: xHCI 1.1 section 6.2.3, transfer event: 6.4.2.1.
+inline bool device_report(const volatile uint32_t *context, const volatile uint32_t *event) {
+    constexpr uint32_t interruptIn = 7, success = 1, shortPacket = 13;
+    const uint32_t code = event[2] >> 24;
+    return (context[1] >> 3 & 7) == interruptIn && (code == success || code == shortPacket);
+}
+
+// With this on, a running controller reports each wrap of its frame counter, about every two seconds.
+template <class IO> void report_wraps(IO &io, uint32_t command, bool on) {
+    constexpr uint32_t wrapEventEnable = 1u << 10;
+    const auto previous = io.rd32(command);
+    if (previous == ~0u) return;
+    io.wr32(command, on ? previous | wrapEventEnable : previous & ~wrapEventEnable);
+    (void)io.rd32(command);
+}
+
 template <class IO, class Delay> struct Controller {
     IO &io;
     const Capabilities &caps;

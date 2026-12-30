@@ -7,7 +7,7 @@
 
 using namespace pectin;
 
-// Each argument is <tree>:<1 if the USB-C port is on>.
+// Each argument is <tree>:<role of the USB-C port: 0 for none, 1 for device, 2 for host>.
 int main(int argc, char **argv) {
     assert(argc > 1);
     for (int i = 1; i < argc; ++i) {
@@ -19,9 +19,10 @@ int main(int argc, char **argv) {
         std::vector<uint8_t> bytes(1 << 20);
         const auto size = static_cast<uint32_t>(fread(bytes.data(), 1, bytes.size(), f));
         fclose(f);
-        const bool on = usb::port::enabled({bytes.data(), size});
-        if (on != !strcmp(expected, "1")) {
-            fprintf(stderr, "%s: got %d, expected %s\n", argv[i], on, expected);
+        const firmware::Tree tree{bytes.data(), size};
+        const bool device = usb::port::enabled(tree), host = usb::port::host(tree);
+        if (device != !strcmp(expected, "1") || host != !strcmp(expected, "2")) {
+            fprintf(stderr, "%s: got device %d and host %d, expected %s\n", argv[i], device, host, expected);
             return 1;
         }
     }

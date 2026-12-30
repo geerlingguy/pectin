@@ -25,13 +25,14 @@ bool mhk_query(const struct mhk *k, struct mh_caps *caps) {
     return !IOConnectCallStructMethod(k->conn, MH_SEL_QUERY, 0, 0, caps, &n) && n == sizeof *caps &&
         caps->version == MH_VERSION && caps->available == 1;
 }
-bool mhk_create(const struct mhk *k, size_t bytes, struct mhk_buffer *b) {
+bool mhk_create(const struct mhk *k, size_t bytes, bool map, struct mhk_buffer *b) {
     *b = (struct mhk_buffer){0};
     uint64_t in = bytes, out[3] = {0};
     uint32_t n = 3;
     if (IOConnectCallScalarMethod(k->conn, CREATE_BO, &in, 1, out, &n) || !out[0]) return false;
     b->handle = (uint32_t)out[0];
     b->size = bytes;
+    if (!map) return true;
     mach_vm_address_t at = 0;
     mach_vm_size_t size = 0;
     if (IOConnectMapMemory64(k->conn, b->handle, mach_task_self(), &at, &size, kIOMapAnywhere | kIOMapCopybackCache) ||
@@ -72,6 +73,15 @@ enum mhk_result mhk_submit(const struct mhk *k, const struct mh_job *job, uint64
         sizeof *job + job->fifo_entries * sizeof(uint64_t), serial, &n, 0, 0);
     if (!r) return n == 1 ? MHK_OK : MHK_FAILED;
     return r == kIOReturnBusy || r == kIOReturnNoResources || r == kIOReturnNoSpace ? MHK_BUSY : MHK_FAILED;
+}
+enum mhk_result mhk_convert(const struct mhk *k, const struct mh_convert *convert) {
+    kern_return_t r;
+    do {
+        uint64_t took = 0;
+        uint32_t n = 1;
+        r = IOConnectCallMethod(k->conn, MH_SEL_CONVERT, 0, 0, convert, sizeof *convert, &took, &n, 0, 0);
+    } while (r == kIOReturnAborted);        // while it waited for its turn
+    return !r ? MHK_OK : r == kIOReturnBusy ? MHK_BUSY : MHK_FAILED;
 }
 enum mh_state mhk_wait(const struct mhk *k, uint32_t session, uint64_t serial, uint32_t timeout_us, uint32_t *took_us) {
     uint64_t in[3] = {session, serial, timeout_us}, out[2] = {0};

@@ -8,7 +8,7 @@ OBJ=${1:?usage: run_nvstore_tests.sh <kext build dir, e.g. build/output/work/obj
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 /usr/bin/clang++ -std=c++20 -O1 -g -fsanitize=address,undefined -w -I "$SRC/../kernel/runtime" -I "$SRC/../platform/bcm2712" \
     -I "$SRC/../drivers/storage/sdhci" -I "$SRC/../drivers/storage" -I "$SRC/../drivers/storage/nvme" \
-    -I "$SRC/../drivers/ethernet" -I "$SRC/../drivers/display" -I "$OBJ" \
+    -I "$SRC/../drivers/ethernet" -I "$SRC/../drivers/display" -I "$SRC/../drivers/nvram" -I "$OBJ" \
     "$H/nvstore_host_test.cpp" "$SRC/../kernel/runtime/keystore_identity.cpp" "$SRC/../kernel/runtime/nvstore_ean.cpp" -o "$W/nvtest" || exit 1
 python3 -B - "$H" "$W" <<'PYEOF' || exit 1
 from pathlib import Path
@@ -44,6 +44,9 @@ def disk_image(name, parts, duplicate_root=False):
 
 disk_image("disk.img", [root, store])
 disk_image("no-store.img", [root])
+boot = [(n, "Arbitrary boot name", "C12A7328-F81F-11D2-BA4B-00A0C93EC93B", first, 1024, None) for n, first in ((1, 8192), (2, 12288))]
+disk_image("boot.img", [root, store, *boot])
+disk_image("boot-no-store.img", [root, *boot])
 disk_image("duplicate-store.img", [root, store, (8, "Duplicate", nv_type, 8192, 2008, None)])
 disk_image("duplicate-root.img", [root, store, (8, "Duplicate", m.T_APFS, 8192, 2008, None)], duplicate_root=True)
 disk_image("overlap.img", [root, store, (8, "Overlap", m.T_APFS, 80, 200, None)])
@@ -157,5 +160,17 @@ chk "power loss while noting keeps the images" "$o" "fill=0x62"
 o=$(FAIL_AT_WRITE=1 "$T" c.img note:789 note 2>&1); chk "an I/O error is reported" "$o" "NOTE write 0"
 o=$(BA_pectin_nv=0 "$T" c.img note:789 note 2>&1); chk "no store, no note" "$o" "NOTE read 0 0"
 chk "no store, no note written" "$o" "NOTE write 0"
+# NVRAM on the BOOT volume of the startup drive.
+cp boot.img c.img
+o=$(NVRAM_AT=8192 "$T" c.img 2>&1); chk "NVRAM found on the first EFI volume" "$o" "NVRAM volume 8192\+1024 on NVMe"
+if echo "$o" | grep -qE "NVRAM (volume 12288|no file)"; then echo "FAIL NVRAM search went on"; fails=$((fails+1)); fi
+o=$(NVRAM_AT=12288 "$T" c.img 2>&1); chk "NVRAM found on the second EFI volume" "$o" "NVRAM volume 12288\+1024 on NVMe"
+if echo "$o" | grep -q "NVRAM no file"; then echo "FAIL NVRAM not recognized"; fails=$((fails+1)); fi
+o=$("$T" c.img 2>&1); chk "no NVRAM file on any volume" "$o" "NVRAM no file"
+o=$("$T" t.img 2>&1); chk "no EFI volume, no NVRAM file" "$o" "NVRAM no file"
+o=$(NVRAM_AT=8192 "$T" boot-no-store.img 2>&1); chk "NVRAM without a keystore" "$o" "NVRAM volume 8192"
+chk "no keystore next to NVRAM" "$o" "store mode: VOLATILE"
+o=$(MAC=dc:a6:32:00:00:01 NVRAM_AT=8192 "$T" c.img 2>&1); chk "NVRAM moves to another board with its drive" "$o" "NVRAM volume 8192"
+o=$(MATCH_BSD=disk1s2 BA_pectin_nv_wait=5 "$T" c.img 2>&1); chk "no startup drive, no NVRAM file" "$o" "NVRAM no file"
 rm -f t.img c.img
 echo "failures: $fails"; exit $fails

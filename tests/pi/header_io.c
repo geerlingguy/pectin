@@ -80,6 +80,8 @@ static void active(io_connect_t c,io_connect_t i2c,io_connect_t spi0) {
     call(c,RP1Claim,up,0);
     usleep(1000);
     CHECK(call(c,RP1Read,pin,0).level==1);
+    RP1Reply levels=call(c,RP1Inventory,(RP1Request){0},0);
+    CHECK(levels.readable&levels.high&(1u<<17));
     level.level=1;
     call(c,RP1Watch,level,0);
     CHECK(!call(c,RP1Edges,(RP1Request){.target=17,.timeoutMs=10},0).edges);
@@ -88,6 +90,8 @@ static void active(io_connect_t c,io_connect_t i2c,io_connect_t spi0) {
     call(c,RP1Claim,(RP1Request){.target=17,.bias=RP1PullDown},0);
     usleep(1000);
     CHECK(!call(c,RP1Read,pin,0).level);
+    levels=call(c,RP1Inventory,(RP1Request){0},0);
+    CHECK((levels.readable&(1u<<17)) && !(levels.high&(1u<<17)));
     call(c,RP1Release,pin,0);
     io_connect_t other=connectController(RP1_GPIO_SERVICE);
     call(other,RP1Claim,(RP1Request){.target=17,.direction=RP1Output},0);

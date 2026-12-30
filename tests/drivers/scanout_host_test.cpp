@@ -1,6 +1,11 @@
 #include "software_frame.hpp"
 #include "cursor.hpp"
 #include "hvs_plane.hpp"
+#include "display_iommu.hpp"
+#include "film_layer.hpp"
+#include "../../graphics/metal/renderer/films.h"
+#include <cmath>
+#include <utility>
 #include "swap.hpp"
 #include "overscan.hpp"
 #include "display_bcm2712.hpp"
@@ -543,7 +548,9 @@ static void display_tints() {
         const auto clock = [&] { return now; };
         const auto owned = [&] { return owner; };
         const auto busy = [&](uint32_t) { return drawing; };
-        assert(wait(d, any, which, owned, on, busy, clock, [&](bool timer) {
+        bool film_refused = false;
+        const auto refused = [&] { return film_refused; };
+        assert(wait(d, any, which, owned, refused, on, busy, clock, [&](bool timer) {
             now += 4000;
             if (!sleeps++) { assert(!timer); d.set(0, shade(1), now); drawing = true; }
             else assert(timer);
@@ -551,9 +558,12 @@ static void display_tints() {
             return true;
         }) == Wait::found && which == 0 && sleeps == 6);
         d.show(0, 3, d.display[0].id, now);
-        assert(wait(d, any, which, owned, on, busy, clock, [&](bool timer) { assert(!timer); owner = false; return true; }) == Wait::closed);
+        assert(wait(d, any, which, owned, refused, on, busy, clock, [&](bool timer) { assert(!timer); owner = false; return true; }) == Wait::closed);
         owner = true;
-        assert(wait(d, any, which, owned, on, busy, clock, [](bool) { return false; }) == Wait::interrupted);
+        assert(wait(d, any, which, owned, refused, on, busy, clock, [](bool) { return false; }) == Wait::interrupted);
+        // A film that the display refused wakes it too, also without any new color.
+        assert(wait(d, any, which, owned, refused, on, busy, clock, [&](bool) { return film_refused = true; }) == Wait::found);
+        assert(which == pectin::display::tint::film);
     }
     // The back buffer is free only without a picture in it.
     assert(free(0, 0));
@@ -739,7 +749,416 @@ static void text_console() {
     assert(requests == before);
 }
 
+// One display list as the hardware walks it: the words between the planes must chain up to the end.
+struct Lists {
+    static constexpr unsigned words = 48;
+    uint32_t memory[3][words]{};
+    unsigned live = 0, armed = 0;
+    pectin::display::film::Layers layers{};
+    pectin::display::film::Picture picture{};
+    pectin::display::film::Windows windows{};
+    uint32_t surface[3]{};      // whose picture each window holds
+    pectin::display::cursor::Snapshot pointer{};
+    bool stopped = false;       // the output is off: the list on the screen says nothing
+    bool blanked = false, later = false;
+    unsigned taken = 0, given = 0;
+    uint32_t base[8]{0x6000c007u, 0, 0x4000fff0u, 1079u << 16 | 1919, 0, 0x801, 0xabc00000, 7680};
+
+    void commit() {
+        using namespace pectin::display;
+        unsigned slot = 0;
+        while (slot == live || slot == armed) ++slot;
+        auto *list = memory[slot];
+        windows.lists[slot] = layers.show == film::Layers::Show::film ? windows.current : film::Windows::none;
+        if (blanked) list[0] = hvs::end;
+        else {
+            unsigned below = 0;
+            if (layers.show == film::Layers::Show::film) {
+                const film::Plane plane(base, picture, later, 0, 0x6c0);
+                below = plane.size;
+                for (unsigned i = 0; i < below; ++i) list[i] = plane.words[i];
+            } else if (layers.show == film::Layers::Show::desktop) {
+                const hvs::Desktop plane(base, {}, 1920, 1080, 0, 0x6c0);
+                below = plane.size;
+                for (unsigned i = 0; i < below; ++i) list[i] = plane.words[i];
+            }
+            const cursor::Plane above(pointer, 1920, 1080, 0x1300000000ull, base[0], 0, 0x6c0);
+            assert(below + above.size + 1 <= words);
+            for (unsigned i = 0; i < above.size; ++i) list[below + i] = above.words[i];
+            list[below + above.size] = hvs::end;
+        }
+        armed = slot;
+    }
+    // The window that a list in memory really reads, whatever the driver believes.
+    unsigned reads(unsigned slot) const {
+        const auto *list = memory[slot];
+        const unsigned format = list[0] & 31;
+        if (list[0] >> 31 || !list[0] || (format != 9 && format != 24)) return 3;
+        const unsigned first = list[0] & pectin::display::hvs::unity ? 5 : 6;
+        const uint64_t at = uint64_t(list[first] & 255) << 32 | list[first + 1];
+        return unsigned((at - pectin::display::iommu::base) / pectin::display::iommu::window_bytes);
+    }
+    void give_back() {
+        bool done[3];
+        for (unsigned i = 0; i < 3; ++i) done[i] = windows.held[i] && !windows.needed(i, stopped ? ~0u : live, armed);
+        for (unsigned i = 0; i < 3; ++i) if (done[i]) {
+            assert((stopped || reads(live) != i) && reads(armed) != i);
+            windows.held[i] = false;
+            ++given;
+        }
+    }
+    void vblank() { live = armed; give_back(); }
+    // What the monitor shows: 0 nothing, 1 the desktop, 2 the film. The pointer adds 10.
+    int screen() const {
+        const auto *list = memory[live];
+        int seen = 0;
+        for (unsigned at = 0; !(list[at] >> 31); at += list[at] >> 24 & 63) {
+            assert(at < words && (list[at] >> 24 & 63));
+            const unsigned format = list[at] & 31;
+            if (format == 9 || format == 24) { assert(!at); seen += 2; }
+            else seen += at ? 10 : 1;
+        }
+        return seen;
+    }
+    // A new picture gets a window that neither list reads.
+    void film(uint32_t id) {
+        using namespace pectin::display;
+        give_back();
+        if (windows.current == film::Windows::none || surface[windows.current] != id) {
+            const unsigned window = windows.free();
+            assert(window < 3 && reads(live) != window && reads(armed) != window);
+            windows.held[window] = true;
+            surface[window] = id;
+            windows.current = window;
+            picture.planes[0] = iommu::address(window) + 512;
+            picture.planes[1] = iommu::address(window) + 4147712;
+            ++taken;
+        }
+        layers.picture(id);
+        commit();
+    }
+    void end() { windows.current = pectin::display::film::Windows::none; commit(); }
+    // The driver's order in a swap.
+    void swap(uint32_t updates, uint32_t disabled, uint32_t a, uint32_t b, uint32_t c, const char *kinds) {
+        using L = pectin::display::film::Layers;
+        const uint32_t ids[4] = {a, b, c, 0};
+        L::Kind now[3]{};
+        for (int i = 0; i < 3; ++i) now[i] = kinds[i] == 'f' ? L::Kind::film : kinds[i] == 'd' ? L::Kind::desktop : L::Kind::empty;
+        const bool alone = layers.swapped(updates, disabled, ids, now);
+        if (!alone && layers.desktop()) end();
+        const int layer = layers.find(L::Kind::film);
+        if (alone && updates >> layer & 1) film(ids[layer]);
+    }
+    void flip() { if (layers.flipped()) end(); else commit(); } // the GPU has drawn the desktop
+};
+
+// macOS, PectinMetal and the driver together. macOS offers a picture to the display if the setting is on, else the GPU
+// draws it. PectinMetal hears of a refused picture two pictures later.
+struct Cinema {
+    struct Film { PectinFilm kind; bool scaled = false; };
+    enum Shown { gpu, display, stuck };
+    PectinFilms films{};
+    uint64_t now = 5000000000u;
+    unsigned late = 0;
+    PectinFilm told{};
+    bool hdr[2]{};              // the first display and the second
+
+    static bool shows(const Film &f) {
+        namespace film = pectin::display::film;
+        const int w = int(f.kind.width), h = int(f.kind.height), out_w = f.scaled ? w / 3 : 3840, out_h = f.scaled ? h / 3 : 2160;
+        const auto format = film::format(f.kind.code);
+        const film::Picture p{f.kind.width, f.kind.height, format.ten_bits, format.full_range, true, {0, 0, w, h}, {0, 0, out_w, out_h}, {}, {}};
+        return format.shown && f.kind.colors && p.fits(3840, 2160);
+    }
+    void time() {
+        now += 16666667;
+        if (late && !--late) pectin_film_refused(&films, told, now);
+    }
+    // One picture in full screen on the first display, or in a window.
+    Shown full(const Film &f) {
+        time();
+        if (!films.on) return pectin_film_drawn(&films, f.kind, hdr[0] || hdr[1], now), gpu;
+        if (shows(f) && !hdr[0]) return display;
+        if (!late) late = 2, told = f.kind;
+        return stuck;
+    }
+    void window(const Film &f) { pectin_film_drawn(&films, f.kind, hdr[0] || hdr[1], now); }
+    // Counts how each of `n` pictures is shown.
+    struct Count { unsigned way[3]; Shown last; };
+    Count play(const Film &f, unsigned n, const Film *beside = nullptr) {
+        Count c{};
+        for (unsigned i = 0; i < n; ++i) {
+            ++c.way[c.last = full(f)];
+            if (beside) window(*beside);
+        }
+        return c;
+    }
+};
+
+static void each_film() {
+    using C = Cinema;
+    const C::Film uhd{{0x78343230u, 3840, 2160, true}}, hd{{0x34323076u, 1920, 1080, true}};
+    const C::Film phone{{0x78343230u, 3840, 2160, false}}, studio{{0x78343232u, 1920, 1080, true}}, small{{0x34323076u, 1280, 720, true}, true};
+    // PectinMetal and the driver agree on every film, except where only the driver knows the size on the screen.
+    for (uint32_t code : {0x78343230u, 0x34323076u, 0x34323066u, 0x78343232u, 0x32767579u, 0x34343466u})
+        for (auto [w, h] : {std::pair{3840u, 2160u}, {3840u, 2176u}, {3840u, 2178u}, {4096u, 2160u}, {1921u, 1080u}, {1920u, 1080u}, {720u, 576u}})
+            for (bool colors : {false, true}) {
+                const PectinFilm f{code, w, h, colors};
+                namespace film = pectin::display::film;
+                const film::Picture p{w, h, false, false, true, {0, 0, int(w), int(h)}, {0, 0, int(w), int(h)}, {}, {}};
+                assert(pectin_film_fits(f) == (film::format(code).shown && colors && p.fits(4096, 2304)));
+            }
+    for (const char *name : {"x420", "420v", "420f", "x422", "422v", "444f", "2vuy", "2VUY", "yuvs", "YUVF", "v210", "v216", "BGRA", "RGhA", "w30r", "w40a", "l10r", "L008"}) {
+        const uint32_t code = uint32_t(name[0]) << 24 | uint32_t(name[1]) << 16 | uint32_t(name[2]) << 8 | uint32_t(name[3]);
+        assert(pectin_film_code(code) == pectin::display::film::format(code).film);
+    }
+    { C c; auto n = c.play(uhd, 600); assert(n.way[C::gpu] == 1 && n.way[C::display] == 599); }     // one picture later
+    for (const auto &bad : {phone, studio}) { C c; assert(c.play(bad, 600).way[C::gpu] == 600); }     // never offered
+    // A change in full screen: the display refuses, and the GPU goes on. Back again a second later.
+    for (const auto &bad : {phone, studio, small}) {
+        C c;
+        c.play(uhd, 60);
+        auto n = c.play(bad, 600);
+        assert(n.way[C::stuck] == 2 && n.way[C::gpu] == 598);
+        n = c.play(uhd, 600);
+        assert(!n.way[C::stuck] && n.way[C::gpu] == 60 && n.last == C::display);
+    }
+    {   // A film that only the driver refuses is not offered again, also not after a break or another one beside it.
+        C c;
+        assert(c.play(small, 600).way[C::stuck] == 2);
+        c.now += 60000000000u;
+        assert(!c.play(small, 600).way[C::stuck] && !c.play(small, 600, &hd).way[C::stuck]);
+    }
+    {   // Two films at once: the one beside it needs the GPU, or not.
+        C c;
+        c.play(uhd, 60);
+        auto n = c.play(uhd, 600, &phone);
+        assert(n.way[C::display] == 1 && n.way[C::gpu] == 599 && c.play(uhd, 120).last == C::display);
+        assert(c.play(uhd, 600, &hd).way[C::display] == 600);
+    }
+    for (bool second : {false, true}) {     // HDR on either of two displays, switched on while the film plays or before
+        C c;
+        c.hdr[second] = true;
+        assert(c.play(uhd, 600).way[C::gpu] == 600);
+        c.hdr[second] = false;
+        assert(c.play(uhd, 600).last == C::display);
+        c.hdr[second] = true;
+        const auto n = c.play(uhd, 600);
+        assert(second ? n.way[C::display] == 600 : n.way[C::stuck] == 2 && n.last == C::gpu);
+        c.hdr[second] = false;
+        assert(c.play(uhd, 600).last == C::display);
+    }
+    {   // The film ends. The next one needs no picture from the GPU, however long that takes.
+        C c;
+        c.play(uhd, 60);
+        c.now += 600000000000u;
+        assert(c.play(hd, 600).way[C::display] == 600);
+    }
+    puts("PASS only films that the display can show leave the GPU, with other films, displays and HDR beside them");
+}
+
+static void film_layer() {
+    using namespace pectin::display;
+    using L = film::Layers;
+    static_assert(film::format(0x78343230u).ten_bits && film::format(0x34323076u).shown && film::format(0x34323066u).full_range);
+    static_assert(!film::format(0x42475241u).film && !film::format(0x77333072u).film && !film::format(0x77343061u).film && !film::format(0).film);
+    static_assert(film::format(0x78343232u).film && !film::format(0x78343232u).shown && film::format(0x32767579u).film);
+
+    // The numbers that macOS 27.2.1 writes for a video picture with these tags.
+    struct Tags { const char *name; uint8_t matrix, primaries, curve; bool shown, bt709; };
+    for (const Tags &t : {Tags{"BT.709", 1, 1, 1, true, true}, {"sRGB curve", 1, 1, 13, true, true}, {"gamma", 1, 1, 2, true, true}, {"none", 0, 0, 0, true, false},
+                          {"BT.601", 6, 1, 1, true, false}, {"SMPTE C", 6, 6, 1, false, false}, {"EBU", 6, 5, 1, false, false}, {"SMPTE 240M", 7, 1, 7, false, false},
+                          {"P3", 1, 12, 1, false, false}, {"BT.2020", 9, 9, 1, false, false}, {"HDR10", 9, 9, 16, false, false}, {"HLG", 9, 9, 18, false, false},
+                          {"PQ alone", 1, 1, 16, false, false}, {"HLG alone", 0, 0, 18, false, false}}) {
+        uint8_t block[film::Colors::block]{};
+        block[0x3a] = t.matrix, block[0x3b] = t.primaries, block[0x3c] = t.curve;
+        const auto colors = film::Colors::read(block);
+        if (colors.shown() != t.shown || (t.shown && colors.bt709() != t.bt709)) { std::printf("%s\n", t.name); assert(false); }
+    }
+
+    // White, black and the three colors through each chip's own number format.
+    for (bool bt709 : {false, true}) for (bool full : {false, true}) for (bool later : {false, true}) {
+        const auto &c = film::conversions[later][bt709][full];
+        const unsigned set = (full ? 3 : 0) + bt709;
+        const auto at = [&](uint32_t offset) {
+            for (unsigned i = 0; i < c.count; ++i) if (c.writes[i].offset == offset) return c.writes[i].value;
+            assert(false); return 0u;
+        };
+        const auto convert = [&](double y, double cb, double cr, double (&rgb)[3]) {
+            for (unsigned r = 0; r < 3; ++r) {
+                if (later) {
+                    const uint32_t base = 0x200 + set * 0x40;
+                    const auto high = [&](uint32_t o) { return double(int16_t(at(o) >> 16)); };
+                    const auto low = [&](uint32_t o) { return double(int16_t(at(o))); };
+                    const auto offset = [&](uint32_t o) { return double(int32_t(at(o) >> 16 << 19) >> 19) / 16; };
+                    rgb[r] = low(base + 16 * r) / 8192 * (y + offset(base)) + high(base + 16 * r + 4) / 8192 * (cb + offset(base + 16)) +
+                             low(base + 16 * r + 4) / 8192 * (cr + offset(base + 32));
+                } else {
+                    const uint32_t row = 0xa008 + set * 0x3000 + r * 20;
+                    const auto v = [&](unsigned i) { return double(int32_t(at(row + i * 4))) / 4194304; };
+                    rgb[r] = v(0) * y + v(1) * cb + v(2) * cr + v(4) * 128;
+                }
+            }
+        };
+        const double kr = bt709 ? .2126 : .299, kb = bt709 ? .0722 : .114, kg = 1 - kr - kb, colors[][3] = {{1, 1, 1}, {0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {.5, .25, .75}};
+        for (const auto &want : colors) {
+            const double luma = kr * want[0] + kg * want[1] + kb * want[2];
+            const double cb = (want[2] - luma) / (2 * (1 - kb)), cr = (want[0] - luma) / (2 * (1 - kr));
+            double rgb[3];
+            convert(full ? 255 * luma : 16 + 219 * luma, 128 + (full ? 255 : 224) * cb, 128 + (full ? 255 : 224) * cr, rgb);
+            for (int i = 0; i < 3; ++i) assert(std::fabs(rgb[i] - 255 * want[i]) < 0.15);
+        }
+    }
+
+    film::Picture hd{1920, 1080, true, false, true, {0, 0, 1920, 1080}, {0, 0, 1920, 1080}, {0x2340000200ull, 0x23403f4a00ull}, {3840, 3840}};
+    assert(hd.fits(1920, 1080) && !hd.fits(1280, 720));
+    for (auto [w, h] : {std::pair{4096u, 2160u}, {3840u, 2178u}, {1919u, 1080u}, {0u, 0u}}) {
+        auto other = hd; other.width = w; other.height = h; other.source = {0, 0, int(w), int(h)};
+        assert(!other.fits(1920, 1080));
+    }
+    for (bool later : {false, true}) {
+        uint32_t base[8]{later ? 0x600cc007u : 0x6000c007u, 0, later ? 0xfff0u : 0x4000fff0u, 0, 0, 0x801, 0, 7680};
+        const film::Plane p(base, hd, later, 0, 0x6c0);
+        assert((p.words[0] & 31) == 24 && (p.words[0] & hvs::unity) && !(p.words[0] >> 13 & 3) && (p.words[0] >> 24 & 63) == p.size);
+        assert(p.words[2] == (later ? 0x18fff0u : 0x4201fff0u) && p.words[3] == (1079u << 16 | 1919));
+        assert((p.words[5] & 255) == 0x23 && (p.words[8] & 255) == 0x23 && p.words[6] == 0x40000200 && p.words[7] == 3840 && p.words[10] == 3840);
+        assert(p.words[9] == 0x403f4a00 && (p.words[5] >> 10 & 31) != (p.words[8] >> 10 & 31));
+        // Color is doubled both ways: half steps, from the left sample, between two rows.
+        assert(p.words[12] == (1u << 30 | 32768u << 8 | 112) && p.words[13] == (1u << 30 | 32768u << 8 | 96));
+        auto letterbox = hd; letterbox.source = {0, 140, 1920, 800}; letterbox.destination = {0, 140, 1920, 800};
+        const film::Plane l(base, letterbox, later, 0, 0x6c0);
+        assert(l.words[1] == 140u << 16 && l.words[6] == 0x40000200 + 140 * 3840 && l.words[9] == 0x403f4a00 + 70 * 3840);
+        for (auto [w, h] : {std::pair{1920, 1080}, {1600, 900}, {1280, 720}, {960, 540}, {1921, 1081}, {2560, 1440}, {3840, 2160}}) {
+            auto scaled = hd; scaled.destination = {0, 0, w, h};
+            assert(scaled.fits(4096, 2160));
+            const film::Plane s(base, scaled, later, 1, 0x6c0);
+            assert(s.size <= film::Plane::limit - 1 && s.words[s.size - 1] == hvs::end && (s.words[0] >> 24 & 63) == s.size);
+        }
+    }
+
+    {
+        const auto same = film::on_output({0, 0, 1600, 900}, 1600, 900, 1600, 900), full = film::on_output({0, 0, 1600, 900}, 1600, 900, 1920, 1080);
+        assert(!same.x && !same.y && same.width == 1600 && same.height == 900 && !full.x && !full.y && full.width == 1920 && full.height == 1080);
+        const auto bars = film::on_output({0, 75, 1600, 750}, 1600, 900, 3840, 2160);
+        assert(bars.y == 180 && bars.width == 3840 && bars.height == 1800);
+        // The desktop's scaler moves 1.2 film pixels per pixel in both directions, color half of that.
+        auto small = hd; small.destination = same;
+        assert(small.fits(1600, 900));
+        const film::Plane s(Lists{}.base, small, false, 0, 0x6c0);
+        assert(!(s.words[0] & hvs::unity) && s.words[3] == (899u << 16 | 1599) && s.words[4] == (1079u << 16 | 1919));
+        const unsigned color = s.words[13] >> 8 & 0x1fffff, luma = s.words[16] >> 8 & 0x1fffff;
+        assert(color <= 39321 && color >= 39319 && luma <= 78643 && luma >= 78641); // the grid rounds down
+    }
+    const auto playing = [&](bool pointer) {
+        Lists d;
+        d.picture = hd;
+        if (pointer) d.pointer = {nullptr, {100, 100, 32, 32}, 32, 32};
+        d.swap(1, 0, 7, 0, 0, "d  "); d.commit(); d.vblank();
+        assert(d.screen() == (pointer ? 11 : 1));
+        for (uint32_t i = 0; i < 9; ++i) {
+            d.swap(1, 0, 20 + i % 4, 0, 0, "f  ");
+            if (i % 3) d.vblank();
+            if (i == 4) d.commit();             // the pointer moves
+        }
+        d.vblank();
+        assert(d.screen() == (pointer ? 12 : 2));
+        assert(d.taken == 9 && d.taken - d.given == 1);
+        return d;
+    };
+    for (bool pointer : {false, true}) {
+        const int desktop = pointer ? 11 : 1, film = pointer ? 12 : 2;
+        // The film ends, the player crashes, or the lock screen appears: macOS draws the desktop and swaps it in.
+        for (int layer : {0, 1}) {
+            auto d = playing(pointer);
+            d.flip(); d.vblank(); assert(d.screen() == film);  // the GPU is one step ahead of the swap
+            if (layer) d.swap(3, 1, 0, 8, 0, " d "); else d.swap(1, 0, 8, 0, 0, "d  ");
+            d.vblank(); assert(d.screen() == desktop && d.windows.empty() && d.taken == d.given);
+            d.flip(); d.vblank(); assert(d.screen() == desktop);
+            d.swap(3, 2, 21, 0, 0, "f  "); d.vblank(); assert(d.screen() == film); // and the next film
+        }
+        // Film and desktop at once. This version shows the desktop.
+        { auto d = playing(pointer); d.swap(3, 0, 21, 8, 0, "fd "); d.vblank(); assert(d.screen() == desktop); }
+        // The film's layer is switched off without a new desktop.
+        { auto d = playing(pointer); d.swap(1, 1, 0, 0, 0, "   "); d.vblank(); assert(d.screen() == desktop); }
+        // Nobody takes the film away, but the GPU draws desktops.
+        { auto d = playing(pointer); d.flip(); d.flip(); d.vblank(); assert(d.screen() == desktop); }
+        // The GPU draws now and then while the film goes on.
+        { auto d = playing(pointer); for (uint32_t i = 0; i < 8; ++i) { d.flip(); d.swap(1, 0, 30 + i, 0, 0, "f  "); d.vblank(); assert(d.screen() == film); } }
+        // A paused film: the same surface again costs no copy, a moving pointer neither.
+        { auto d = playing(pointer); const unsigned before = d.taken;
+          for (int i = 0; i < 5; ++i) { d.swap(1, 0, d.layers.surface, 0, 0, "f  "); d.commit(); d.vblank(); }
+          assert(d.screen() == film && before == d.taken); }
+        // Sleep: nothing is shown, and the desktop comes back after it. The same if the film goes on instead.
+        for (bool goes_on : {false, true}) {
+            auto d = playing(pointer);
+            d.blanked = true; d.commit(); d.vblank(); assert(d.screen() == 0);
+            d.swap(1, 0, 41, 0, 0, "f  "); d.vblank(); assert(d.screen() == 0);
+            if (!goes_on) d.swap(1, 0, 9, 0, 0, "d  ");
+            d.blanked = false; d.commit(); d.vblank(); assert(d.screen() == (goes_on ? film : desktop));
+        }
+        // Unplugged and plugged in again with another mode, or WindowServer is gone.
+        { auto d = playing(pointer); assert(d.layers.forget() && !d.layers.forget()); d.end(); d.vblank(); assert(d.screen() == desktop);
+          assert(d.layers.find(L::Kind::film) < 0); d.swap(1, 0, 21, 0, 0, "f  "); d.vblank(); assert(d.screen() == film); }
+    }
+    // The output stops while its last list shows a film. The one that comes next still counts.
+    {
+        auto d = playing(false);
+        d.swap(1, 0, 50, 0, 0, "f  ");
+        d.stopped = true; d.give_back(); assert(d.reads(d.armed) == d.windows.current && !d.windows.empty());
+        d.swap(1, 0, 8, 0, 0, "d  "); d.give_back(); assert(d.windows.empty());
+        d.stopped = false; d.vblank(); assert(d.screen() == 1);
+    }
+    // A film in 4K: pixel by pixel, and on smaller outputs down to one half.
+    for (bool later : {false, true}) for (auto [w, h] : {std::pair{3840, 2160}, {2560, 1440}, {1920, 1080}}) {
+        film::Picture uhd{3840, 2160, true, false, true, {0, 0, 3840, 2160}, {0, 0, w, h}, {iommu::address(2) + 512, iommu::address(2) + 16589312}, {7680, 7680}};
+        assert(uhd.fits(uint32_t(w), uint32_t(h)));
+        const film::Plane p(Lists{}.base, uhd, later, 1, 0x6c0);
+        const bool whole = w == 3840;
+        const unsigned at = whole ? 5 : 6;
+        assert(bool(p.words[0] & hvs::unity) == whole && p.words[at - 2] == (2159u << 16 | 3839) && p.size < film::Plane::limit);
+        assert((p.words[at] & 255) == 0xa && p.words[at + 1] == 0x04000200 && p.words[at + 4] == 0x04fd2200 && p.words[at + 2] == 7680);
+    }
+    // One that cannot be shown right away: only the background, and nothing is held.
+    {
+        Lists d; d.commit(); d.vblank(); d.layers.refuse(); d.commit(); d.vblank();
+        assert(d.screen() == 0 && d.windows.empty());
+    }
+    // With the ways for one and for two displays. One connected monitor may use either.
+    for (bool two : {false, true}) {
+        L now;
+        const uint32_t film_id[4] = {21}, desktop_id[4] = {8}, both[4] = {21, 8};
+        const L::Kind films[3] = {L::Kind::film}, desktops[3] = {L::Kind::desktop}, mixed[3] = {L::Kind::film, L::Kind::desktop};
+        auto way = film::route(two, now.swapped(1, 0, film_id, films), 1, now);
+        assert(!way.refused && !way.desktop && !way.copied);
+        way = film::route(two, now.swapped(8, 0, film_id, films), 8, now); // the pointer alone
+        assert(!way.refused && !way.desktop && !way.copied);
+        way = film::route(two, now.swapped(1, 0, desktop_id, desktops), 1, now);
+        assert(!way.refused && way.desktop && way.copied == two && way.layer == 0);
+        way = film::route(two, now.swapped(3, 0, both, mixed), 3, now);
+        assert(way.refused == two && (two || (way.desktop && way.layer == 1)));
+        way = film::route(two, now.swapped(3, 3, both, mixed), 0, now);
+        assert(!way.refused && !way.desktop && !way.copied);
+    }
+    // The film on a 4K output: twice the size, color four times.
+    {
+        auto big = hd; big.destination = {0, 0, 3840, 2160};
+        const auto on = film::on_output({0, 0, 1600, 900}, 1600, 900, 3840, 2160);
+        assert(on.width == 3840 && on.height == 2160 && big.fits(3840, 2160));
+        const film::Plane plane(Lists{}.base, big, false, 0, 0x6c0);
+        const unsigned color = plane.words[13] >> 8 & 0x1fffff, luma = plane.words[16] >> 8 & 0x1fffff;
+        assert(color <= 16384 && color >= 16382 && luma <= 32768 && luma >= 32766);
+    }
+    // A film that cannot be shown: the background at first, the last picture after one that could.
+    L layers;
+    assert(layers.refuse() && layers.show == L::Show::plain && !layers.refuse() && layers.desktop());
+    layers.picture(5);
+    assert(!layers.refuse() && layers.show == L::Show::film && layers.surface == 5);
+    puts("PASS a film takes the desktop's place, and every picture goes back once no list reads it");
+}
+
 int main() {
+    film_layer();
+    each_film();
     text_console();
     display_scaling();
     underscan();

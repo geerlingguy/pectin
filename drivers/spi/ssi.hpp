@@ -30,26 +30,42 @@ bool exchange(IO &io, Time now, Select select, uint32_t source, uint32_t limit,
     io.wr32(0,format);
     const auto configured = io.rd32(0);
     if (configured != ((mode << 6) | 7u) && configured != ((mode << 6) | (7u << 16))) return false;
+    // A threshold that does not fit into the buffer is not stored.
+    io.wr32(0x1c,31);
+    const unsigned window = io.rd32(0x1c)==31 ? 32 : 4;
+    io.wr32(0x1c,0);
     io.wr32(0x14,div);
     io.wr32(0x10,1u << cs);
     (void)io.rd32(0x48);
     io.wr32(8,1);
+    // Wait until the clock rests at the level of this mode, before a device looks at it.
+    (void)io.rd32(0x28);
     select(true);
     unsigned sent = 0, got = 0;
     const auto end = now() + 10000 + (uint64_t(count)*8000000*div)/source;
     bool ok = false;
     do {
-        const auto sr = io.rd32(0x28);
-        if ((sr & 0x60) || (io.rd32(0x34) & 0xe)) break;
-        if (got == count && !(sr & 1)) { ok=true; break; }
-        bool progress = false;
-        if ((sr & 8) && got < sent) { rx[got++] = static_cast<uint8_t>(io.rd32(0x60)); progress = true; }
-        if ((sr & 2) && sent < count && sent - got < 4) { io.wr32(0x60,tx[sent++]); progress = true; }
-        if (!progress && got < sent) {
-            const auto tnow = now();
-            if (tnow >= end) break;
-            wait(0x1eu, end - tnow); // RXFIM | RXOIM | RXUIM | TXOIM
+        if (io.rd32(0x34) & 0xe) break;
+        if (got == count) {
+            const auto sr = io.rd32(0x28);
+            if (sr & 0x60) break;
+            if (!(sr & 1)) { ok=true; break; }
+            continue;
         }
+        // Every read takes a trip over PCIe, so ask once how many bytes are there.
+        auto ready = io.rd32(0x24);
+        const bool idle = !ready;
+        for (; ready && got < sent; --ready) rx[got++] = static_cast<uint8_t>(io.rd32(0x60));
+        // What is under way always fits into the receive buffer.
+        for (; sent < count && sent - got < window; ++sent) io.wr32(0x60,tx[sent]);
+        if (!idle) continue;
+        const unsigned batch = sent - got < window/2 ? sent - got : window/2;
+        const auto tnow = now();
+        if (tnow >= end) break;
+        // Falling asleep and waking up takes longer than a short batch.
+        if (uint64_t(batch)*8000000*div/source < 50) continue;
+        io.wr32(0x1c,batch - 1);
+        wait(0x1eu, end - tnow); // RXFIM | RXOIM | RXUIM | TXOIM
     } while (now() < end);
     io.wr32(0x2c,0);
     select(false);

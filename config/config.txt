@@ -40,11 +40,17 @@ dtparam=spi=on
 #dtparam=i2c_arm=on
 #dtparam=spi=on
 
+# USB-C port | USB devices such as keyboards. See docs/usb-c.md.
+dtoverlay=dwc2,dr_mode=host
+
 # All boards | Startup
 [all]
 # Load the macOS kernel
 kernel=kernel_2712.img
 kernel_address=0x80000
+
+# Load the settings that macOS keeps in NVRAM. See docs/runtime.md.
+initramfs nvram.bin 0x08000000
 
 # Stage 1 and the macOS console use opaque 32-bit pixels.
 framebuffer_depth=32
@@ -63,6 +69,6 @@ pciex1_reset=0
 # Speed up microSD cards marked "A2" (may be unstable with some cards)
 #dtparam=sd_cqe=2
 
-# USB-C port | Network connection to a computer. See docs/usb-c.md.
-# Also needs dwc2 and g_ether after modules-load= in cmdline.txt. Comment this out to use the port for power only.
-dtoverlay=dwc2,dr_mode=peripheral
+# USB-C port | For a network connection to a computer, uncomment this and add dwc2,g_ether to modules-load= in cmdline.txt.
+# For USB devices, use dr_mode=host. The Pi then needs power another way. See docs/usb-c.md.
+#dtoverlay=dwc2,dr_mode=peripheral

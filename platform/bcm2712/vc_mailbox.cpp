@@ -76,6 +76,7 @@ struct State {
     uint32_t arm_ceiling;        // read by governor and diagnostics without the mailbox
     uint32_t core_max_hz;
     bool thermal_throttled;
+    uint32_t heat;
     bool arm_governed;
     bool irq_enabled;
     uint32_t irq_chan;
@@ -298,24 +299,20 @@ enum class HoldResult : uint32_t {
     measureReply, measureValue, finalState, thermalChanged
 };
 struct HoldReport {
-    uint32_t temperature, throttle, maximum, hz;
+    uint32_t temperature, maximum, hz;
     ClockPair initial, enabled, final;
 };
 
 bool hold_health(HoldReport &r,uint32_t id) noexcept {
-    // GET_THROTTLED takes one word. Zero requests no sticky-bit clearing.
-    uint32_t m[17] = {68u,0u,kTagGetTemperature,8u,4u,0u,0u,
-                      kTagGetThrottled,4u,4u,0u,
+    uint32_t m[13] = {52u,0u,kTagGetTemperature,8u,4u,0u,0u,
                       kTagGetMaxClockRate,8u,4u,id,0u,0u};
-    const bool received=call_property(m,17u);
+    const bool received=call_property(m,13u);
     if (!received || m[0] != sizeof(m) || m[1] != 0x80000000u ||
         m[2] != kTagGetTemperature || m[3] != 8u || m[4] != 0x80000008u || m[5] ||
-        m[7] != kTagGetThrottled || m[8] != 4u || m[9] != 0x80000004u ||
-        m[11] != kTagGetMaxClockRate || m[12] != 8u || m[13] != 0x80000008u ||
-        m[14] != id || !m[15] || m[16]) return false;
+        m[7] != kTagGetMaxClockRate || m[8] != 8u || m[9] != 0x80000008u ||
+        m[10] != id || !m[11] || m[12]) return false;
     r.temperature=m[6];
-    r.throttle=m[10];
-    r.maximum=m[15];
+    r.maximum=m[11];
     return true;
 }
 
@@ -352,7 +349,7 @@ bool hold_enable(uint32_t id) noexcept {
 
 HoldResult hold_once(HoldReport &r,uint32_t id) noexcept {
     if (!hold_health(r,id)) return HoldResult::healthReply;
-    if (!r.temperature || r.temperature>=75000u || (r.throttle & 0xffffu) ||
+    if (!r.temperature || r.temperature>=75000u ||
         __atomic_load_n(&g.thermal_throttled,__ATOMIC_ACQUIRE)) return HoldResult::healthUnsafe;
     if (!clock_pair(r.initial,id) || r.initial.rate>r.maximum) return HoldResult::initialState;
     if (id==kClkHevc && (r.maximum!=910000000u || r.initial.rate!=500000000u)) return HoldResult::initialState;
@@ -429,6 +426,13 @@ void thermal_limit_thread(void *) {
         uint32_t temp = 0;
         if (!get_temperature(&temp)) continue;
         const bool hot = clock_policy::Policy::throttled(clock_limited(), temp);
+        uint32_t throttled = 0;
+        query_no_id(kTagGetThrottled, &throttled); // zero leaves the sticky bits alone
+        const auto heat = static_cast<uint32_t>(clock_policy::heat(hot, throttled, temp));
+        if (heat != heat_level()) {
+            __atomic_store_n(&g.heat, heat, __ATOMIC_RELEASE);
+            klog("[pectin:thermal] %u mC, throttled=0x%x, heat level %u\n", temp, throttled, heat);
+        }
         if (hot == clock_limited()) continue; // sole writer
         kpi_IOLockLock(g.lock);
         __atomic_store_n(&g.thermal_throttled, hot, __ATOMIC_RELEASE);
@@ -475,7 +479,7 @@ bool init() noexcept {
     query_u32(kTagGetClockRate, kClkEmmc2, &emmc_cur);
     query_u32(kTagGetTemperature, 0u, &temp);
     query_u32(kTagGetMaxTemp, 0u, &max_temp);
-    query_u32(kTagGetThrottled, 0u, &throttled);
+    query_no_id(kTagGetThrottled, &throttled);
 
     klog("[pectin:mailbox] BCM2712 rev=0x%x temp=%u.%u C (max=%u.%u C) throttled=0x%x\n",
               g.board_rev, temp / 1000u, (temp % 1000u) / 100u,
@@ -569,6 +573,8 @@ bool get_max_clock_rate(uint32_t clk_id, uint32_t *out_hz) noexcept {
 bool get_clock_measured(uint32_t clk_id, uint32_t *out_hz) noexcept {
     return query_u32(kTagGetClockMeasured, clk_id, out_hz);
 }
+
+uint32_t heat_level() noexcept { return __atomic_load_n(&g.heat, __ATOMIC_ACQUIRE); }
 
 bool get_temperature(uint32_t *out_millic) noexcept {
     if (g.avs_tmon.valid()) {
@@ -1547,7 +1553,7 @@ void query_telemetry(Telemetry &out) noexcept {
     query_u32(kTagGetClockRate, kClkV3d, &out.v3d_cur_hz);
     query_u32(kTagGetClockMeasured, kClkV3d, &out.v3d_meas_hz);
     query_u32(kTagGetTemperature, 0u, &out.temp_millic);
-    query_u32(kTagGetThrottled, 0u, &out.throttled);
+    query_no_id(kTagGetThrottled, &out.throttled);
 }
 
 void set_target_clocks(uint32_t arm_mhz, uint32_t v3d_mhz,
