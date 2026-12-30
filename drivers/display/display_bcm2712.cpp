@@ -1989,7 +1989,10 @@ void wake_monitor_watch() noexcept {
 }
 
 bool set_display_blank(DisplayState &d, bool blank) noexcept {
-    if (d.on_card()) return true;
+    if (d.on_card()) {   // the add-on asks, see addon_off()
+        __atomic_store_n(&d.blanked, blank, __ATOMIC_RELEASE);
+        return true;
+    }
     bool hvs_blanked = false, dsi_blanked = false;
     if (d.fb_lock) {
         kpi_IOLockLock(d.fb_lock);
@@ -4001,6 +4004,12 @@ uint32_t addon_displays() noexcept {
     out.swap = __atomic_load_n(&addon_of(d).swap, __ATOMIC_ACQUIRE);
     kpi_IOLockUnlock(d.fb_lock);
     return true;
+}
+
+[[clang::minsize]] bool addon_off(uint32_t display) noexcept {
+    if (display >= addon_displays()) return false;
+    const auto &d = display > 1u ? *card_display(display - 2u) : display ? g_secondary : g_primary;
+    return __atomic_load_n(&d.blanked, __ATOMIC_ACQUIRE);
 }
 
 [[clang::minsize]] ScanoutResult addon_target(uint32_t display, uintptr_t owner, addon_scanout &out) noexcept {
