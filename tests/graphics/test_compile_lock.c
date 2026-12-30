@@ -144,8 +144,30 @@ main(void)
    CHECK(!busy && same_started && !pthread_join(same, NULL));
    CHECK(compiled == 2 && fresh->nvariants == 1 && passes == 2 && runs == 5);
 
+   /* The same kernel again, also after its last user has gone, is neither translated nor compiled again. */
+   char err[512] = "";
+   struct mfcs_pipeline *a = mfcs_pipeline_create_shared(module, module_size, "plain", 0, err, sizeof(err));
+   struct mfcs_pipeline *b = mfcs_pipeline_create_shared(module, module_size, "plain", 0, err, sizeof(err));
+   CHECK(a && a == b && a != ready && translated == 3);
+   dispatch(a);
+   const unsigned made = compiled;
+   mfcs_pipeline_destroy(a);
+   mfcs_pipeline_destroy(b);
+   CHECK(a == mfcs_pipeline_create_shared(module, module_size, "plain", 0, err, sizeof(err)));
+   dispatch(a);
+   CHECK(translated == 3 && compiled == made);
+   struct mfcs_pipeline *other = mfcs_pipeline_create_shared(module, module_size, "once", 0, err, sizeof(err));
+   CHECK(other && other != a && translated == 4);
+   CHECK(!mfcs_pipeline_create_shared(module, module_size, "missing", 0, err, sizeof(err)) && err[0]);
+   /* A kernel in use stays when the unused ones go. */
+   mfcs_pipeline_destroy(other);
+   cs_share_trim(0);
+   CHECK(g_cs_share == a && !a->share_next);
+   dispatch(a);
+   mfcs_pipeline_destroy(a);
+
    mfcs_pipeline_destroy(fresh);
    mfcs_pipeline_destroy(ready);
-   puts("PASS other threads draw and dispatch while a kernel is translated and compiled, once for all who want it");
+   puts("PASS other threads draw and dispatch while a kernel is translated and compiled, once for all who want it, and shared kernels stay for the next user");
    return 0;
 }

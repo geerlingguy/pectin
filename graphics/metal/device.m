@@ -14607,8 +14607,8 @@ static id rv_new_air_compute_pipeline(PectinV3DDevice *dev, id fn, id desc, NSEr
         snprintf(msg, sizeof(msg), "compute pipeline %s: V3D compute back end unavailable", name);
     } else {
         char emsg[320];
-        struct mfcs_pipeline *mp = rv_opencl(desc)
-            ? mfcs_pipeline_create_opencl(bytes, len, name, emsg, sizeof(emsg))
+        struct mfcs_pipeline *mp = !nlinked || rv_opencl(desc)
+            ? mfcs_pipeline_create_shared(bytes, len, name, rv_opencl(desc), emsg, sizeof(emsg))
             : mfcs_pipeline_create_linked(bytes, len, name, NULL, linked, nlinked, emsg, sizeof(emsg));
         if (mp && mfcs_pipeline_tile_rt_mask(mp)) {
             mfcs_pipeline_destroy(mp);
