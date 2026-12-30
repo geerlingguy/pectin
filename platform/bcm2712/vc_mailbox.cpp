@@ -15,6 +15,7 @@
 #include "cpu_dvfs_governor.hpp"
 #include "cpu_report.hpp"
 #include "pmic.hpp"
+#include "power_plane.hpp"
 #include "rtc_bcm2712.hpp"
 #include "vma2_kpi.hpp"
 
@@ -1642,6 +1643,7 @@ struct Dvfs {
 };
 
 Dvfs gd{};
+bool g_dvfs_asleep;   /* under g.lock: from "will sleep" to the wake the clock stays at its lowest level */
 char g_tis_text[dv::kMaxLevels * 14u];
 char g_pmic_text[kGencmdMaxString];
 
@@ -1710,6 +1712,7 @@ bool dvfs_set_hz(uint32_t hz, uint32_t skip_turbo, uint32_t *ack_out, bool relea
     // The sample may predate a thermal event or a lower user ceiling.
     const uint32_t ceiling = g.clocks.limits(clock_limited()).arm;
     if (release || (ceiling && hz > ceiling)) hz = ceiling;
+    if (g_dvfs_asleep && !release) hz = gd.table.hz[0];
     const uint32_t ack = hz ? clock_locked<kClkArm>(hz, skip_turbo) : 0;
     if (release) __atomic_store_n(&g.arm_governed, false, __ATOMIC_RELEASE);
     kpi_IOLockUnlock(g.lock);
@@ -1861,6 +1864,22 @@ void dvfs_give_up(const char *why) noexcept {
     klog("[pectin:clock] governor off: %s; ARM back at %u MHz\n", why, gd.cur_hz / 1000000u);
 }
 
+/* Falling asleep is work, so the governor would freeze at the highest clock and its voltage. */
+IOReturn dvfs_system_power(void *, void *, uint32_t type, IOService *, void *, unsigned long) noexcept {
+    const bool sleeps = type == power::will_sleep;
+    if (!sleeps && type != power::will_not_sleep && type != power::will_wake) return kIOReturnSuccess;
+    kpi_IOLockLock(g.lock);
+    const bool governed = __atomic_load_n(&g.arm_governed, __ATOMIC_ACQUIRE);
+    g_dvfs_asleep = sleeps && governed;
+    kpi_IOLockUnlock(g.lock);
+    if (!governed) return kIOReturnSuccess;
+    uint32_t ack = 0;
+    dvfs_set_hz(dvfs_ceiling_hz(), kDvfsSkipTurbo, &ack);
+    (void)dvfs_keep_v3d(nullptr);
+    klog("[pectin:clock] %s: ARM %u MHz\n", sleeps ? "falling asleep" : "awake", ack / 1000000u);
+    return kIOReturnSuccess;
+}
+
 void cpu_dvfs_thread(void *) {
     /* cpu_dvfs_thread starts from the boot-set ceiling */
     kpi_IOSleep(kDvfsBootHoldMs);
@@ -1879,6 +1898,8 @@ void cpu_dvfs_thread(void *) {
              gd.table.hz[gd.table.count - 1u] / 1000000u, gd.sample_ms,
              gd.params.up_permille / 10u, gd.params.target_permille / 10u,
              gd.params.down_factor, kDvfsSkipTurbo);
+        if (!kpi_registerPrioritySleepWakeInterest(dvfs_system_power, nullptr, nullptr))
+            klog("[pectin:clock] the clock can stay high in sleep\n");
     }
     sample_rails();
 

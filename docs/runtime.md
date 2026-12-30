@@ -269,7 +269,7 @@ To reset NVRAM, delete the file while the drive is connected to another computer
 
 ### Sleep
 
-macOS stops the other cores with PSCI `CPU_OFF` and then suspends the board with `SYSTEM_SUSPEND`. Trusted Firmware-A has no suspend for the Pi 5, so the [EL2 code](../kernel/shim/el2.c) handles both. It parks the cores, masks every interrupt except the wake sources and idles the last core. Memory, clocks and devices keep their power, so this saves less than sleep on a Mac.
+macOS stops the other cores with PSCI `CPU_OFF` and then suspends the board with `SYSTEM_SUSPEND`. Trusted Firmware-A has no suspend for the Pi 5, so the [EL2 code](../kernel/shim/el2.c) handles both. It parks the cores, masks every interrupt except the wake sources and idles the last core. Memory, clocks and devices keep their power, so this saves less than sleep on a Mac. The CPU clock goes to its lowest level first, because the work of falling asleep would otherwise leave it at the highest one.
 
 - **Waking.** The power button, a USB keyboard and a USB mouse are wake sources. [USB stays on](apple-usb.md#sleep) for that. Ethernet is one too if [Wake on LAN](#wake-on-lan) is on. Scheduled wakes don't wake the Pi yet. A driver registers a wake source with the hypervisor call `0x77770009`. Without one, a sleep ends at once.
 - **Automatic sleep.** macOS can now also sleep by itself when idle, as set in System Settings > Energy. A Pi that is used over the network has to be kept awake there, or woken with [Wake on LAN](#wake-on-lan).
