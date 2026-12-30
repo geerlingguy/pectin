@@ -18,6 +18,7 @@
  */
 
 #include "v3d_service.hpp"
+#include "addon_slot.h"
 #include "display_bcm2712.hpp"
 #include "submission.hpp"
 #include "service_class.hpp"
@@ -25,6 +26,8 @@
 #include "hevc_service.hpp"
 #include "vma2_kpi.hpp"
 #include "uart_log.hpp"
+
+extern "C" const volatile addon_slot pectin_addon_slot;
 
 namespace pectin::v3d_svc {
 
@@ -690,7 +693,9 @@ IOService *profiler_parent(IOService *resources, uint32_t cores) noexcept {
 
 /* QuartzCore offers HDR modes only on a Mac whose scaler processes HDR, which it looks up by this name in a
  * virtual machine. This one only says so and cannot be opened.
- * Unlike Apple: PectinMetal keeps the work itself on the GPU. */
+ * Unlike Apple: PectinMetal keeps the work itself on the GPU.
+ * Left out with an add-on: QuartzCore copies a mirrored display's picture with any scaler that it finds, and WindowServer
+ * aborts when that one cannot be opened. An add-on's monitors have no HDR modes. */
 void publish_scaler(IOService *resources) noexcept {
     if (!scaler.prepare(kpi_vtable_IOService, kpi::kVtableSlotsIOService,
                         [](auto *m) { permanent_methods(m, scaler_getMetaClass); })) return;
@@ -730,7 +735,7 @@ IOService *publish_accelerator() noexcept {
     describe_gpu(svc, gpu);
     auto *resources = kpi_IOService_getResourceService();
     if (!resources) return nullptr;
-    if (hasScaler) publish_scaler(resources);
+    if (hasScaler && !pectin_addon_slot.entry) publish_scaler(resources);
     auto *parent = hasNode ? profiler_parent(resources, gpu.total_qpus) : resources;
     if (!kpi_IOService_attach(svc, parent)) return nullptr;
     if (!kpi_IOService_start(svc, parent)) klog("[pectin:gpu] registry node start returned false\n");

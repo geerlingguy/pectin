@@ -311,7 +311,7 @@ constexpr uint64_t frame_ticks(uint64_t timer_hz, uint32_t running_mhz, uint32_t
     return timer_hz * 1000ULL / mhz;
 }
 
-inline constexpr uint32_t kMaxNotifyClients = 16u;   /* bss of the kext is small (24 KiB) */
+inline constexpr uint32_t kMaxNotifyClients = 32u;   /* bss of the kext is small (24 KiB) */
 
 /* IOReturn values used by the table (iokit/IOKit/IOReturn.h) */
 inline constexpr int32_t kRetSuccess = 0;
