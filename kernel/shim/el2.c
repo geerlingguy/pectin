@@ -362,6 +362,40 @@ static uint64_t restart_at(TrapFrame *frame, uint64_t cpu, uint64_t entry, uint6
     return context;
 }
 
+/* How much a core runs while it should rest. The cycle counter stops in WFE. */
+typedef struct { uint64_t control, enabled, filter, cycles, ticks; } Rest;
+
+static uint64_t cycle_count(void) {
+    uint64_t v;
+    __asm__ volatile("isb\nmrs %0, pmccntr_el0" : "=r"(v));
+    return v;
+}
+
+static Rest rest_begin(void) {
+    Rest r;
+    __asm__ volatile("mrs %0, pmcr_el0\nmrs %1, pmcntenset_el0\nmrs %2, pmccfiltr_el0"
+                     : "=r"(r.control), "=r"(r.enabled), "=r"(r.filter));
+    __asm__ volatile("msr pmccfiltr_el0, %0\nmsr pmcntenset_el0, %1\nmsr pmcr_el0, %2\nisb"
+                     :: "r"(1ULL << 27), "r"(1ULL << 31), "r"((r.control & ~0x28ULL) | 0x41ULL));
+    r.cycles = cycle_count();
+    r.ticks = read_cntpct();
+    return r;
+}
+
+/* Prints the time in ms, the cycles and the core's clock in MHz, measured over 100 us. */
+static void rest_end(const Rest *r, const char *what, uint64_t n) {
+    const uint64_t cycles = cycle_count() - r->cycles, freq = read_cntfrq();
+    const uint64_t ms = (read_cntpct() - r->ticks) * 1000u / freq;
+    const uint64_t from = cycle_count(), begin = read_cntpct();
+    while (read_cntpct() - begin < freq / 10000u) {}
+    const uint64_t mhz = (cycle_count() - from) / 100u;
+    if (!(r->enabled & 1ULL << 31)) __asm__ volatile("msr pmcntenclr_el0, %0" :: "r"(1ULL << 31));
+    __asm__ volatile("msr pmccfiltr_el0, %0\nmsr pmcr_el0, %1\nisb" :: "r"(r->filter), "r"(r->control & ~6ULL));
+    uart_puts("[EL2 sleep] "); uart_puts(what); uart_hex(n);
+    uart_puts(" ms="); uart_hex(ms); uart_puts(" cycles="); uart_hex(cycles);
+    uart_puts(" mhz="); uart_hex(mhz); uart_puts("\n");
+}
+
 /* CPU_OFF. The core waits here for the next CPU_ON instead of losing power, so
  * its caches stay coherent and firmware still counts it as on. */
 static uint64_t park(TrapFrame *frame) {
@@ -377,8 +411,10 @@ static uint64_t park(TrapFrame *frame) {
     __asm__ volatile("dmb ish" ::: "memory");
     g_online[cpu] = 0;
     __asm__ volatile("dsb sy" ::: "memory");
+    const Rest rest = rest_begin();
     while (g_cpu_entry[cpu] == 0) __asm__ volatile("wfe" ::: "memory");
     __asm__ volatile("dmb ish" ::: "memory");
+    rest_end(&rest, "parked core ", cpu);
     return restart_at(frame, cpu, g_cpu_entry[cpu], g_cpu_ctx[cpu]);
 }
 
@@ -418,11 +454,14 @@ static uint64_t suspend(TrapFrame *frame) {
     /* The timer's event stream ends each WFE after about a millisecond. WFI would need the
      * CPU interface of the interrupt controller to let the wake source through. */
     __asm__ volatile("msr cnthctl_el2, %0\nisb" :: "r"(3ULL | 1ULL << 2 | 15ULL << 4));
+    const Rest rest = rest_begin();
+    uint64_t looks = 0;
     const uint64_t begin = read_cntpct(), limit = g_longest_sleep;
     while (!line && has_lines(g_wake_sources) && !(line = wake_line(gicd, g_wake_sources)) &&
-           (!limit || read_cntpct() - begin < limit))
+           (!limit || read_cntpct() - begin < limit) && ++looks)
         __asm__ volatile("dsb sy\nwfe" ::: "memory");
     resume_watchdog(power, watchdog);
+    rest_end(&rest, "core 0, looks ", looks);
     restore_interrupts(gicd, enabled);
     g_woken_by = line;
     uart_puts("[EL2 sleep] woken by interrupt "); uart_hex(line); uart_puts("\n");
