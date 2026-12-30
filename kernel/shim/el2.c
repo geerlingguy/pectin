@@ -411,10 +411,8 @@ static uint64_t park(TrapFrame *frame) {
     __asm__ volatile("dmb ish" ::: "memory");
     g_online[cpu] = 0;
     __asm__ volatile("dsb sy" ::: "memory");
-    const Rest rest = rest_begin();
     while (g_cpu_entry[cpu] == 0) __asm__ volatile("wfe" ::: "memory");
     __asm__ volatile("dmb ish" ::: "memory");
-    rest_end(&rest, "parked core ", cpu);
     return restart_at(frame, cpu, g_cpu_entry[cpu], g_cpu_ctx[cpu]);
 }
 
@@ -452,8 +450,11 @@ static uint64_t suspend(TrapFrame *frame) {
     g_early_wake = 0;
     const uint32_t watchdog = pause_watchdog(power);
     /* The timer's event stream ends each WFE after about a millisecond. WFI would need the
-     * CPU interface of the interrupt controller to let the wake source through. */
-    __asm__ volatile("msr cnthctl_el2, %0\nisb" :: "r"(3ULL | 1ULL << 2 | 15ULL << 4));
+     * CPU interface of the interrupt controller to let the wake source through.
+     * macOS leaves a far faster stream of its own on, which kept this core running all the time. */
+    uint64_t stream;
+    __asm__ volatile("mrs %0, cntkctl_el1" : "=r"(stream));
+    __asm__ volatile("msr cntkctl_el1, xzr\nmsr cnthctl_el2, %0\nisb" :: "r"(3ULL | 1ULL << 2 | 15ULL << 4));
     const Rest rest = rest_begin();
     uint64_t looks = 0;
     const uint64_t begin = read_cntpct(), limit = g_longest_sleep;
@@ -462,6 +463,7 @@ static uint64_t suspend(TrapFrame *frame) {
         __asm__ volatile("dsb sy\nwfe" ::: "memory");
     resume_watchdog(power, watchdog);
     rest_end(&rest, "core 0, looks ", looks);
+    __asm__ volatile("msr cntkctl_el1, %0" :: "r"(stream));
     restore_interrupts(gicd, enabled);
     g_woken_by = line;
     uart_puts("[EL2 sleep] woken by interrupt "); uart_hex(line); uart_puts("\n");
