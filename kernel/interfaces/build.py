@@ -366,7 +366,7 @@ def main() -> None:
         f"-I{build}",
     ]
     # Fit the drivers in the fixed image budget. Header and discovery code
-    # use -Oz, the V3D queue and service use -Os, and block I/O keeps -O2.
+    # use -Oz, the V3D queue and service and the SD card use -Os, and NVMe keeps -O2.
     compact = {
         "header.cpp", "rp1.cpp", "registry.cpp", "rp1_msi.cpp", "pl011.cpp", "boot_device.cpp", "cam_rp1_csi.cpp", "cam_service.cpp",
         "vc_mailbox.cpp", "sysinfo_pi5.cpp", "bluetooth_cyw43455.cpp",
@@ -380,7 +380,7 @@ def main() -> None:
         "cyw43455_firmware.cpp", "wifi_native_registry.cpp",
         "wifi_native_join_worker.cpp", "wifi_native_wpa2.cpp",
         "display_iommu.cpp", "isp_tiles.cpp", "isp.cpp", "hevc_engine.cpp", "hevc_service.cpp", "hevc_check.c", "hevc_regs.c", "hevc_layout.c",
-        "usb_host.cpp",
+        "usb_host.cpp", "sdhci_bcm2712.cpp",
     }
     active_sources = [s for s in SOURCES if not (native_wifi and s == "cyw43455_debug.cpp")]
     for src_name in (*active_sources, *(NATIVE_WIFI_SOURCES if native_wifi else ())):
