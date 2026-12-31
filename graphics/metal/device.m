@@ -166,6 +166,7 @@ extern int dladdr(const void *addr, PectinDlInfo *info);
 static int gIsWindowServer = 0;
 #include "diagnostics.h"
 #include "heap_cache.h"
+#include "callers.h"
 
 static void pectin_public_log(const char *msg) {
     struct __attribute__((packed)) {
@@ -13088,39 +13089,34 @@ PECTIN_RESOLVE_FALLBACK
 - (NSUInteger)maxComputeTextures { return 16; }
 - (NSUInteger)maxComputeSamplers { return 16; }
 - (NSUInteger)maxComputeThreadgroupMemory { return MFCS_MAX_THREADGROUP_MEMORY; }
-/* whether 'address' is in a library, and there in a function whose name contains 'function' (NULL: any) */
-static BOOL rv_called_by(const void *address, const char *library, const char *function) {
-    PectinDlInfo info;
-    if (!dladdr(address, &info) || !info.dli_fname) return NO;
-    const char *name = info.dli_fname;
+/* whether an address is in a library, and there in a function whose name contains 'function' (NULL: any) */
+static int rv_is_in(const PectinDlInfo *info, const char *library, const char *function) {
+    if (!info->dli_fname) return 0;
+    const char *name = info->dli_fname;
     for (const char *c = name; *c; ++c) if (*c == '/') name = c + 1;
-    if (strcmp(name, library)) return NO;
-    if (!function) return YES;
+    if (strcmp(name, library)) return 0;
+    if (!function) return 1;
     const size_t n = strlen(function);
-    for (const char *c = info.dli_sname; c && *c; ++c) if (!strncmp(c, function, n)) return YES;
-    return NO;
+    for (const char *c = info->dli_sname; c && *c; ++c) if (!strncmp(c, function, n)) return 1;
+    return 0;
 }
-/* Finding the name of a function takes tens of microseconds, and Core Animation asks with every surface it draws to.
- * Only few places ask, so their answers stay: the address of the code with the answer in the lowest bit. */
-typedef struct { _Atomic uintptr_t places[16]; } PectinCallers;
-static BOOL rv_known_caller(PectinCallers *callers, const void *address, BOOL (*check)(const void *)) {
-    const uintptr_t place = (uintptr_t)address & ~(uintptr_t)1;
-    for (size_t i = 0; i < 16; ++i) {
-        _Atomic uintptr_t *slot = &callers->places[(place / 4 + i) % 16];
-        const uintptr_t known = __c11_atomic_load(slot, __ATOMIC_RELAXED);
-        if (known && (known & ~(uintptr_t)1) == place) return known & 1;
-        if (!known) {
-            const BOOL answer = check(address);
-            uintptr_t empty = 0;
-            __c11_atomic_compare_exchange_strong(slot, &empty, place | (answer ? 1 : 0), __ATOMIC_RELAXED, __ATOMIC_RELAXED);
-            return answer;
-        }
-    }
-    return check(address);
+static int rv_is_opengl(const PectinDlInfo *info) { return rv_is_in(info, "AppleMetalOpenGLRenderer", NULL); }
+static int rv_is_for_formats(const PectinDlInfo *info) {
+    return rv_is_in(info, "Metal", "MTLPixelFormatGetInfo") || rv_is_in(info, "libANGLE-shared.dylib", NULL);
 }
-static BOOL rv_called_by_opengl(const void *address) { return rv_called_by(address, "AppleMetalOpenGLRenderer", NULL); }
-static BOOL rv_called_for_formats(const void *address) {
-    return rv_called_by(address, "Metal", "MTLPixelFormatGetInfo") || rv_called_by(address, "libANGLE-shared.dylib", NULL);
+static BOOL rv_known_caller(struct callers *callers, const void *address, int (*check)(const PectinDlInfo *)) {
+    const uintptr_t place = (uintptr_t)address;
+    os_unfair_lock_lock(&callers->lock);
+    int answer = callers_find(callers, place);
+    os_unfair_lock_unlock(&callers->lock);
+    if (answer >= 0) return answer != 0;
+    PectinDlInfo info;
+    memset(&info, 0, sizeof(info));
+    answer = dladdr(address, &info) && check(&info);
+    os_unfair_lock_lock(&callers->lock);
+    callers_add(callers, (uintptr_t)info.dli_saddr, place, answer);
+    os_unfair_lock_unlock(&callers->lock);
+    return answer != 0;
 }
 - (BOOL)supportsFamily:(NSInteger)family {
     /* Mac1/Mac2, Common2 and Common3 imply more than this device has (indirect
@@ -13135,10 +13131,10 @@ static BOOL rv_called_for_formats(const void *address) {
     }
     /* AppleMetalOpenGLRenderer takes the limits of one of Apple's GPUs from this.
      * Unlike Apple: only that caller gets the answer, as the device has not all of Apple7's features. */
-    static PectinCallers opengl, formats;
-    if (family == 1007) return rv_known_caller(&opengl, __builtin_return_address(0), rv_called_by_opengl);
+    static struct callers opengl, formats;
+    if (family == 1007) return rv_known_caller(&opengl, __builtin_return_address(0), rv_is_opengl);
     /* Metal's table of pixel formats has the 16-bit and compressed ones only for these families, and so has WebGL. */
-    if (family == 1001 || family == 1002) return rv_known_caller(&formats, __builtin_return_address(0), rv_called_for_formats);
+    if (family == 1001 || family == 1002) return rv_known_caller(&formats, __builtin_return_address(0), rv_is_for_formats);
     return family == 3001 ? YES : NO;
 }
 /* the MTLFeatureSet values (iOS, tvOS, macOS GPU families 1/2): all of them imply features this
@@ -14607,8 +14603,8 @@ static id rv_new_air_compute_pipeline(PectinV3DDevice *dev, id fn, id desc, NSEr
         snprintf(msg, sizeof(msg), "compute pipeline %s: V3D compute back end unavailable", name);
     } else {
         char emsg[320];
-        struct mfcs_pipeline *mp = rv_opencl(desc)
-            ? mfcs_pipeline_create_opencl(bytes, len, name, emsg, sizeof(emsg))
+        struct mfcs_pipeline *mp = !nlinked || rv_opencl(desc)
+            ? mfcs_pipeline_create_shared(bytes, len, name, rv_opencl(desc), emsg, sizeof(emsg))
             : mfcs_pipeline_create_linked(bytes, len, name, NULL, linked, nlinked, emsg, sizeof(emsg));
         if (mp && mfcs_pipeline_tile_rt_mask(mp)) {
             mfcs_pipeline_destroy(mp);
