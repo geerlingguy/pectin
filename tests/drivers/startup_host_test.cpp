@@ -64,6 +64,12 @@ asm(".text\n.globl _pectin_addon_slot\n.p2align 12\n_pectin_addon_slot:\n"
     "1: b _addon_entry\n");
 static uintptr_t released;
 static const uint8_t *monitor;
+static uint32_t monitor_display;
+static bool monitor_gone;
+static uint32_t written; // the display of the last addon_target() or addon_flip()
+static const addon_mode *monitor_modes;
+static uint32_t monitor_mode_count;
+[[maybe_unused]] static const addon_host *kept;
 extern "C" __attribute__((used)) void addon_entry(const addon_host *host) {
     assert(host->bytes == sizeof(addon_host) && strcmp(host->name, "pectin") == 0);
     assert(host->kext_lock == reinterpret_cast<void *const *>(&kpi_OSKext_sKextLock));
@@ -75,11 +81,24 @@ extern "C" __attribute__((used)) void addon_entry(const addon_host *host) {
     assert(host->scanout_target(4, &screen) == pectin::kIOReturnError);
     assert(host->scanout_flip(1, 1) == 1 && host->scanout_flip(1, 0) == 0);
     assert(host->scanout_flip(0, 1) == 0); // 0 is nobody
+    assert(written == 0);
+    assert(host->display_target(1, 1, &screen) == pectin::kIOReturnSuccess && written == 1);
+    assert(host->display_flip(1, 1, 1) == 1 && written == 1);
     host->scanout_release(1);
     assert(released == 1);
     static const uint8_t edid[128]{};
     host->monitor(edid);
-    assert(monitor == edid);
+    assert(monitor == edid && monitor_display == 0 && !monitor_gone);
+    host->monitor(nullptr); // no monitor known, but the desktop stays
+    assert(!monitor && !monitor_gone);
+    assert(host->display_view(1, &screen) == 1 && screen.width == 1280 && host->display_view(2, &screen) == 0);
+    assert(host->displays == 2 && host->displays_in_ram == 2);
+    static const addon_mode modes[2]{};
+    host->display_monitor(1, edid, modes, 2);
+    assert(monitor == edid && monitor_display == 1 && !monitor_gone && monitor_modes == modes && monitor_mode_count == 2);
+    host->display_monitor(1, nullptr, nullptr, 0); // unplugged
+    assert(!monitor && monitor_display == 1 && monitor_gone);
+    kept = host;
     record("add-on");
 }
 
@@ -108,21 +127,27 @@ bool nvme::register_nvme() noexcept { return record("nvme"); }
 bool v3d::init() noexcept { return record("gpu"); }
 bool v3d_svc::register_service() noexcept { return record("accelerator"); }
 bool display::register_display() noexcept { return record("display"); }
-bool display::addon_view(addon_scanout &out) noexcept {
-    out.width = 1920;
-    return true;
+uint32_t display::addon_displays() noexcept { return 6; }
+bool display::addon_view(uint32_t display, addon_scanout &out) noexcept {
+    out.width = display ? 1280 : 1920;
+    return display < 2;
 }
-display::ScanoutResult display::addon_target(uintptr_t owner, addon_scanout &out) noexcept {
+display::ScanoutResult display::addon_target(uint32_t display, uintptr_t owner, addon_scanout &out) noexcept {
+    written = display;
     out.flip = 1;
     constexpr ScanoutResult results[] = {ScanoutResult::kOk, ScanoutResult::kUnavailable, ScanoutResult::kBadState,
                                          ScanoutResult::kBusy};
     return results[owner - 1];
 }
-display::ScanoutResult display::scanout_flip(uintptr_t, uint32_t index, uint32_t *) noexcept {
-    return index ? ScanoutResult::kOk : ScanoutResult::kBadState;
+bool display::addon_flip(uint32_t display, uintptr_t owner, uint32_t index) noexcept {
+    written = display;
+    return owner && index;
 }
-void display::scanout_release(uintptr_t owner) noexcept { released = owner; }
-void display::addon_monitor(const uint8_t *edid) noexcept { monitor = edid; }
+void display::addon_release(uintptr_t owner) noexcept { released = owner; }
+void display::addon_monitor(uint32_t display, const uint8_t *edid, bool gone, const addon_mode *modes,
+                            uint32_t count) noexcept {
+    monitor = edid, monitor_display = display, monitor_gone = gone, monitor_modes = modes, monitor_mode_count = count;
+}
 bool eth::register_ethernet() noexcept { return record("ethernet"); }
 bool fan::init() noexcept { return record("fan"); }
 void wifi::probe() noexcept { record("wifi"); }
@@ -174,6 +199,9 @@ int main(int argc, char **argv) {
         once.insert(once.end(), {"display", "pins", "ethernet", "fan", "wifi", "bt"});
         assert(events.size() >= once.size() && equal(once.begin(), once.end(), events.begin()));
         events.erase(events.begin(), events.begin() + once.size());
+#ifdef FILLED_SLOT
+        assert(kept->displays == 6 && kept->displays_in_ram == 2);
+#endif
         assert(pectin_kept_sites && count(pectin_kept_sites, pectin_kept_sites + KEPT_SITES, 0u) == KEPT_SITES);
     } else {
         assert(!events.empty() && events.front() == "check" && !pectin_kept_sites);

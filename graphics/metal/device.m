@@ -12873,8 +12873,9 @@ static id rv_addon_device(const char *symbol, mach_port_t port) {
 }
 
 /* The kernel announces a scaler that processes HDR, without which QuartzCore offers no HDR modes, but nothing
- * can use it. QuartzCore's own setting makes it adapt HDR videos on the GPU. */
-static void rv_hdr_videos_on_gpu(void) {
+ * can use it. QuartzCore's own settings make it adapt HDR videos, and copy a mirrored display's picture, on the GPU:
+ * WindowServer aborts when it opens the scaler for mirroring. With an add-on the kernel announces none. */
+static void rv_scale_on_gpu(void) {
     static int done;
     if (__atomic_exchange_n(&done, 1, __ATOMIC_ACQ_REL)) return;
     const char *(*option)(unsigned) = (const char *(*)(unsigned))dlsym((void *)-2, "CAGetDebugOptionEnvVariableName");
@@ -12882,6 +12883,18 @@ static void rv_hdr_videos_on_gpu(void) {
     void (*setOption)(unsigned, unsigned) = (void (*)(unsigned, unsigned))dlsym((void *)-2, "CASetDebugOption");
     void (*setValue)(unsigned, unsigned) = (void (*)(unsigned, unsigned))dlsym((void *)-2, "CASetDebugValue");
     if (!option || !value || !setOption || !setValue) return;
+    const unsigned copies = 183;
+    const char *c = option(copies);
+    if (c && !strcmp(c, "CA_FORCE_COPY_SURFACE_GPU")) setOption(copies, 1);
+    else pectin_public_log("QuartzCore has no setting for mirroring on the GPU");
+    /* QuartzCore uses only the scaler for mirroring if this says yes */
+    void *(*string)(const void *, const char *, unsigned) = (void *(*)(const void *, const char *, unsigned))dlsym((void *)-2, "CFStringCreateWithCString");
+    unsigned char (*answer)(void *) = (unsigned char (*)(void *))dlsym((void *)-2, "MGGetBoolAnswer");
+    const char *prog = getprogname();
+    if (string && answer && prog && !strcmp(prog, "WindowServer")) {
+        void *key = string(NULL, "IsVirtualDevice", 0x08000100 /* UTF-8 */);
+        pectin_public_log(answer(key) ? "MobileGestalt: a virtual device" : "MobileGestalt: not a virtual device");
+    }
     const unsigned forced = 62, which = 65, gpu = 2;
     const char *a = option(forced), *b = value(which);
     if (!a || strcmp(a, "CA_FORCE_PREFERRED_TONEMAP_ACCELERATOR") || !b || strcmp(b, "CA_PREFERRED_TONEMAP_ACCELERATOR")) {
@@ -12897,7 +12910,7 @@ PECTIN_RESOLVE_FALLBACK
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port { return [self initWithAcceleratorPort:port options:0]; }
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port options:(uint64_t)opts {
     (void)opts;
-    rv_hdr_videos_on_gpu();
+    rv_scale_on_gpu();
     const char *prog = getprogname();
     if (prog && strcmp(prog, "WindowServer") == 0) {
         if (getenv("PECTIN_NO_METAL_WS")) { return nil; }
