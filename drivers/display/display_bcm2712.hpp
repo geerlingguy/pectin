@@ -126,6 +126,7 @@ IOMemoryDescriptor *retain_scanout_memory(uint32_t index, uint32_t display = 0u)
 uint32_t addon_displays() noexcept;
 /* A display for an add-on (addon_slot.h), 0 the primary: its picture and cursor as scanned out now. */
 bool addon_view(uint32_t display, addon_scanout &out) noexcept;
+bool addon_off(uint32_t display) noexcept;   // macOS turned it off
 /* The hidden buffer, for an add-on that writes a picture back. Shown with addon_flip(), given up with
  * addon_release(). Never waits. kUnavailable: no monitor; kBadState: the last flip is still pending;
  * kBusy: there is no second buffer, WindowServer uses it, or owner is 0. */

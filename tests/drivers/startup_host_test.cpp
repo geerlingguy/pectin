@@ -93,6 +93,7 @@ extern "C" __attribute__((used)) void addon_entry(const addon_host *host) {
     assert(!monitor && !monitor_gone);
     assert(host->display_view(1, &screen) == 1 && screen.width == 1280 && host->display_view(2, &screen) == 0);
     assert(host->displays == 2 && host->displays_in_ram == 2);
+    assert(host->display_off(2) == 1 && host->display_off(0) == 0);
     static const addon_mode modes[2]{};
     host->display_monitor(1, edid, modes, 2);
     assert(monitor == edid && monitor_display == 1 && !monitor_gone && monitor_modes == modes && monitor_mode_count == 2);
@@ -132,6 +133,7 @@ bool display::addon_view(uint32_t display, addon_scanout &out) noexcept {
     out.width = display ? 1280 : 1920;
     return display < 2;
 }
+bool display::addon_off(uint32_t display) noexcept { return display == 2; }
 display::ScanoutResult display::addon_target(uint32_t display, uintptr_t owner, addon_scanout &out) noexcept {
     written = display;
     out.flip = 1;

@@ -83,6 +83,8 @@ struct addon_host {
     uint32_t displays;        /* how many there can be */
     uint32_t displays_in_ram; /* of them, the first ones, which have a picture in RAM. The others are only for monitors on the
                                * driver's card, and only it draws them */
+    /* Whether macOS has turned a display off, to save power or for sleep: its monitor on the card gets no signal then. May be null */
+    int (*display_off)(uint32_t display);
 };
 
 typedef void (*addon_entry_t)(const struct addon_host *host);
